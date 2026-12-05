@@ -1,0 +1,997 @@
+import {
+  collectQuotedPassagesFromDocxRows,
+  precomputeAiExcerptsIntoCatalog,
+} from "../ai/excerpt-extractor";
+import { stripLeadingHymnNumber } from "../catalog/citation-parsers";
+import { CloudCatalogLoader } from "../catalog/cloud-loader";
+import { BUILTIN_PUNCTUATION_RULES, resolvePunctuationRule } from "../catalog/lang-presets";
+import {
+  loadReportFilterMasterPresets,
+  loadTaskMasterWorkbook,
+} from "../catalog/master-tables-loader";
+import { classifyDocxRow, type DocxTableRow, parseRichDocx } from "../docx/docx-model";
+import {
+  type ParsedSheetTab,
+  gridToScriptDocument,
+  readCsvGrid,
+  readXlsxAllSheets,
+} from "../docx/script-table-reader";
+import { GoogleDocsClient } from "../google/docs-client";
+import { GoogleSheetsClient } from "../google/sheets-client";
+import { parseGoogleResourceUrl } from "../google/url-parser";
+import { hostBridge } from "../platform/bridge";
+import { diagLog } from "../platform/diag-log";
+import { findArticleInCatalog, normMatchKey } from "../engine/text-matcher";
+import type { LanguageResourceLinks } from "../types/domain";
+import type { PerLanguageSheetColumnConfig } from "../types/schema-config";
+import { runExtractScriptureDoc, runExtractScriptureYtb } from "../workflows/extract-scripture";
+import { runReportToArticle } from "../workflows/report-to-article";
+import { runScriptToArticle } from "../workflows/script-to-article";
+import { exportWorkflowResultToDocx } from "../workflows/shared-helpers";
+import { runTrilingualUpdate } from "../workflows/trilingual-update";
+import { computeStats } from "../workflows/shared-helpers";
+import type { WorkflowRunResult } from "../workflows/types";
+import { renderHeaderBar } from "./header-bar";
+import { renderPreviewStage } from "./preview-stage";
+import { openSettingsDialog } from "./settings-dialog";
+import { renderSetupPanel } from "./setup-panels";
+import { type LoadedScriptSource, notifyStateChanged, savePrefsToStorage, store, subscribeState } from "./state";
+
+const sheetsClient = new GoogleSheetsClient(() => hostBridge.getValidAccessToken());
+const docsClient = new GoogleDocsClient(() => hostBridge.getValidAccessToken());
+const catalogLoader = new CloudCatalogLoader(sheetsClient, docsClient);
+
+function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function buildCsvBytes(rows: string[][]): Uint8Array {
+  const csv = rows
+    .map((r) =>
+      r
+        .map((c) => {
+          const s = c ?? "";
+          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        })
+        .join(","),
+    )
+    .join("\r\n");
+  return new TextEncoder().encode(`\uFEFF${csv}`);
+}
+
+async function parseUploadedScriptFile(file: File): Promise<{ sheets: ParsedSheetTab[] }> {
+  if (file.name.toLowerCase().endsWith(".csv")) {
+    const txt = await file.text();
+    return { sheets: [{ name: file.name, rows: readCsvGrid(txt) }] };
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const sheets = await readXlsxAllSheets(bytes);
+  if (sheets.length === 0) throw new Error("该 Excel 文件没有可读取的工作表");
+  return { sheets };
+}
+
+async function fetchGoogleSheetTabs(rawUrl: string): Promise<{ title: string; sheets: ParsedSheetTab[] }> {
+  const parsed = parseGoogleResourceUrl(rawUrl, "sheet");
+  if (!parsed || parsed.kind !== "sheet") {
+    throw new Error("无效的 Google 表格链接或 ID");
+  }
+  if (store.auth.authorized) {
+    const meta = await sheetsClient.getSpreadsheetMeta(parsed.id);
+    const targetTab =
+      parsed.gid !== null
+        ? meta.sheets.find((s) => s.sheetId === parsed.gid) ?? meta.sheets[0]
+        : meta.sheets[0];
+    if (!targetTab) throw new Error("表格内未找到工作表");
+    const { grid } = await sheetsClient.fetchRichGrid(parsed.id, targetTab.sheetId);
+    const rows = grid.map((row) => row.map((c) => c.text ?? ""));
+    return { title: meta.title || targetTab.title, sheets: [{ name: targetTab.title, rows }] };
+  }
+  const xlsxBytes = await hostBridge.fetchPublicSheetXlsxBytes(parsed.id);
+  const sheets = await readXlsxAllSheets(xlsxBytes);
+  return { title: parsed.id, sheets };
+}
+
+function setScriptSource(
+  target: "s2a" | "tu" | "report" | "ytb",
+  fileName: string,
+  sheets: ParsedSheetTab[],
+  selectedSheetName?: string,
+): void {
+  const sel = selectedSheetName || sheets[0]?.name || "";
+  const activeSheet = sheets.find((s) => s.name === sel) ?? sheets[0];
+  if (!activeSheet) return;
+
+  if (target === "ytb") {
+    store.esYtbFileName = fileName;
+    store.esYtbSheets = sheets;
+    store.esYtbSelectedSheet = activeSheet.name;
+  } else {
+    const src: LoadedScriptSource = {
+      fileName,
+      sheets,
+      selectedSheetName: activeSheet.name,
+      scriptDoc: gridToScriptDocument(
+        fileName,
+        activeSheet.rows,
+        sheets.map((s) => s.name),
+        activeSheet.name,
+      ),
+    };
+    if (target === "s2a") store.s2aScript = src;
+    else if (target === "tu") store.tuNewScript = src;
+    else store.reportScript = src;
+  }
+  diagLog.info("表格加载", `已加载 ${fileName} [${activeSheet.name}]，共 ${activeSheet.rows.length} 行`);
+  notifyStateChanged();
+}
+
+function getMergedColsForLang(langName: string): Partial<PerLanguageSheetColumnConfig> | undefined {
+  const rule = resolvePunctuationRule(langName, store.customRules);
+  const cloudCols =
+    store.cloudConfig?.colsByLang[rule.langName] ||
+    store.cloudConfig?.colsByLang[langName];
+  const qOv = store.quickLangOverrides[rule.langName] || store.quickLangOverrides[langName];
+  if (!cloudCols && !qOv?.cols) return undefined;
+  return { ...(cloudCols ?? {}), ...(qOv?.cols ?? {}) };
+}
+
+function setProgress(percent: number, label: string): void {
+  store.progressPercent = Math.max(0, Math.min(100, Math.round(percent)));
+  store.progressLabel = label;
+  notifyStateChanged();
+}
+
+async function preloadMatchingArticlesIntoCatalog(
+  hints: string[],
+  onTick?: (done: number, total: number) => void,
+): Promise<void> {
+  const catalog = store.catalogsByLang[store.targetLanguage];
+  if (!catalog) return;
+  const langCols = getMergedColsForLang(store.targetLanguage);
+  const urlsToFetch = new Set<string>();
+  const unmatchedProbes = new Set<string>();
+  const emptyLinkTitles = new Set<string>();
+
+  for (const hint of hints) {
+    if (!hint) continue;
+    const bracketMatches = [...hint.matchAll(/《[^》]+》/g)].map((m) => m[0]);
+    const probes = bracketMatches.length > 0 ? bracketMatches : hint.includes("《") ? [hint] : [];
+    for (const p of probes) {
+      if (!/话[・·]|神的交通/u.test(p)) continue;
+      const entry = findArticleInCatalog(catalog.articles, p, p, p);
+      if (!entry) {
+        unmatchedProbes.add(p);
+      } else if (!entry.docUrl) {
+        emptyLinkTitles.add(entry.zhTitle || p);
+      } else if (!catalog.articleDocsCache.has(entry.docUrl)) {
+        urlsToFetch.add(entry.docUrl);
+      }
+    }
+  }
+
+  if (unmatchedProbes.size > 0) {
+    diagLog.warn("单篇匹配", `未在《摘自汇总》目录匹配到篇目：${[...unmatchedProbes].slice(0, 4).join("、")}`);
+  }
+  if (emptyLinkTitles.size > 0) {
+    diagLog.warn(
+      "单篇链接缺失",
+      `《摘自汇总》已找到篇目但单篇链接列为空：${[...emptyLinkTitles].slice(0, 4).join("、")}（请检查单篇链接列号配置）`,
+    );
+  }
+
+  if (urlsToFetch.size === 0) {
+    onTick?.(1, 1);
+    return;
+  }
+  const total = urlsToFetch.size;
+  diagLog.info("单篇加载", `正在从云端实时拉取最新单篇 .docx（共 ${total} 篇）...`);
+  let okCount = 0;
+  let finishedCount = 0;
+  await Promise.all(
+    [...urlsToFetch].map(async (url) => {
+      try {
+        const paras = await catalogLoader.loadArticleManuscript(url, langCols);
+        catalog.articleDocsCache.set(url, paras);
+        if (paras.length > 0) okCount += 1;
+      } catch (err) {
+        diagLog.error("单篇加载失败", `单篇读取失败: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        finishedCount += 1;
+        onTick?.(finishedCount, total);
+      }
+    }),
+  );
+  diagLog.info("单篇加载", `单篇实时拉取完成：成功解析 ${okCount}/${total} 篇`);
+}
+
+async function preloadMatchingHymnsIntoCatalog(rows: DocxTableRow[]): Promise<void> {
+  const catalog = store.catalogsByLang[store.targetLanguage];
+  if (!catalog || catalog.hymns.length === 0) return;
+  const langCols = getMergedColsForLang(store.targetLanguage);
+
+  const hymnTitleRows = rows.filter((r) => classifyDocxRow(r) === "hymn_title");
+  if (hymnTitleRows.length === 0 && !rows.some((r) => classifyDocxRow(r) === "hymn_lyrics")) return;
+
+  const jobs: Array<Promise<void>> = [];
+  let loadedAnyDirectHymn = false;
+
+  for (const r of hymnTitleRows) {
+    const cleanZh = normMatchKey(stripLeadingHymnNumber(r.cells[0]?.text ?? ""));
+    const cleanEn = normMatchKey(stripLeadingHymnNumber(r.cells[1]?.text ?? ""));
+    const hit = catalog.hymns.find(
+      (h) =>
+        (cleanZh && normMatchKey(stripLeadingHymnNumber(h.zhTitle)) === cleanZh) ||
+        (cleanEn && normMatchKey(stripLeadingHymnNumber(h.enTitle)) === cleanEn),
+    );
+    if (hit?.docUrl && hit.lines.length === 0) {
+      loadedAnyDirectHymn = true;
+      jobs.push(
+        catalogLoader
+          .loadArticleManuscript(hit.docUrl, langCols)
+          .then((paras) => {
+            hit.lines = paras;
+          })
+          .catch((err) => {
+            diagLog.warn("诗歌加载", `单首诗歌《${hit.zhTitle}》拉取失败: ${err instanceof Error ? err.message : String(err)}`);
+          }),
+      );
+    }
+  }
+
+  if (jobs.length > 0) {
+    diagLog.info("诗歌加载", `正在按歌名懒加载 ${jobs.length} 首云端诗歌正文...`);
+    await Promise.all(jobs);
+  }
+
+  if (
+    !loadedAnyDirectHymn &&
+    catalog.hymnCollectionDocUrl &&
+    !catalog.hymns.some((h) => h.lines.length > 0 && h.docUrl === catalog.hymnCollectionDocUrl)
+  ) {
+    try {
+      const paras = await catalogLoader.loadArticleManuscript(catalog.hymnCollectionDocUrl, langCols);
+      if (paras.length > 0) {
+        catalog.hymns.push({
+          zhTitle: "__collection__",
+          enTitle: "__collection__",
+          targetTitle: "",
+          docUrl: catalog.hymnCollectionDocUrl,
+          lines: paras,
+        });
+      }
+    } catch (err) {
+      diagLog.warn("诗歌定稿", `《教会诗歌》总定稿拉取失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+async function fallbackSearchDriveForUncitedQuotes(rows: DocxTableRow[]): Promise<void> {
+  const catalog = store.catalogsByLang[store.targetLanguage];
+  if (!catalog || !store.auth.authorized) return;
+
+  const probes: string[] = [];
+  for (const row of rows) {
+    const sem = classifyDocxRow(row);
+    if (sem !== "god_words" && sem !== "mixed_god_words") continue;
+    const zh = row.cells[0]?.text ?? "";
+    const en = row.cells[1]?.text ?? "";
+    if (/《话[・·]|the\s+word,\s*vol\./i.test(`${zh} ${en}`)) continue;
+    const cleaned = zh
+      .replace(/^(?:全能神说|神说|主耶稣说)[：:]\s*[“"]?/, "")
+      .replace(/[”"。！？!?]/g, "")
+      .trim();
+    if (cleaned.length >= 12) {
+      probes.push(cleaned.slice(0, 22));
+    }
+    if (probes.length >= 3) break;
+  }
+
+  if (probes.length === 0) return;
+  for (const probe of probes) {
+    try {
+      const files = await docsClient.searchDriveFilesByFullText(probe, 2);
+      for (const f of files) {
+        const fakeUrl = f.webViewLink || `https://docs.google.com/document/d/${f.id}/edit`;
+        if (!catalog.articleDocsCache.has(fakeUrl)) {
+          const paras = await docsClient.fetchArticleParagraphs(f.id);
+          if (paras.length > 0) catalog.articleDocsCache.set(fakeUrl, paras);
+        }
+      }
+    } catch {
+      // non-fatal fallback search
+    }
+  }
+}
+
+export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
+  hostBridge.initSessionToken();
+
+  root.innerHTML = `
+    <div class="app-shell">
+      <div id="slot-header"></div>
+      <main class="workbench-tabpanel-host">
+        <div class="workbench-grid">
+          <div id="slot-rail"></div>
+          <div id="slot-stage"></div>
+        </div>
+      </main>
+      <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="dlg-settings-title" closedby="any"></dialog>
+    </div>
+  `;
+
+  const slotHeader = root.querySelector<HTMLElement>("#slot-header")!;
+  const slotRail = root.querySelector<HTMLElement>("#slot-rail")!;
+  const slotStage = root.querySelector<HTMLElement>("#slot-stage")!;
+  const settingsDlg = root.querySelector<HTMLDialogElement>("#settings-dialog")!;
+
+  settingsDlg.addEventListener("close", () => {
+    settingsDlg.returnValue = "";
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutsideDialog = (ev: PointerEvent, dlg: HTMLDialogElement) => {
+      const rect = dlg.getBoundingClientRect();
+      return (
+        ev.clientX < rect.left ||
+        ev.clientX > rect.right ||
+        ev.clientY < rect.top ||
+        ev.clientY > rect.bottom
+      );
+    };
+    let pressedOutside = false;
+    settingsDlg.addEventListener("pointerdown", (ev) => {
+      if (ev.target === settingsDlg) {
+        pressedOutside = isOutsideDialog(ev, settingsDlg);
+      } else {
+        pressedOutside = false;
+      }
+    });
+    settingsDlg.addEventListener("pointerup", (ev) => {
+      if (pressedOutside && ev.target === settingsDlg && isOutsideDialog(ev, settingsDlg)) {
+        settingsDlg.close();
+      }
+      pressedOutside = false;
+    });
+  }
+
+  try {
+    const [authStatus, geminiSummary] = await Promise.all([
+      hostBridge.getAuthStatus(),
+      hostBridge.getGeminiKeySummary(),
+    ]);
+    store.auth = authStatus;
+    store.geminiSummary = geminiSummary;
+  } catch {
+    // non-fatal
+  }
+
+  const loadCloudConfig = async (url: string) => {
+    try {
+      store.busy = true;
+      notifyStateChanged();
+      store.cloudConfig = await catalogLoader.loadCloudWorkspaceConfig(url);
+      if (store.cloudConfig.rules?.length) {
+        store.customRules = store.cloudConfig.rules;
+      }
+      diagLog.info("云端配置", `总配置表加载完成，共 ${Object.keys(store.cloudConfig.linksByLang).length} 个语种`);
+
+      const sh = store.cloudConfig.sharedSheets;
+      if (sh.taskMasterUrl && sh.taskMasterUrl !== store.taskMasterUrl) {
+        store.taskMasterUrl = sh.taskMasterUrl;
+        savePrefsToStorage();
+        const data = await loadTaskMasterWorkbook(sheetsClient, sh.taskMasterUrl);
+        store.taskMasterLinks = data.linksByLangCode;
+        if (data.specialProfiles.length > 0) store.specialProfiles = data.specialProfiles;
+        diagLog.info("任务表格", `已随总表自动同步《任务表格》(${Object.keys(data.linksByLangCode).length} 语种)`);
+      }
+      if (sh.reportFilterMasterUrl && sh.reportFilterMasterUrl !== store.reportFilterMasterUrl) {
+        store.reportFilterMasterUrl = sh.reportFilterMasterUrl;
+        savePrefsToStorage();
+        const presets = await loadReportFilterMasterPresets(sheetsClient, sh.reportFilterMasterUrl);
+        if (presets.length > 0) store.speakerPresets = presets;
+        diagLog.info("报道筛选总表", `已随总表自动同步 (${presets.length} 语种)`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog.error("云端配置", msg);
+      alert(msg);
+    } finally {
+      store.busy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const loadTaskMaster = async (url: string) => {
+    try {
+      store.busy = true;
+      notifyStateChanged();
+      const data = await loadTaskMasterWorkbook(sheetsClient, url);
+      store.taskMasterLinks = data.linksByLangCode;
+      if (data.specialProfiles.length > 0) {
+        store.specialProfiles = data.specialProfiles;
+      }
+      savePrefsToStorage();
+      diagLog.info(
+        "任务表格",
+        `已连接《任务表格》：${Object.keys(data.linksByLangCode).length} 个语种链接，${data.specialProfiles.length} 条特殊点`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog.error("任务表格", msg);
+      alert(msg);
+    } finally {
+      store.busy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const loadReportMaster = async (url: string) => {
+    try {
+      store.busy = true;
+      notifyStateChanged();
+      const presets = await loadReportFilterMasterPresets(sheetsClient, url);
+      if (presets.length > 0) {
+        store.speakerPresets = presets;
+        savePrefsToStorage();
+      }
+      diagLog.info("报道筛选总表", `已同步 ${presets.length} 个语种的主持人男女/导语/结语/代讲声明`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog.error("报道筛选总表", msg);
+      alert(msg);
+    } finally {
+      store.busy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const buildMergedLinksForCurrentLang = (): LanguageResourceLinks => {
+    const rule = resolvePunctuationRule(store.targetLanguage, store.customRules);
+    const taskEntry = store.taskMasterLinks[rule.langCode];
+    const cloudLinks =
+      store.cloudConfig?.linksByLang[rule.langName] ||
+      store.cloudConfig?.linksByLang[store.targetLanguage];
+    const qOv =
+      store.quickLangOverrides[rule.langName] ||
+      store.quickLangOverrides[store.targetLanguage];
+
+    return {
+      langName: rule.langName,
+      articleCatalogUrl:
+        qOv?.articleCatalogUrl ||
+        cloudLinks?.articleCatalogUrl ||
+        taskEntry?.articleCatalogSpreadsheetUrl ||
+        "",
+      specialCitationsUrl: qOv?.specialCitationsUrl || cloudLinks?.specialCitationsUrl,
+      bibleSheetUrl: qOv?.bibleSheetUrl || cloudLinks?.bibleSheetUrl || taskEntry?.bibleSheetUrl || "",
+      wordHymnDirUrl: qOv?.wordHymnDirUrl || cloudLinks?.wordHymnDirUrl,
+      churchHymnDirUrl: qOv?.churchHymnDirUrl || cloudLinks?.churchHymnDirUrl,
+      idiomSheetUrl: qOv?.idiomSheetUrl || cloudLinks?.idiomSheetUrl || "",
+      onlineBibleBackupUrl: qOv?.onlineBibleBackupUrl || cloudLinks?.onlineBibleBackupUrl,
+      catholicBibleUrl: qOv?.catholicBibleUrl || cloudLinks?.catholicBibleUrl,
+      digitsSheetUrl: qOv?.digitsSheetUrl || cloudLinks?.digitsSheetUrl,
+      hymnSheetUrl: qOv?.hymnSheetUrl || cloudLinks?.hymnSheetUrl || "",
+      extraCitationSheetUrl: cloudLinks?.extraCitationSheetUrl,
+      fellowshipDocUrl: qOv?.fellowshipDocUrl || cloudLinks?.fellowshipDocUrl || taskEntry?.fellowshipDocUrl,
+      punctuationDocUrl: cloudLinks?.punctuationDocUrl || taskEntry?.punctuationDocUrl || "",
+      commonTermsUrl: cloudLinks?.commonTermsUrl || "",
+      godSaysUrl: cloudLinks?.godSaysUrl || "",
+      lordsPrayerUrl: cloudLinks?.lordsPrayerUrl || "",
+      rosterSheetUrl: cloudLinks?.rosterSheetUrl || "",
+    };
+  };
+
+  const hasAnyCloudUrl = (lk: LanguageResourceLinks): boolean =>
+    Boolean(
+      lk.articleCatalogUrl ||
+        lk.specialCitationsUrl ||
+        lk.bibleSheetUrl ||
+        lk.wordHymnDirUrl ||
+        lk.churchHymnDirUrl ||
+        lk.hymnSheetUrl,
+    );
+
+  const fetchFreshLanguageCatalogInternal = async (
+    progressStart = 18,
+    progressEnd = 45,
+  ): Promise<void> => {
+    const rule = resolvePunctuationRule(store.targetLanguage, store.customRules);
+    const mergedLinks = buildMergedLinksForCurrentLang();
+
+    if (!hasAnyCloudUrl(mergedLinks)) {
+      diagLog.warn("语料加载", `尚未配置「${rule.langName}」的资料链接（请在右上角「设置与云端库」逐项填入或连接云端配置表）`);
+      return;
+    }
+
+    catalogLoader.clearCaches();
+    delete store.catalogsByLang[store.targetLanguage];
+
+    const langCols = getMergedColsForLang(store.targetLanguage);
+    setProgress(progressStart, `正在从云端实时拉取「${rule.langName}」最新资料表...`);
+
+    const cat = await catalogLoader.buildLanguageCatalog(mergedLinks, rule, {
+      sharedSheets: store.cloudConfig?.sharedSheets,
+      langCols,
+      onProgress: (done, total, detail) => {
+        const pct = progressStart + ((progressEnd - progressStart) * done) / Math.max(1, total);
+        setProgress(pct, detail);
+      },
+    });
+
+    const fellowUrl = mergedLinks.fellowshipDocUrl;
+    if (fellowUrl) {
+      const parsedFellow = parseGoogleResourceUrl(fellowUrl, "doc");
+      if (parsedFellow) {
+        try {
+          setProgress(progressEnd, "正在拉取最新《零散片段/神的交通》文档...");
+          const paras = await catalogLoader.loadArticleManuscript(fellowUrl, langCols);
+          cat.fellowshipDocsCache = cat.fellowshipDocsCache ?? new Map();
+          cat.fellowshipDocsCache.set(fellowUrl, paras);
+        } catch (err) {
+          diagLog.warn("零散片段", `G列《神的交通/零散片段》拉取失败: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    store.catalogsByLang[store.targetLanguage] = cat;
+    diagLog.info(
+      "语料加载",
+      `[${rule.langName}] 已实时拉取最新云端库：目录 ${cat.articles.length} 篇 / 圣经 ${cat.bibleEntries.length} 条 / 备选网 ${cat.onlineBibleEntries?.length ?? 0} 条 / 诗歌 ${cat.hymns.length} 首`,
+    );
+  };
+
+  const loadTargetLanguageCatalog = async () => {
+    try {
+      store.busy = true;
+      setProgress(10, `准备实时同步「${store.targetLanguage}」最新云端语料...`);
+      await fetchFreshLanguageCatalogInternal(15, 95);
+      setProgress(100, "云端语料实时同步完成");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog.error("语料加载", msg);
+      alert(msg);
+    } finally {
+      store.busy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const runActiveWorkflow = async () => {
+    store.busy = true;
+    setProgress(5, "正在检查授权状态并清空旧缓存...");
+
+    try {
+      // 1. Always clear all previous caches so every run fetches 100% live cloud data
+      catalogLoader.clearCaches();
+      delete store.catalogsByLang[store.targetLanguage];
+
+      try {
+        const [authStatus, geminiSummary] = await Promise.all([
+          hostBridge.getAuthStatus(),
+          hostBridge.getGeminiKeySummary(),
+        ]);
+        store.auth = authStatus;
+        store.geminiSummary = geminiSummary;
+      } catch {
+        // non-fatal
+      }
+
+      // 2. Re-fetch online script Google Sheet if user loaded script via online URL
+      if (store.activeTab === "script-to-article" && store.s2aScriptUrl.trim()) {
+        setProgress(9, "正在从云端重新拉取最新源剧本表格...");
+        const fetched = await fetchGoogleSheetTabs(store.s2aScriptUrl.trim());
+        setScriptSource("s2a", fetched.title, fetched.sheets, store.s2aScript?.selectedSheetName);
+      } else if (store.activeTab === "trilingual-update" && store.tuMode === "dialogue_and_scripture" && store.tuScriptUrl.trim()) {
+        setProgress(9, "正在从云端重新拉取最新源剧本表格...");
+        const fetched = await fetchGoogleSheetTabs(store.tuScriptUrl.trim());
+        setScriptSource("tu", fetched.title, fetched.sheets, store.tuNewScript?.selectedSheetName);
+      } else if (store.activeTab === "report-to-article" && store.reportScriptUrl.trim()) {
+        setProgress(9, "正在从云端重新拉取最新报道剧本表格...");
+        const fetched = await fetchGoogleSheetTabs(store.reportScriptUrl.trim());
+        setScriptSource("report", fetched.title, fetched.sheets, store.reportScript?.selectedSheetName);
+      } else if (store.activeTab === "extract-scripture" && store.esMode === "ytb_excerpts" && store.esYtbUrl.trim()) {
+        setProgress(9, "正在从云端重新拉取最新选段表格...");
+        const fetched = await fetchGoogleSheetTabs(store.esYtbUrl.trim());
+        setScriptSource("ytb", fetched.title, fetched.sheets, store.esYtbSelectedSheet);
+      }
+
+      // 3. Always reload Cloud Workspace Config fresh from cloud when configured
+      if (store.cloudConfigUrl) {
+        if (store.auth.authorized) {
+          setProgress(14, "正在从云端重新拉取最新总配置表...");
+          store.cloudConfig = await catalogLoader.loadCloudWorkspaceConfig(store.cloudConfigUrl);
+          if (store.cloudConfig.rules?.length) {
+            store.customRules = store.cloudConfig.rules;
+          }
+        } else {
+          diagLog.warn(
+            "未登录授权",
+            "已配置云端配置表链接，但尚未完成 Google 账号登录授权，请点右上角「设置与云端库」点击「登录 Google 账号」",
+          );
+        }
+      }
+
+      // 4. Always reload target language sheets fresh from cloud on every run
+      const pendingLinks = buildMergedLinksForCurrentLang();
+      if (hasAnyCloudUrl(pendingLinks)) {
+        if (store.auth.authorized) {
+          await fetchFreshLanguageCatalogInternal(18, 45);
+        } else {
+          diagLog.error(
+            "需要 Google 授权",
+            `已填「${store.targetLanguage}」资料表链接，但尚未登录 Google 账号授权，无法读取云端表格与单篇 .DOCX！请点右上角「设置与云端库」完成登录。`,
+          );
+        }
+      }
+
+      const rule = resolvePunctuationRule(store.targetLanguage, store.customRules);
+      const catalog = store.catalogsByLang[store.targetLanguage];
+
+      const onDocTick = (done: number, total: number) => {
+        const pct = 45 + (27 * done) / Math.max(1, total);
+        setProgress(pct, `正在从云端拉取最新单篇文档 (${done}/${total})...`);
+      };
+
+      const aiOpts = {
+        enabled: store.geminiEnabled,
+        hasKeys: store.geminiSummary.count > 0,
+        model: store.geminiModel,
+        rotation: store.geminiRotation,
+        onProgress: (doneB: number, totalB: number) => {
+          const pct = 74 + (16 * doneB) / Math.max(1, totalB);
+          setProgress(pct, `正在通过 Gemini AI 精准对齐摘取神的话 (${doneB}/${totalB})...`);
+        },
+      };
+
+      let result: WorkflowRunResult;
+      if (store.activeTab === "script-to-article") {
+        if (!store.s2aScript || !store.s2aTemplateDocx) {
+          throw new Error("请先上传/拉取剧本表格并选择中英底稿 Word (.docx)");
+        }
+        setProgress(46, "正在定位并从云端拉取本篇引用的最新单篇文档...");
+        await Promise.all([
+          preloadMatchingArticlesIntoCatalog(
+            store.s2aTemplateDocx.doc.rows.map((r) => `${r.cells[0]?.text ?? ""}\n${r.cells[1]?.text ?? ""}`),
+            onDocTick,
+          ),
+          preloadMatchingHymnsIntoCatalog(store.s2aTemplateDocx.doc.rows),
+          fallbackSearchDriveForUncitedQuotes(store.s2aTemplateDocx.doc.rows),
+        ]);
+        setProgress(74, "正在执行单篇局部引用精准对齐摘取...");
+        await precomputeAiExcerptsIntoCatalog(
+          collectQuotedPassagesFromDocxRows(store.s2aTemplateDocx.doc.rows),
+          catalog,
+          rule,
+          aiOpts,
+        );
+        setProgress(92, "正在执行全文段落对齐、排版着色与批注生成...");
+        result = runScriptToArticle({
+          langName: store.targetLanguage,
+          rule,
+          templateDocx: store.s2aTemplateDocx.doc,
+          scriptDoc: store.s2aScript.scriptDoc,
+          catalog,
+          specialProfiles: store.specialProfiles,
+          dropEnglishColumn: store.s2aDropEnglishColumn,
+        });
+      } else if (store.activeTab === "trilingual-update") {
+        if (!store.tuOldDocx || !store.tuBaseDocx) {
+          throw new Error("请先选择「旧三语稿」和「中英底稿」Word (.docx)");
+        }
+        if (store.tuMode === "dialogue_and_scripture" && !store.tuNewScript) {
+          throw new Error("「完整更新三语台词和神话和摘自」模式请同时选择新版剧本表格");
+        }
+        setProgress(46, "正在定位并从云端拉取本篇引用的最新单篇文档...");
+        await Promise.all([
+          preloadMatchingArticlesIntoCatalog(
+            store.tuBaseDocx.doc.rows.map((r) => `${r.cells[0]?.text ?? ""}\n${r.cells[1]?.text ?? ""}`),
+            onDocTick,
+          ),
+          preloadMatchingHymnsIntoCatalog(store.tuBaseDocx.doc.rows),
+          fallbackSearchDriveForUncitedQuotes(store.tuBaseDocx.doc.rows),
+        ]);
+        setProgress(74, "正在执行单篇局部引用精准对齐摘取...");
+        await precomputeAiExcerptsIntoCatalog(
+          collectQuotedPassagesFromDocxRows(store.tuBaseDocx.doc.rows),
+          catalog,
+          rule,
+          aiOpts,
+        );
+        setProgress(92, "正在更新三语段落、摘自与批注...");
+        result = runTrilingualUpdate({
+          mode: store.tuMode,
+          langName: store.targetLanguage,
+          rule,
+          oldTrilingualDocx: store.tuOldDocx.doc,
+          zhEnBaseDocx: store.tuBaseDocx.doc,
+          newScriptDoc: store.tuNewScript?.scriptDoc,
+          catalog,
+          specialProfiles: store.specialProfiles,
+        });
+      } else if (store.activeTab === "report-to-article") {
+        if (!store.reportScript || !store.reportDocx) {
+          throw new Error("请先上传/拉取报道剧本并选择中英稿 Word (.docx)");
+        }
+        setProgress(46, "正在定位并从云端拉取本篇引用的最新单篇文档...");
+        await Promise.all([
+          preloadMatchingArticlesIntoCatalog(
+            store.reportDocx.doc.rows.map((r) => `${r.cells[0]?.text ?? ""}\n${r.cells[1]?.text ?? ""}`),
+            onDocTick,
+          ),
+          preloadMatchingHymnsIntoCatalog(store.reportDocx.doc.rows),
+          fallbackSearchDriveForUncitedQuotes(store.reportDocx.doc.rows),
+        ]);
+        setProgress(74, "正在执行单篇局部引用精准对齐摘取...");
+        await precomputeAiExcerptsIntoCatalog(
+          collectQuotedPassagesFromDocxRows(store.reportDocx.doc.rows),
+          catalog,
+          rule,
+          aiOpts,
+        );
+        setProgress(92, "正在生成报道转文三语排版与批注...");
+        result = runReportToArticle({
+          reportKind: store.reportKind,
+          langName: store.targetLanguage,
+          rule,
+          hostGender: store.reportHostGender,
+          proxyVoiceMode: store.reportProxyMode,
+          zhEnDocx: store.reportDocx.doc,
+          scriptDoc: store.reportScript.scriptDoc,
+          speakerPresets: store.speakerPresets,
+          catalog,
+          specialProfiles: store.specialProfiles,
+        });
+      } else {
+        if (store.esMode === "fellowship_doc") {
+          if (!store.esDocx) {
+            throw new Error("请先选择交通或报道底稿 Word (.docx)");
+          }
+          setProgress(46, "正在定位并从云端拉取本篇引用的最新单篇文档...");
+          await Promise.all([
+            preloadMatchingArticlesIntoCatalog(
+              store.esDocx.doc.rows.map((r) => `${r.cells[0]?.text ?? ""}\n${r.cells[1]?.text ?? ""}`),
+              onDocTick,
+            ),
+            preloadMatchingHymnsIntoCatalog(store.esDocx.doc.rows),
+            fallbackSearchDriveForUncitedQuotes(store.esDocx.doc.rows),
+          ]);
+          setProgress(74, "正在执行单篇局部引用精准对齐摘取...");
+          await precomputeAiExcerptsIntoCatalog(
+            collectQuotedPassagesFromDocxRows(store.esDocx.doc.rows),
+            catalog,
+            rule,
+            aiOpts,
+          );
+          setProgress(92, "正在生成摘神话摘圣经 Word 对照稿...");
+          result = runExtractScriptureDoc({
+            mode: "fellowship_doc",
+            langName: store.targetLanguage,
+            rule,
+            baseDocx: store.esDocx.doc,
+            catalog,
+            specialProfiles: store.specialProfiles,
+          });
+        } else {
+          const sheet = store.esYtbSheets.find((s) => s.name === store.esYtbSelectedSheet);
+          if (!sheet) {
+            throw new Error("请先上传或拉取 YTB 选段表格");
+          }
+          setProgress(46, "正在从云端拉取选段引用的最新单篇文档...");
+          await preloadMatchingArticlesIntoCatalog(sheet.rows.flat(), onDocTick);
+          setProgress(74, "正在执行选段精准对齐摘取...");
+          await precomputeAiExcerptsIntoCatalog(
+            sheet.rows
+              .filter((r) => (r[0] || r[1] || "").trim().length > 10)
+              .map((r) => ({ zh: r[0] ?? "", en: r[1] ?? "" })),
+            catalog,
+            rule,
+            aiOpts,
+          );
+          setProgress(92, "正在整理 YTB 选段输出结果...");
+          result = runExtractScriptureYtb({
+            mode: "ytb_excerpts",
+            langName: store.targetLanguage,
+            rule,
+            grid: sheet.rows,
+            catalog,
+            specialProfiles: store.specialProfiles,
+          });
+        }
+      }
+
+      setProgress(100, "整理完成！");
+      store.resultsByTab[store.activeTab] = result;
+      diagLog.info(
+        result.modeLabel,
+        `完成：共 ${result.stats.totalRows} 行 | 匹配 ${result.stats.matchedCount} | 核对 ${result.stats.warningCount} | 缺失 ${result.stats.missingCount} | 批注 ${result.stats.commentCount}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog.error("任务执行", msg);
+      alert(msg);
+    } finally {
+      store.busy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const renderAll = () => {
+    renderHeaderBar(slotHeader, {
+      onSwitchTab: (tab) => {
+        store.activeTab = tab;
+        store.statusFilter = "all";
+        notifyStateChanged();
+      },
+      onOpenSettings: () =>
+        openSettingsDialog(settingsDlg, {
+          onLoadCloudConfig: loadCloudConfig,
+          onLoadTaskMaster: loadTaskMaster,
+          onLoadReportMaster: loadReportMaster,
+          onSyncCurrentLang: loadTargetLanguageCatalog,
+        }),
+    });
+
+    renderSetupPanel(slotRail, {
+      onChangeLanguage: (lang) => {
+        store.targetLanguage = lang;
+        savePrefsToStorage();
+        notifyStateChanged();
+      },
+      onLoadCloudCatalog: () => {
+        void loadTargetLanguageCatalog();
+      },
+      onUploadScriptFile: async (target, file) => {
+        try {
+          // Auto-detect target language from script filename if mentioned (e.g. "28-越语-095...xlsx")
+          const matchedRule = BUILTIN_PUNCTUATION_RULES.find((r) =>
+            r.aliases.some((al) => al.length >= 2 && /[\u4e00-\u9fa5]/.test(al) && file.name.includes(al)),
+          );
+          if (matchedRule && matchedRule.langName !== store.targetLanguage) {
+            store.targetLanguage = matchedRule.langName;
+            savePrefsToStorage();
+            diagLog.info("语种识别", `已按文件名自动切换目标语种为「${matchedRule.langName}」`);
+          }
+          const { sheets } = await parseUploadedScriptFile(file);
+          setScriptSource(target, file.name, sheets);
+        } catch (err) {
+          alert(err instanceof Error ? err.message : String(err));
+        }
+      },
+      onFetchScriptUrl: async (target, url) => {
+        if (!url) return;
+        if (target === "s2a") store.s2aScriptUrl = url;
+        else if (target === "tu") store.tuScriptUrl = url;
+        else if (target === "report") store.reportScriptUrl = url;
+        else store.esYtbUrl = url;
+        try {
+          store.busy = true;
+          notifyStateChanged();
+          const { title, sheets } = await fetchGoogleSheetTabs(url);
+          setScriptSource(target, title, sheets);
+        } catch (err) {
+          alert(err instanceof Error ? err.message : String(err));
+        } finally {
+          store.busy = false;
+          notifyStateChanged();
+        }
+      },
+      onChangeScriptSheet: (target, sheetName) => {
+        if (target === "ytb") {
+          setScriptSource("ytb", store.esYtbFileName, store.esYtbSheets, sheetName);
+        } else {
+          const cur =
+            target === "s2a"
+              ? store.s2aScript
+              : target === "tu"
+                ? store.tuNewScript
+                : store.reportScript;
+          if (cur) setScriptSource(target, cur.fileName, cur.sheets, sheetName);
+        }
+      },
+      onUploadDocxFile: async (target, file) => {
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const doc = await parseRichDocx(bytes);
+          const item = { fileName: file.name, doc };
+          if (target === "s2aTemplate") store.s2aTemplateDocx = item;
+          else if (target === "tuOld") store.tuOldDocx = item;
+          else if (target === "tuBase") store.tuBaseDocx = item;
+          else if (target === "reportDocx") store.reportDocx = item;
+          else store.esDocx = item;
+          diagLog.info("Word加载", `已加载 ${file.name}（${doc.rows.length} 行 · ${doc.tableColumnCount} 列）`);
+          notifyStateChanged();
+        } catch (err) {
+          alert(err instanceof Error ? err.message : String(err));
+        }
+      },
+      onChangeTuMode: (mode) => {
+        store.tuMode = mode;
+        notifyStateChanged();
+      },
+      onChangeReportKind: (kind) => {
+        store.reportKind = kind;
+        notifyStateChanged();
+      },
+      onChangeHostGender: (gender) => {
+        store.reportHostGender = gender;
+        notifyStateChanged();
+      },
+      onChangeProxyMode: (mode) => {
+        store.reportProxyMode = mode;
+        notifyStateChanged();
+      },
+      onToggleDropEnglish: (drop) => {
+        store.s2aDropEnglishColumn = drop;
+        notifyStateChanged();
+      },
+      onChangeEsMode: (mode) => {
+        store.esMode = mode;
+        notifyStateChanged();
+      },
+      onRunActiveWorkflow: () => {
+        void runActiveWorkflow();
+      },
+    });
+
+    const renderPreview = () => {
+      renderPreviewStage(slotStage, {
+        onChangeFilter: (f) => {
+          store.statusFilter = f;
+          notifyStateChanged();
+        },
+        onChangeSearch: (q) => {
+          store.searchText = q;
+          renderPreview();
+        },
+        onEditTargetCell: (rowIdx, val) => {
+          const res = store.resultsByTab[store.activeTab];
+          const item = res?.rows.find((r) => r.rowIndex === rowIdx);
+          if (item && res) {
+            if (item.targetAfter !== val) {
+              item.targetAfter = val;
+              item.targetRuns = undefined;
+              res.stats = computeStats(res.rows);
+            }
+          }
+        },
+        onExportResult: (res) => {
+          void handleExport(res);
+        },
+      });
+    };
+
+    renderPreview();
+  };
+
+  const handleExport = async (res: WorkflowRunResult) => {
+    try {
+      if (res.sourceDocx) {
+        const bytes = await exportWorkflowResultToDocx(res);
+        const safeTitle = (res.title || "整理结果").replace(/[\\/:*?"<>|]/g, "_").slice(0, 60);
+        downloadBytes(
+          bytes,
+          `${safeTitle}_${res.langName}_已整理.docx`,
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        );
+        diagLog.info("导出Word", `已导出 ${safeTitle}_${res.langName}_已整理.docx`);
+      } else if (res.ytbRows) {
+        const csvBytes = buildCsvBytes(res.ytbRows);
+        downloadBytes(csvBytes, `YTB选段_${res.langName}_已提取.csv`, "text/csv;charset=utf-8");
+        diagLog.info("导出选段", `已导出 YTB选段_${res.langName}_已提取.csv`);
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  subscribeState(renderAll);
+  renderAll();
+}

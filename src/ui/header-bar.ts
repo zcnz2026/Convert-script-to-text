@@ -1,0 +1,98 @@
+import { APP_VERSION } from "../platform/version";
+import type { WorkflowId } from "../workflows/types";
+import { icons } from "./icons";
+import { store } from "./state";
+
+function esc(s: string): string {
+  return (s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+const TABS: Array<{ id: WorkflowId; label: string; icon: string }> = [
+  { id: "script-to-article", label: "1. 剧转文", icon: icons.columns },
+  { id: "trilingual-update", label: "2. 三语更新", icon: icons.cloudSync },
+  { id: "report-to-article", label: "3. 报道转文", icon: icons.subtitles },
+  { id: "extract-scripture", label: "4. 摘神话/圣经", icon: icons.quotes },
+];
+
+export function renderHeaderBar(
+  container: HTMLElement,
+  actions: {
+    onSwitchTab: (tab: WorkflowId) => void;
+    onOpenSettings: () => void;
+  },
+): void {
+  const oauthConnected = store.auth.authorized;
+  const oauthDotClass = oauthConnected
+    ? "status-dot-ok"
+    : store.auth.hasClientJson
+      ? "status-dot-warn"
+      : "status-dot-muted";
+  const cloudDotClass = store.cloudConfig ? "status-dot-ok" : "status-dot-muted";
+
+  const settingsTooltip = [
+    oauthConnected
+      ? `Google 已授权 (${store.auth.email || "已连接"})`
+      : "Google OAuth 未授权",
+    store.cloudConfig ? "云端总配置表已加载" : "云端总配置表未加载（支持本地离线模式）",
+    "点击配置 OAuth JSON、总表链接、主持人对照表与标点规则",
+  ].join(" · ");
+
+  container.innerHTML = `
+    <header class="topbar">
+      <div class="brand-group">
+        <img src="/app-icon.svg" alt="" class="brand-logo" width="24" height="24" />
+        <h1 class="brand-title">剧本整理工作台</h1>
+        <span class="version-link">v${esc(APP_VERSION)}</span>
+      </div>
+
+      <div class="tablist-scroller main-tablist" role="tablist" aria-label="剧本整理功能切换">
+        ${TABS.map((t) => {
+          const active = store.activeTab === t.id;
+          return `
+            <button
+              type="button"
+              role="tab"
+              class="tab-btn main-tab-btn"
+              data-tab-id="${t.id}"
+              aria-selected="${active}"
+            >
+              ${t.icon}
+              <span>${esc(t.label)}</span>
+            </button>
+          `;
+        }).join("")}
+      </div>
+
+      <div class="topbar-actions">
+        <button
+          type="button"
+          id="btn-open-settings"
+          class="btn btn-settings-trigger"
+          title="${esc(settingsTooltip)}"
+        >
+          ${icons.settings}
+          <span>设置与云端库</span>
+          <span class="settings-dots" aria-hidden="true">
+            <span class="status-dot ${oauthDotClass}"></span>
+            <span class="status-dot ${cloudDotClass}"></span>
+          </span>
+        </button>
+      </div>
+    </header>
+  `;
+
+  container.querySelectorAll<HTMLButtonElement>("[data-tab-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.tabId as WorkflowId;
+      if (id) actions.onSwitchTab(id);
+    });
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-open-settings")?.addEventListener("click", () => {
+    actions.onOpenSettings();
+  });
+}

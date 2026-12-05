@@ -1,0 +1,116 @@
+import type { DocxCellSemantic, DocxRun, RichDocxDocument } from "../docx/docx-model";
+import type { ExtendedScriptDocument } from "../docx/script-table-reader";
+import type { LanguageCatalog, RichSheetGrid } from "../catalog/catalog-types";
+import type {
+  HostGender,
+  ProxyVoiceMode,
+  SpeakerLabelPreset,
+} from "../catalog/host-gender-presets";
+import type { LanguageSpecialRuleProfile } from "../catalog/special-rules";
+import type { PunctuationRule } from "../types/domain";
+
+export type WorkflowId =
+  | "script-to-article"
+  | "trilingual-update"
+  | "report-to-article"
+  | "extract-scripture";
+
+export type TrilingualUpdateMode = "scripture_only" | "dialogue_and_scripture";
+
+export type ReportKind = "interview" | "church_life" | "persecution";
+
+export type ExtractScriptureMode = "fellowship_doc" | "ytb_excerpts";
+
+export type WorkflowRowStatus = "matched" | "warning" | "missing" | "skipped";
+
+export interface WorkflowRowPreview {
+  rowIndex: number;
+  semantic: DocxCellSemantic | "ytb_row";
+  status: WorkflowRowStatus;
+  chinese: string;
+  english: string;
+  targetBefore: string;
+  targetAfter: string;
+  targetRuns?: DocxRun[];
+  chineseAfter?: string;
+  englishAfter?: string;
+  matchedScriptLines?: string[];
+  note: string;
+  comment?: string;
+}
+
+export interface WorkflowRunStats {
+  totalRows: number;
+  matchedCount: number;
+  warningCount: number;
+  missingCount: number;
+  skippedCount: number;
+  commentCount: number;
+}
+
+export interface WorkflowRunResult {
+  workflowId: WorkflowId;
+  title: string;
+  langName: string;
+  modeLabel: string;
+  rows: WorkflowRowPreview[];
+  stats: WorkflowRunStats;
+  sourceDocx?: RichDocxDocument;
+  sourceScript?: ExtendedScriptDocument;
+  ytbRows?: string[][];
+  ytbTargetColIndex?: number;
+  isRtl: boolean;
+  dropEnglishColumn?: boolean;
+}
+
+export interface ScriptToArticleInput {
+  langName: string;
+  rule: PunctuationRule;
+  templateDocx: RichDocxDocument;
+  scriptDoc: ExtendedScriptDocument;
+  catalog?: LanguageCatalog;
+  specialProfiles?: LanguageSpecialRuleProfile[];
+  dropEnglishColumn?: boolean;
+}
+
+export interface TrilingualUpdateInput {
+  mode: TrilingualUpdateMode;
+  langName: string;
+  rule: PunctuationRule;
+  oldTrilingualDocx: RichDocxDocument;
+  zhEnBaseDocx: RichDocxDocument;
+  newScriptDoc?: ExtendedScriptDocument;
+  catalog?: LanguageCatalog;
+  specialProfiles?: LanguageSpecialRuleProfile[];
+}
+
+export interface ReportToArticleInput {
+  reportKind: ReportKind;
+  langName: string;
+  rule: PunctuationRule;
+  hostGender: HostGender;
+  proxyVoiceMode?: ProxyVoiceMode;
+  zhEnDocx: RichDocxDocument;
+  scriptDoc: ExtendedScriptDocument;
+  speakerPresets?: SpeakerLabelPreset[];
+  catalog?: LanguageCatalog;
+  specialProfiles?: LanguageSpecialRuleProfile[];
+}
+
+export interface ExtractScriptureDocInput {
+  mode: "fellowship_doc";
+  langName: string;
+  rule: PunctuationRule;
+  baseDocx: RichDocxDocument;
+  catalog?: LanguageCatalog;
+  specialProfiles?: LanguageSpecialRuleProfile[];
+}
+
+export interface ExtractScriptureYtbInput {
+  mode: "ytb_excerpts";
+  langName: string;
+  rule: PunctuationRule;
+  grid: string[][] | RichSheetGrid;
+  catalog?: LanguageCatalog;
+  specialProfiles?: LanguageSpecialRuleProfile[];
+}

@@ -1,0 +1,21 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+release/
+
+# Local encrypted vaults, OAuth credentials, caches & logs (NEVER commit)
+.local-secrets/
+.local-cache/
+logs/
+*.log
+.env
+.env.*
+*client_secret*.json
+*credentials*.json
+*token*.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

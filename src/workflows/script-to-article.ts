@@ -1,0 +1,1228 @@
+import { stripLeadingHymnNumber } from "../catalog/citation-parsers";
+import type { LanguageCatalog } from "../catalog/catalog-types";
+import {
+  applyLanguageSpecialCleanup,
+  collectLanguageSpecialComments,
+  getLanguageTypographySpec,
+} from "../catalog/special-rules";
+import {
+  type DocxCellSemantic,
+  type DocxRun,
+  type DocxStyledSegment,
+  classifyDocxRow,
+  extractStyledSegmentsFromRow,
+} from "../docx/docx-model";
+import type { ExtendedScriptRow } from "../docx/script-table-reader";
+import { normalizeBlockInnerQuotes, stripOuterDoubleQuotes } from "../engine/punctuation";
+import { findArticleInCatalog, normMatchKey } from "../engine/text-matcher";
+import type { PunctuationRule } from "../types/domain";
+import {
+  alignParagraphToScriptRows,
+  applyArticleTypographyRules,
+  computeStats,
+  finalizeAndSelfCheckWorkflowResult,
+  formatArticleCitation,
+  isRtlLanguage,
+  joinTargetParts,
+  lookupBibleInCatalog,
+  lookupGodWordsInCatalog,
+  lookupHymnLineInCatalog,
+} from "./shared-helpers";
+import type {
+  ScriptToArticleInput,
+  WorkflowRowPreview,
+  WorkflowRunResult,
+} from "./types";
+
+const NO_SPACE_LANGS = new Set(["ja", "zh", "th", "lo", "km", "my"]);
+
+const LOCAL_GOD_SAYS_PREFIX: Record<string, { almighty: string; god: string; jesus: string }> = {
+  en: { almighty: "Almighty God says:", god: "God says:", jesus: "The Lord Jesus says:" },
+  vi: { almighty: "Đức Chúa Trời Toàn Năng phán:", god: "Đức Chúa Trời phán:", jesus: "Chúa Giê-su phán:" },
+  es: { almighty: "Dios Todopoderoso dice:", god: "Dios dice:", jesus: "El Señor Jesús dice:" },
+  pt: { almighty: "Deus Todo-Poderoso diz:", god: "Deus diz:", jesus: "O Senhor Jesus diz:" },
+  fr: { almighty: "Dieu Tout-Puissant dit :", god: "Dieu dit :", jesus: "Le Seigneur Jésus dit :" },
+  it: { almighty: "Dio Onnipotente dice:", god: "Dio dice:", jesus: "Il Signore Gesù dice:" },
+  ru: { almighty: "Всемогущий Бог говорит:", god: "Бог говорит:", jesus: "Господь Иисус говорит:" },
+  uk: { almighty: "Всемогутній Бог каже:", god: "Бог каже:", jesus: "Господь Ісус каже:" },
+  pl: { almighty: "Bóg Wszechmogący mówi:", god: "Bóg mówi:", jesus: "Pan Jezus mówi:" },
+  de: { almighty: "Der Allmächtige Gott sagt:", god: "Gott sagt:", jesus: "Der Herr Jesus sagt:" },
+  nl: { almighty: "Almachtige God zegt:", god: "God zegt:", jesus: "De Heer Jezus zegt:" },
+  ro: { almighty: "Dumnezeu Atotputernic spune:", god: "Dumnezeu spune:", jesus: "Domnul Isus spune:" },
+  hu: { almighty: "A Mindenható Isten így szól:", god: "Isten így szól:", jesus: "Az Úr Jézus így szól:" },
+  sk: { almighty: "Všemohúci Boh hovorí:", god: "Boh hovorí:", jesus: "Pán Ježiš hovorí:" },
+  hr: { almighty: "Svemogući Bog kaže:", god: "Bog kaže:", jesus: "Gospodin Isus kaže:" },
+  sr: { almighty: "Свемогући Бог каже:", god: "Бог каже:", jesus: "Господ Исус каже:" },
+  bg: { almighty: "Всемогъщият Бог казва:", god: "Бог казва:", jesus: "Господ Исус казва:" },
+  el: { almighty: "Ο Παντοδύναμος Θεός λέει:", god: "Ο Θεός λέει:", jesus: "Ο Κύριος Ιησούς λέει:" },
+  id: { almighty: "Tuhan Yang Mahakuasa berfirman:", god: "Tuhan berfirman:", jesus: "Tuhan Yesus berfirman:" },
+  tl: { almighty: "Sabi ng Makapangyarihang Diyos:", god: "Sabi ng Diyos:", jesus: "Sabi ng Panginoong Jesus:" },
+  ko: { almighty: "전능하신 하나님이 말씀하셨다.", god: "하나님이 말씀하셨다.", jesus: "주 예수님이 말씀하셨다." },
+  ja: { almighty: "全能神は言われた。", god: "神は言われた。", jesus: "主イエスは言われた。" },
+  th: { almighty: "พระเจ้าผู้ทรงมหิทธิฤทธิ์ตรัสว่า", god: "พระเจ้าตรัสว่า", jesus: "พระเยซูเจ้าตรัสว่า" },
+};
+
+function extractEpisodeNumberPrefix(zhTitle: string, enTitle: string): { zhPrefix: string; enPrefix: string } {
+  const mZh = /^(\d{1,4})[\s　.]+/.exec((zhTitle || "").trim());
+  const mEn = /^(\d{1,4})[.\s]+/.exec((enTitle || "").trim());
+  return {
+    zhPrefix: mZh ? mZh[1] : "",
+    enPrefix: mEn ? `${mEn[1]}. ` : mZh ? `${mZh[1]}. ` : "",
+  };
+}
+
+function resolveGodSaysOpeningPrefix(
+  zhPrefix: string,
+  enPrefix: string,
+  catalog: LanguageCatalog | undefined,
+  rule: PunctuationRule,
+): string {
+  const cleanZh = (zhPrefix || "").trim();
+  const cleanEn = (enPrefix || "").trim();
+
+  // 1. Exact lookup against catalog.commonFixedTerms (populated from 特殊摘自 rows 45-55 or 新常用语)
+  const bareZhSpeaker = cleanZh.replace(/[“"«„「『\s]+$/u, "").replace(/[：:]$/u, "").trim();
+  const bareEnSpeaker = cleanEn.replace(/[“"«„"'\s]+$/u, "").replace(/[,:：]$/u, "").trim().toLowerCase();
+
+  let exactSpeaker = "";
+  if (catalog && (bareZhSpeaker || bareEnSpeaker)) {
+    exactSpeaker =
+      (bareZhSpeaker &&
+        (catalog.commonFixedTerms.get(`${bareZhSpeaker}：`) ||
+          catalog.commonFixedTerms.get(`${bareZhSpeaker}:`) ||
+          catalog.commonFixedTerms.get(bareZhSpeaker))) ||
+      (bareEnSpeaker &&
+        (catalog.commonFixedTerms.get(`${bareEnSpeaker},`) ||
+          catalog.commonFixedTerms.get(`${bareEnSpeaker}:`) ||
+          catalog.commonFixedTerms.get(bareEnSpeaker))) ||
+      "";
+  }
+
+  const hasAlmighty = /全能神说|全能神的话/.test(cleanZh) || /almighty god says/i.test(cleanEn);
+  const hasGod = !hasAlmighty && (/神说|神的话/.test(cleanZh) || /\bgod says|\bgod said|\bgod's words say/i.test(cleanEn));
+  const hasJesus = /主耶稣说/.test(cleanZh) || /lord jesus says|lord jesus said/i.test(cleanEn);
+
+  if (!exactSpeaker && !hasAlmighty && !hasGod && !hasJesus) {
+    return rule.doubleOpen;
+  }
+
+  const localSet = LOCAL_GOD_SAYS_PREFIX[rule.langCode] ?? LOCAL_GOD_SAYS_PREFIX.en;
+  let speaker = exactSpeaker;
+  if (!speaker) {
+    if (hasAlmighty) {
+      speaker = catalog?.godSaysText?.trim() || localSet.almighty;
+    } else if (hasJesus) {
+      speaker = catalog?.commonFixedTerms.get("主耶稣说：")?.trim() || localSet.jesus;
+    } else {
+      speaker =
+        catalog?.commonFixedTerms.get("神说：")?.trim() ||
+        catalog?.commonFixedTerms.get("神说")?.trim() ||
+        localSet.god;
+    }
+  }
+
+  speaker = speaker.trim();
+  if (rule.doubleOpen.endsWith(" ")) {
+    // e.g. French "« "
+    return `${speaker} ${rule.doubleOpen}`;
+  }
+  if (NO_SPACE_LANGS.has(rule.langCode)) {
+    return `${speaker}${rule.doubleOpen}`;
+  }
+  return `${speaker} ${rule.doubleOpen}`;
+}
+
+function stripLeadingPrefixAndQuotes(text: string): string {
+  let s = (text || "").trim();
+  s = s.replace(/^[^“"«„「『]{1,50}[:：]\s*/, "").trim();
+  s = stripOuterDoubleQuotes(s).trim();
+  return s;
+}
+
+const EMBEDDED_BIBLE_REF_IN_QUOTE_RE =
+  /([’'‘»”"]\s*)([（(][^()（）\n]{2,35}?\d+\s*[,:：]\s*\d+[^()（）\n]*[)）])/gu;
+
+function buildGodWordsRunsFromParts(
+  openingPrefix: string,
+  bodyText: string,
+  closingText: string,
+  citeText: string,
+  trailingAfterCite: string,
+  font: string,
+  bodyHalfPt: number,
+  citationHalfPt: number,
+): DocxRun[] {
+  const runs: DocxRun[] = [];
+  if (openingPrefix) {
+    runs.push({ text: openingPrefix, color: "0000FF", bold: false, szHalfPt: bodyHalfPt, font });
+  }
+  if (bodyText) {
+    let pos = 0;
+    for (const m of bodyText.matchAll(EMBEDDED_BIBLE_REF_IN_QUOTE_RE)) {
+      const refStart = (m.index ?? 0) + m[1].length;
+      const refEnd = refStart + m[2].length;
+      if (refStart > pos) {
+        runs.push({ text: bodyText.slice(pos, refStart), color: "0000FF", bold: true, szHalfPt: bodyHalfPt, font });
+      }
+      runs.push({ text: m[2], color: "0000FF", bold: false, szHalfPt: citationHalfPt, font });
+      pos = refEnd;
+    }
+    if (pos < bodyText.length) {
+      runs.push({ text: bodyText.slice(pos), color: "0000FF", bold: true, szHalfPt: bodyHalfPt, font });
+    }
+  }
+  if (closingText) {
+    runs.push({ text: closingText, color: "0000FF", bold: false, szHalfPt: bodyHalfPt, font });
+  }
+  if (citeText) {
+    runs.push({ text: citeText, color: "0000FF", bold: false, szHalfPt: citationHalfPt, font });
+  }
+  if (trailingAfterCite) {
+    runs.push({ text: trailingAfterCite, color: "0000FF", bold: false, szHalfPt: bodyHalfPt, font });
+  }
+  return runs;
+}
+
+const QUOTED_PHRASE_RE =
+  /(?:“[^”\n]{1,140}”|"[^"\n]{1,140}"|«\s*[^»\n]{1,140}\s*»|„[^“”\n]{1,140}[“”]|「[^」\n]{1,140}」|『[^』\n]{1,140}』)/g;
+
+function buildNarrationRunsWithBlueIdioms(
+  targetText: string,
+  blueIdiomCount: number,
+  enNarrationText: string,
+  enBlueIdiomTexts: string[],
+  font: string,
+  bodyHalfPt: number,
+): DocxRun[] {
+  if (!targetText) return [];
+  if (blueIdiomCount <= 0) {
+    return [{ text: targetText, bold: false, szHalfPt: bodyHalfPt, font }];
+  }
+
+  const targetMatches = [...targetText.matchAll(QUOTED_PHRASE_RE)];
+  if (targetMatches.length === 0) {
+    return [{ text: targetText, bold: false, szHalfPt: bodyHalfPt, font }];
+  }
+
+  // Decide which quoted spans in targetText correspond to blue idioms
+  const enQuotes = [...(enNarrationText || "").matchAll(QUOTED_PHRASE_RE)].map((m) => m[0]);
+  const blueIndices = new Set<number>();
+
+  if (enQuotes.length === targetMatches.length && enBlueIdiomTexts.length > 0) {
+    enQuotes.forEach((eq, qi) => {
+      const kEq = normMatchKey(eq);
+      if (enBlueIdiomTexts.some((bt) => normMatchKey(bt).includes(kEq) || kEq.includes(normMatchKey(bt)))) {
+        blueIndices.add(qi);
+      }
+    });
+  }
+
+  if (blueIndices.size === 0) {
+    for (let k = 0; k < Math.min(blueIdiomCount, targetMatches.length); k += 1) {
+      blueIndices.add(k);
+    }
+  }
+
+  const runs: DocxRun[] = [];
+  let pos = 0;
+  targetMatches.forEach((m, qi) => {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (start > pos) {
+      runs.push({ text: targetText.slice(pos, start), bold: false, szHalfPt: bodyHalfPt, font });
+    }
+    if (blueIndices.has(qi)) {
+      runs.push({
+        text: m[0],
+        color: "0000FF",
+        bold: false,
+        szHalfPt: bodyHalfPt,
+        font,
+      });
+    } else {
+      runs.push({ text: m[0], bold: false, szHalfPt: bodyHalfPt, font });
+    }
+    pos = end;
+  });
+  if (pos < targetText.length) {
+    runs.push({ text: targetText.slice(pos), bold: false, szHalfPt: bodyHalfPt, font });
+  }
+  return runs;
+}
+
+function buildHymnLyricsRuns(
+  text: string,
+  font: string,
+  bodyHalfPt: number,
+): DocxRun[] {
+  if (!text) return [];
+  const numM = /^([0-9०-९၀-၉០-៩]+[\s\u3000]+)([\s\S]+)$/.exec(text);
+  if (numM) {
+    return [
+      { text: numM[1], color: "0000FF", bold: false, szHalfPt: bodyHalfPt, font },
+      { text: numM[2], color: "0000FF", bold: true, szHalfPt: bodyHalfPt, font },
+    ];
+  }
+  return [{ text, color: "0000FF", bold: true, szHalfPt: bodyHalfPt, font }];
+}
+
+function findScriptGodWordsOverride(
+  bodyZh: string,
+  bodyEn: string,
+  allScriptRows: ExtendedScriptRow[],
+  approxCursor: number,
+  rule: PunctuationRule,
+): { hasTranslation: boolean; text: string; scannedEndCursor: number } {
+  const normBodyZh = normMatchKey(bodyZh);
+  const normBodyEn = normMatchKey(bodyEn);
+  if (!normBodyZh && !normBodyEn) {
+    return { hasTranslation: false, text: "", scannedEndCursor: approxCursor };
+  }
+
+  const from = Math.max(0, approxCursor);
+  const to = Math.min(allScriptRows.length, approxCursor + 35);
+  const matchedTranslations: string[] = [];
+  let lastIdx = approxCursor;
+  let consecutiveNonMatchingDialogue = 0;
+
+  for (let i = from; i < to; i += 1) {
+    const r = allScriptRows[i];
+    const rZh = normMatchKey(r.chinese);
+    const rEn = normMatchKey(r.english);
+    const hitZh = rZh.length >= 5 && normBodyZh.includes(rZh.slice(0, Math.min(12, rZh.length)));
+    const hitEn = rEn.length >= 8 && normBodyEn.includes(rEn.slice(0, Math.min(16, rEn.length)));
+    const tgt = (r.targetLanguage || "").trim();
+    const isTranslatedLine = Boolean(tgt && !/no need to translate|不用翻/i.test(tgt));
+
+    if (hitZh || hitEn) {
+      consecutiveNonMatchingDialogue = 0;
+      lastIdx = Math.max(lastIdx, i + 1);
+      if (isTranslatedLine) {
+        matchedTranslations.push(tgt);
+      }
+    } else if (isTranslatedLine && (rZh.length >= 5 || rEn.length >= 8)) {
+      // Subsequent narration segment has begun -> stop immediately so we never steal a later quote block!
+      consecutiveNonMatchingDialogue += 1;
+      if (consecutiveNonMatchingDialogue >= 2 || matchedTranslations.length > 0) {
+        break;
+      }
+    }
+  }
+
+  return {
+    hasTranslation: matchedTranslations.length > 0,
+    text: joinTargetParts(matchedTranslations, rule),
+    scannedEndCursor: lastIdx,
+  };
+}
+
+interface NarrationAlignGroup {
+  kind: "narration_group";
+  zhText: string;
+  enText: string;
+  blueIdiomCount: number;
+  enBlueIdioms: string[];
+}
+
+interface GodBlockGroup {
+  kind: "god_words_block";
+  seg: DocxStyledSegment;
+}
+
+type AlignedSegmentUnit = NarrationAlignGroup | GodBlockGroup;
+
+function groupSegmentsForAlignment(segments: DocxStyledSegment[]): AlignedSegmentUnit[] {
+  const units: AlignedSegmentUnit[] = [];
+  let curNarZh = "";
+  let curNarEn = "";
+  let curBlueCount = 0;
+  let curEnBlue: string[] = [];
+
+  const flushNar = () => {
+    if (curNarZh.trim() || curNarEn.trim()) {
+      units.push({
+        kind: "narration_group",
+        zhText: curNarZh.trim(),
+        enText: curNarEn.trim(),
+        blueIdiomCount: curBlueCount,
+        enBlueIdioms: curEnBlue,
+      });
+    }
+    curNarZh = "";
+    curNarEn = "";
+    curBlueCount = 0;
+    curEnBlue = [];
+  };
+
+  for (const seg of segments) {
+    if (seg.kind === "god_words_block") {
+      flushNar();
+      units.push({ kind: "god_words_block", seg });
+    } else if (seg.kind === "citation") {
+      // Standalone inline citation inside cell
+      flushNar();
+      units.push({
+        kind: "god_words_block",
+        seg: {
+          kind: "god_words_block",
+          zhText: seg.zhText,
+          prefixZh: "",
+          bodyZh: "",
+          closingZh: "",
+          citationZh: seg.citationZh ?? seg.zhText,
+        },
+      });
+    } else {
+      curNarZh += seg.zhText;
+      if (seg.enText && seg.kind === "dialogue" && !curNarEn) {
+        curNarEn = seg.enText;
+      }
+      if (seg.kind === "blue_idiom") {
+        const quoteCountInSpan = (seg.zhText.match(QUOTED_PHRASE_RE) || []).length;
+        curBlueCount += Math.max(1, quoteCountInSpan);
+        if (seg.enText) curEnBlue.push(seg.enText);
+      }
+    }
+  }
+  flushNar();
+  return units;
+}
+
+function appendSpaceIfNeeded(runs: DocxRun[], noSpaceLang: boolean): void {
+  if (noSpaceLang || runs.length === 0) return;
+  const last = runs[runs.length - 1];
+  if (!last.text || /[\s“"«„]$/.test(last.text)) return;
+  last.text += " ";
+}
+
+function mergeAdjacentRuns(runs: DocxRun[]): DocxRun[] {
+  const merged: DocxRun[] = [];
+  for (const r of runs) {
+    if (!r.text) continue;
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.color === r.color &&
+      Boolean(prev.bold) === Boolean(r.bold) &&
+      Boolean(prev.italic) === Boolean(r.italic) &&
+      prev.szHalfPt === r.szHalfPt &&
+      prev.font === r.font
+    ) {
+      prev.text += r.text;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResult {
+  const { langName, rule, templateDocx, scriptDoc, catalog, specialProfiles = [], dropEnglishColumn } = input;
+  const allScriptRows = scriptDoc.rows;
+  const typo = getLanguageTypographySpec(langName || rule.langCode);
+  const noSpaceLang = NO_SPACE_LANGS.has(rule.langCode);
+  const previewRows: WorkflowRowPreview[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < templateDocx.rows.length; i += 1) {
+    const row = templateDocx.rows[i];
+    const zh = row.cells[0]?.text ?? "";
+    const en = row.cells[1]?.text ?? "";
+    const semantic: DocxCellSemantic = classifyDocxRow(row);
+    const nextRow = templateDocx.rows[i + 1];
+    const prevSemantic = i > 0 ? classifyDocxRow(templateDocx.rows[i - 1]) : "dialogue";
+
+    if (!zh.trim() && !en.trim()) {
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status: "skipped",
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: "",
+        note: "空行保留",
+      });
+      continue;
+    }
+
+    if (semantic === "ellipsis") {
+      const targetAfter = "............";
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status: "matched",
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter,
+        targetRuns: [
+          {
+            text: targetAfter,
+            color: "0000FF",
+            bold: false,
+            szHalfPt: typo.bodyHalfPt,
+            font: typo.fontFamily,
+          },
+        ],
+        note: "省略号分隔行",
+      });
+      continue;
+    }
+
+    if (semantic === "title") {
+      const { enPrefix } = extractEpisodeNumberPrefix(zh, en);
+      const cleanTitleZh = zh.replace(/^\d{1,4}[\s　.]+/, "").trim();
+      const cleanTitleEn = en.replace(/^\d{1,4}[.\s]+/, "").trim();
+      const { span, nextCursor } = alignParagraphToScriptRows(cleanTitleZh, cleanTitleEn, allScriptRows, cursor, {
+        minStartScore: 0.45,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+      let targetTitle = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      if (targetTitle && enPrefix && !/^\d/.test(targetTitle)) {
+        targetTitle = `${enPrefix}${targetTitle}`;
+      }
+      targetTitle = applyLanguageSpecialCleanup(targetTitle, rule.langCode, { isTitle: true });
+      const titleIsBlue = Boolean(row.cells[1]?.hasBlue || row.cells[0]?.hasBlue);
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status: targetTitle ? "matched" : "missing",
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: targetTitle,
+        targetRuns: targetTitle
+          ? [
+              {
+                text: targetTitle,
+                ...(titleIsBlue ? { color: "0000FF" } : {}),
+                bold: true,
+                szHalfPt: typo.titleHalfPt,
+                font: typo.fontFamily,
+              },
+            ]
+          : undefined,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note: targetTitle ? "标题已对齐剧本" : "未在剧本中找到标题译文",
+        ...(targetTitle ? {} : { comment: "未匹配到标题外文，请人工核对" }),
+      });
+      continue;
+    }
+
+    if (semantic === "author") {
+      const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+        minStartScore: 0.65,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+      const targetAuthor = applyLanguageSpecialCleanup(
+        joinTargetParts(
+          span.rows.map((r) => r.targetLanguage).filter((t) => !/^no need to translate/i.test(t)),
+          rule,
+        ),
+        rule.langCode,
+      );
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status: targetAuthor ? "matched" : "warning",
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: targetAuthor,
+        targetRuns: targetAuthor
+          ? [
+              {
+                text: targetAuthor,
+                bold: false,
+                szHalfPt: typo.authorHalfPt,
+                font: typo.fontFamily,
+              },
+            ]
+          : undefined,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note: targetAuthor ? "作者/地区行已对齐" : "剧本未包含作者行译文，请按本语种惯例补充",
+        ...(targetAuthor ? {} : { comment: "剧本缺作者行外文译文，请补充（如 By ...）" }),
+      });
+      continue;
+    }
+
+    if (semantic === "citation") {
+      const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+        minStartScore: 0.6,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+
+      const isAfterLyrics = prevSemantic === "hymn_lyrics" || prevSemantic === "ellipsis";
+      const scriptCite = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      const converted = formatArticleCitation(
+        zh || en,
+        prevSemantic,
+        catalog,
+        rule,
+        isAfterLyrics,
+      );
+
+      let finalCite = converted;
+      let status: WorkflowRowPreview["status"] = "matched";
+      let note = isAfterLyrics ? "诗歌/独立摘自（破折号版）" : "文章摘自（括号版）";
+      let comment: string | undefined;
+
+      if (!catalog && scriptCite) {
+        finalCite = formatArticleCitation(scriptCite, prevSemantic, undefined, rule, isAfterLyrics);
+        status = "warning";
+        note = "离线模式：已将剧本摘自转为文章格式，建议加载云端总表复核";
+      } else if (!catalog && /[\u4e00-\u9fa5]/.test(finalCite)) {
+        status = "warning";
+        note = "离线模式：剧本无摘自译文，需加载云端摘自表替换";
+        comment = "请加载云端摘自表替换该段外文摘自";
+      } else if (catalog && finalCite === (zh || en).trim()) {
+        finalCite = scriptCite || converted;
+        status = "warning";
+        note = "摘自表未精准命中，暂保留底稿/剧本内容";
+        comment = "云端摘自表未命中该篇目，请核对摘自格式";
+      }
+
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status,
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: finalCite,
+        targetRuns: finalCite
+          ? [
+              {
+                text: finalCite,
+                color: "0000FF",
+                bold: false,
+                szHalfPt: typo.citationHalfPt,
+                font: typo.fontFamily,
+              },
+            ]
+          : undefined,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note,
+        ...(comment ? { comment } : {}),
+      });
+      continue;
+    }
+
+    if (semantic === "hymn_title") {
+      const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+        minStartScore: 0.6,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+      const scriptTitle = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      const cleanZhHymn = normMatchKey(stripLeadingHymnNumber(zh));
+      const cleanEnHymn = normMatchKey(stripLeadingHymnNumber(en));
+      const hymnMatch = catalog
+        ? catalog.hymns.find(
+            (h) =>
+              (cleanZhHymn && normMatchKey(stripLeadingHymnNumber(h.zhTitle)) === cleanZhHymn) ||
+              (cleanEnHymn && normMatchKey(stripLeadingHymnNumber(h.enTitle)) === cleanEnHymn),
+          )
+        : undefined;
+      const catTitle = hymnMatch?.targetTitle?.trim() ?? "";
+      const cleanScriptTitle = stripLeadingHymnNumber(scriptTitle);
+
+      const finalTitle = catTitle || cleanScriptTitle || scriptTitle;
+      let status: WorkflowRowPreview["status"] = finalTitle ? "matched" : "warning";
+      let note = catTitle
+        ? "诗歌标题已从诗歌目录定稿匹配"
+        : scriptTitle
+          ? "诗歌标题已从剧本对齐"
+          : "离线模式：待从云端诗歌目录提取歌名";
+      let comment: string | undefined;
+
+      if (catTitle && cleanScriptTitle && normMatchKey(cleanScriptTitle) !== normMatchKey(catTitle)) {
+        status = "warning";
+        note = `已采用诗歌目录定稿歌名（剧本原为：${scriptTitle}）`;
+        comment = `剧本歌名与诗歌目录不一致（剧本原为：${scriptTitle}），已替换为目录定稿歌名请复核`;
+      } else if (!finalTitle) {
+        status = "warning";
+        comment = "未找到诗歌标题外文，请加载云端诗歌目录或从诗歌本补充";
+      }
+
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status,
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: finalTitle,
+        targetRuns: finalTitle
+          ? [
+              {
+                text: finalTitle,
+                color: "0000FF",
+                bold: true,
+                szHalfPt: typo.bodyHalfPt,
+                font: typo.fontFamily,
+              },
+            ]
+          : undefined,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note,
+        ...(comment ? { comment } : {}),
+      });
+      continue;
+    }
+
+    if (semantic === "hymn_lyrics") {
+      const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+        minStartScore: 0.6,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+      const scriptLyrics = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      const libLyrics = catalog ? lookupHymnLineInCatalog(zh, en, catalog, rule) : null;
+      const catalogHasHymnLyrics = Boolean(catalog?.hymns.some((h) => h.lines.length > 0));
+
+      let finalLyrics = libLyrics?.found ? libLyrics.targetText : scriptLyrics;
+      let status: WorkflowRowPreview["status"] = finalLyrics ? "matched" : "missing";
+      let note = libLyrics?.found ? libLyrics.note : "已采用剧本表格诗歌歌词并规范数字序号";
+      let comment: string | undefined;
+
+      // Fallback for 神话语诗歌 (when script marks lyrics "No need to translate" and user only provides a hymn title directory + single-article docs)
+      if (!finalLyrics && catalog && catalog.articleDocsCache.size > 0) {
+        const stanzaNumM = /^(\d+)[\s\u3000]+([\s\S]+)$/.exec(zh.trim());
+        const enBody = en.trim().replace(/^(?:\d+\s+|Chorus:\s*)/i, "");
+        const zhBody = stanzaNumM ? stanzaNumM[2] : zh.trim().replace(/^伴唱[：:]\s*/, "");
+        const godHit = lookupGodWordsInCatalog(zhBody, enBody, catalog, rule, specialProfiles);
+        if (godHit.found && godHit.targetText) {
+          let cleanBody = stripLeadingPrefixAndQuotes(godHit.targetText);
+          const pChar = rule.sentencePeriodChar ?? ".";
+          if (
+            pChar &&
+            /[。.]\s*[”"']?$/.test(zhBody.trim()) &&
+            /\p{L}$/u.test(cleanBody)
+          ) {
+            cleanBody += pChar;
+          }
+          finalLyrics = stanzaNumM ? `${stanzaNumM[1]}  ${cleanBody}` : cleanBody;
+          status = godHit.isTruncatedOrModified ? "warning" : "matched";
+          note = `神话语诗歌：已从单篇神话库匹配 (${godHit.note})`;
+          if (godHit.comment) comment = godHit.comment;
+        }
+      }
+
+      if (finalLyrics) {
+        finalLyrics = applyArticleTypographyRules(finalLyrics, rule, {
+          isHymnLine: true,
+          digitMap: catalog?.digitMap,
+        });
+      }
+      if (!libLyrics?.found && catalog && catalogHasHymnLyrics && !finalLyrics) {
+        status = "missing";
+        note = "剧本与诗歌库均未命中歌词";
+        comment = "诗歌歌词未在云端诗歌库命中，请核对原文及数字序号格式";
+      } else if (!libLyrics?.found && catalog && catalogHasHymnLyrics && scriptLyrics) {
+        status = "warning";
+        note = "诗歌库未命中，暂保留剧本歌词";
+        comment = "诗歌歌词未在云端诗歌库命中，请核对原文及数字序号格式";
+      } else if (!finalLyrics) {
+        status = "missing";
+        note = "剧本未含该段诗歌译文（神话语诗歌可通过云端单篇库自动补摘）";
+        comment = "剧本未提供该段诗歌译文，请核对或连接云端单篇库提取";
+      }
+
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status,
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: finalLyrics,
+        targetRuns: finalLyrics ? buildHymnLyricsRuns(finalLyrics, typo.fontFamily, typo.bodyHalfPt) : undefined,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note,
+        ...(comment ? { comment } : {}),
+      });
+      continue;
+    }
+
+    if (semantic === "bible") {
+      const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+        minStartScore: 0.55,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+      const scriptBible = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      const libBible = catalog ? lookupBibleInCatalog(zh, en, catalog, specialProfiles) : null;
+      const finalBible = applyLanguageSpecialCleanup(
+        libBible?.found ? libBible.targetText : scriptBible,
+        rule.langCode,
+        { isBible: true },
+      );
+      const bibleComments = libBible?.comment
+        ? [libBible.comment]
+        : collectLanguageSpecialComments(`${finalBible} ${zh} ${en}`, rule.langCode, {
+            isBible: true,
+            customProfiles: specialProfiles,
+          });
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status: finalBible ? (libBible?.found && !libBible.fromOnlineBible ? "matched" : "warning") : "missing",
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: finalBible,
+        targetRuns: finalBible
+          ? [
+              {
+                text: finalBible,
+                color: "0000FF",
+                bold: false,
+                szHalfPt: typo.bodyHalfPt,
+                font: typo.fontFamily,
+              },
+            ]
+          : undefined,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note: libBible?.found
+          ? libBible.note
+          : finalBible
+            ? "离线模式：暂保留剧本经文，建议核对语种圣经库"
+            : "圣经库未命中，请补充经文",
+        ...(bibleComments.length > 0
+          ? { comment: bibleComments.join("；") }
+          : !libBible?.found
+            ? { comment: "请核对本语种圣经库经文（注意基督教/天主教版本）" }
+            : {}),
+      });
+      continue;
+    }
+
+    if (semantic === "mixed_god_words") {
+      const rawSegments = extractStyledSegmentsFromRow(row);
+      const units = groupSegmentsForAlignment(rawSegments);
+
+      if (units.length > 0) {
+        const allRuns: DocxRun[] = [];
+        const allLines: string[] = [];
+        const notes: string[] = [];
+        const comments: string[] = [];
+        let rowHasWarning = false;
+        let rowHasMissingNarration = false;
+        let matchedNarrationCount = 0;
+
+        for (let ui = 0; ui < units.length; ui += 1) {
+          const unit = units[ui];
+          if (unit.kind === "narration_group") {
+            // Strip leading comma/punctuation when English/target starts a fresh sentence after a citation
+            const alignZh = unit.zhText.replace(/^[，,、\s]+/, "").trim() || unit.zhText;
+            const alignEn = unit.enText.replace(/^[.,;\s]+/, "").trim() || unit.enText;
+            const { span, nextCursor } = alignParagraphToScriptRows(
+              alignZh,
+              alignEn,
+              allScriptRows,
+              cursor,
+              { minStartScore: 0.32 },
+            );
+            if (span.rows.length > 0) {
+              cursor = nextCursor;
+              matchedNarrationCount += 1;
+              allLines.push(...span.rows.map((r) => r.line || String(r.rowIndex)));
+              const rawDialogue = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+              const cleaned = applyLanguageSpecialCleanup(rawDialogue, rule.langCode);
+              const segRuns = buildNarrationRunsWithBlueIdioms(
+                cleaned,
+                unit.blueIdiomCount,
+                unit.enText,
+                unit.enBlueIdioms,
+                typo.fontFamily,
+                typo.bodyHalfPt,
+              );
+              appendSpaceIfNeeded(allRuns, noSpaceLang);
+              allRuns.push(...segRuns);
+              const narComments = collectLanguageSpecialComments(cleaned, rule.langCode, {
+                customProfiles: specialProfiles,
+              });
+              comments.push(...narComments);
+            } else {
+              rowHasMissingNarration = true;
+              comments.push(`段落中「${alignZh.slice(0, 14)}…」未在剧本中对齐到译文`);
+            }
+          } else {
+            // god_words_block
+            const blk = unit.seg;
+            const openingPrefix = resolveGodSaysOpeningPrefix(
+              blk.prefixZh || "",
+              blk.prefixEn || "",
+              catalog,
+              rule,
+            );
+            const scriptOverride = findScriptGodWordsOverride(
+              blk.bodyZh || "",
+              blk.bodyEn || "",
+              allScriptRows,
+              cursor,
+              rule,
+            );
+            if (scriptOverride.scannedEndCursor > cursor) {
+              cursor = scriptOverride.scannedEndCursor;
+            }
+
+            let godBodyText = "";
+            let citeText = "";
+            let needsCloudGod = false;
+            let needsCloudCite = false;
+
+            const rawCiteCandidate = (blk.citationZh || blk.citationEn || "").trim();
+            const isInlineBibleBlock = Boolean(
+              rawCiteCandidate &&
+                !/《话|《神|The Word|Follow the Lamb|跟随羔羊/i.test(rawCiteCandidate) &&
+                /\d+\s*[,:：]\s*\d+/.test(rawCiteCandidate),
+            );
+
+            if (scriptOverride.hasTranslation) {
+              godBodyText = stripLeadingPrefixAndQuotes(
+                applyLanguageSpecialCleanup(scriptOverride.text, rule.langCode, { isGodWords: true }),
+              );
+              rowHasWarning = true;
+              notes.push("检测到剧本含该段神的话/截取译文，已保留并标注批注");
+              comments.push("剧本存在神话译文（疑涉半句截取或改动），请核对单篇原文及引号边界");
+            } else if (isInlineBibleBlock) {
+              if (catalog) {
+                const bibRes = lookupBibleInCatalog(
+                  `${blk.bodyZh || ""} ${blk.citationZh || ""}`.trim(),
+                  `${blk.bodyEn || ""} ${blk.citationEn || ""}`.trim(),
+                  catalog,
+                  specialProfiles,
+                );
+                if (bibRes.found && bibRes.targetText) {
+                  godBodyText = stripLeadingPrefixAndQuotes(bibRes.targetText);
+                  citeText = bibRes.targetCitationRef || "";
+                  notes.push(bibRes.note);
+                  if (bibRes.fromOnlineBible) rowHasWarning = true;
+                  if (bibRes.comment) comments.push(bibRes.comment);
+                } else {
+                  godBodyText = "[待圣经库补齐经文]";
+                  citeText = `[待核对圣经章节: ${rawCiteCandidate}]`;
+                  needsCloudGod = true;
+                  rowHasWarning = true;
+                  notes.push(bibRes.note);
+                  if (bibRes.comment) comments.push(bibRes.comment);
+                }
+              } else {
+                godBodyText = "[待圣经库补齐经文]";
+                citeText = `[待替换圣经章节: ${rawCiteCandidate}]`;
+                needsCloudGod = true;
+                rowHasWarning = true;
+              }
+            } else if (catalog && (blk.bodyZh || blk.bodyEn)) {
+              const libRes = lookupGodWordsInCatalog(
+                `${blk.prefixZh || ""}${blk.bodyZh || ""}`,
+                `${blk.prefixEn || ""}${blk.bodyEn || ""}`,
+                catalog,
+                rule,
+                specialProfiles,
+              );
+              if (libRes.found) {
+                godBodyText = stripLeadingPrefixAndQuotes(libRes.targetText);
+                notes.push(libRes.note);
+                if (libRes.isTruncatedOrModified) rowHasWarning = true;
+                if (libRes.comment) comments.push(libRes.comment);
+              } else {
+                godBodyText = "[待单篇库补齐神话]";
+                needsCloudGod = true;
+                rowHasWarning = true;
+                notes.push(libRes.note);
+                if (libRes.comment) comments.push(libRes.comment);
+              }
+            } else if (blk.bodyZh || blk.bodyEn) {
+              godBodyText = "[待云端单篇补摘神话]";
+              needsCloudGod = true;
+              rowHasWarning = true;
+            }
+
+            if (!isInlineBibleBlock && (blk.citationZh || blk.citationEn)) {
+              if (catalog) {
+                const formatted = formatArticleCitation(
+                  blk.citationZh || blk.citationEn || "",
+                  "god_words",
+                  catalog,
+                  rule,
+                  false,
+                );
+                if (formatted && !/[\u4e00-\u9fa5]/.test(formatted)) {
+                  citeText = formatted;
+                } else {
+                  citeText = `[待核对摘自: ${(blk.citationZh || blk.citationEn || "").slice(0, 28)}]`;
+                  needsCloudCite = true;
+                  rowHasWarning = true;
+                }
+              } else {
+                const rawC = blk.citationZh || blk.citationEn || "";
+                citeText = `[待替换摘自: ${rawC.slice(0, 28)}${rawC.length > 28 ? "…" : ""}]`;
+                needsCloudCite = true;
+                rowHasWarning = true;
+              }
+            }
+
+            if (needsCloudGod || needsCloudCite) {
+              comments.push(
+                isInlineBibleBlock
+                  ? "混合段含圣经经文引用（剧本标记无需翻译），请加载云端圣经库自动补齐"
+                  : "混合段含神的话/摘自（剧本标记无需翻译），请加载云端单篇库与摘自表自动补齐",
+              );
+            }
+
+            const hasNextUnit = ui < units.length - 1;
+            const hasQuoteBody = Boolean(godBodyText);
+            const closingQuote = hasQuoteBody ? rule.doubleClose : "";
+            const hasPeriodTrailing = Boolean(
+              (blk.trailingPunctEn && blk.trailingPunctEn.includes(".")) ||
+                (blk.trailingPunctZh && /[。.]/.test(blk.trailingPunctZh)) ||
+                hasNextUnit,
+            );
+            const periodChar = rule.sentencePeriodChar ?? ".";
+            const needsPeriodAfter =
+              !rule.periodInsideQuoteNotAfterCitation &&
+              rule.periodMode !== "inside" &&
+              hasPeriodTrailing &&
+              periodChar !== "";
+
+            if (hasQuoteBody && !godBodyText.startsWith("[待")) {
+              godBodyText = (normalizeBlockInnerQuotes([godBodyText], rule)[0] ?? godBodyText).trim();
+              // Move declarative trailing period outside closing quote when periodMode is outside (or when citation follows)
+              if (
+                (rule.periodMode === "outside" || Boolean(citeText)) &&
+                !rule.periodInsideQuoteNotAfterCitation &&
+                /(?<!\.)\.$/.test(godBodyText)
+              ) {
+                godBodyText = godBodyText.slice(0, -1).trim();
+              } else if (
+                (rule.periodInsideQuoteNotAfterCitation || (rule.periodMode === "inside" && !citeText)) &&
+                periodChar &&
+                hasPeriodTrailing &&
+                /[。.]\s*$/.test((blk.bodyZh || "").trim()) &&
+                /\p{L}$/u.test(godBodyText)
+              ) {
+                // Ensure inside-quote period (e.g. Slovak) stays inside bold bodyText
+                godBodyText = `${godBodyText}${periodChar}`;
+              }
+            }
+
+            if (citeText && needsPeriodAfter) {
+              citeText = citeText.replace(/\.\s*$/, "").trim();
+            }
+
+            let closingRunText = closingQuote;
+            let trailingAfterCite = "";
+            if (citeText) {
+              if (hasQuoteBody && !noSpaceLang) closingRunText += " ";
+              if (needsPeriodAfter) trailingAfterCite = periodChar;
+              if (hasNextUnit && !noSpaceLang) trailingAfterCite += " ";
+            } else if (hasQuoteBody) {
+              if (needsPeriodAfter && !/[.!?。！？]$/.test(godBodyText)) {
+                closingRunText += periodChar;
+              }
+              if (hasNextUnit && !noSpaceLang) closingRunText += " ";
+            }
+
+            appendSpaceIfNeeded(allRuns, noSpaceLang);
+            allRuns.push(
+              ...buildGodWordsRunsFromParts(
+                hasQuoteBody ? openingPrefix : "",
+                godBodyText,
+                closingRunText,
+                citeText,
+                trailingAfterCite,
+                typo.fontFamily,
+                typo.bodyHalfPt,
+                typo.citationHalfPt,
+              ),
+            );
+          }
+        }
+
+        const mergedRuns = mergeAdjacentRuns(allRuns);
+        const combinedText = mergedRuns.map((r) => r.text).join("").trim();
+        const uniqueComments = [...new Set(comments.filter(Boolean))];
+        const uniqueNotes = [...new Set(notes.filter(Boolean))];
+
+        const status: WorkflowRowPreview["status"] =
+          rowHasMissingNarration && matchedNarrationCount === 0
+            ? "missing"
+            : rowHasWarning || rowHasMissingNarration
+              ? "warning"
+              : "matched";
+
+        previewRows.push({
+          rowIndex: i,
+          semantic,
+          status,
+          chinese: zh,
+          english: en,
+          targetBefore: "",
+          targetAfter: combinedText,
+          targetRuns: mergedRuns,
+          matchedScriptLines: allLines,
+          note:
+            uniqueNotes.join("；") ||
+            (status === "matched"
+              ? `混合段（叙述 + 神话 + 摘自）已分段精准对齐 ${allLines.length} 行`
+              : `混合段人话已对齐 ${allLines.length} 行，待云端补摘神话/摘自`),
+          ...(uniqueComments.length > 0 ? { comment: uniqueComments.join("；") } : {}),
+        });
+        continue;
+      }
+    }
+
+    if (semantic === "god_words") {
+      const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+        minStartScore: 0.55,
+      });
+      if (span.rows.length > 0) cursor = nextCursor;
+      const scriptTarget = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+
+      let finalTarget = scriptTarget;
+      let status: WorkflowRowPreview["status"] = "matched";
+      let note = "神的话段落";
+      let comment: string | undefined;
+
+      if (catalog) {
+        const libRes = lookupGodWordsInCatalog(zh, en, catalog, rule, specialProfiles);
+        if (libRes.found && !libRes.isTruncatedOrModified) {
+          finalTarget = libRes.targetText;
+          note = libRes.note;
+          if (libRes.comment) comment = libRes.comment;
+        } else {
+          finalTarget = scriptTarget || libRes.targetText;
+          status = finalTarget ? "warning" : "missing";
+          note = libRes.note;
+          comment = libRes.comment;
+        }
+      } else {
+        const hasNextCite = nextRow && classifyDocxRow(nextRow) === "citation";
+        if (finalTarget) {
+          finalTarget = applyArticleTypographyRules(finalTarget, rule, {
+            isGodWords: true,
+            hasCitationFollowing: hasNextCite,
+          });
+          status = "warning";
+          note = "离线模式：已按剧本拼接并套用标点，建议加载单篇库复核";
+        } else {
+          status = "missing";
+          note = "剧本未包含此段神的话，需云端单篇库补充";
+          comment = "需从单篇神话库查找补齐该段神的话";
+        }
+      }
+
+      let runs: DocxRun[] | undefined;
+      if (finalTarget) {
+        const mPrefix = /^([^“"«„「『]{1,50}?[:：]\s*[“"«„「『])([\s\S]+?)([”"»“」』][^\s]*)$/.exec(finalTarget);
+        if (mPrefix) {
+          runs = buildGodWordsRunsFromParts(
+            mPrefix[1],
+            mPrefix[2],
+            mPrefix[3],
+            "",
+            "",
+            typo.fontFamily,
+            typo.bodyHalfPt,
+            typo.citationHalfPt,
+          );
+        } else {
+          runs = [
+            {
+              text: finalTarget,
+              color: "0000FF",
+              bold: true,
+              szHalfPt: typo.bodyHalfPt,
+              font: typo.fontFamily,
+            },
+          ];
+        }
+      }
+
+      previewRows.push({
+        rowIndex: i,
+        semantic,
+        status,
+        chinese: zh,
+        english: en,
+        targetBefore: "",
+        targetAfter: finalTarget,
+        targetRuns: runs,
+        matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+        note,
+        ...(comment ? { comment } : {}),
+      });
+      continue;
+    }
+
+    // Standard dialogue / narration / speaker_heading paragraph
+    const rowSegments = extractStyledSegmentsFromRow(row);
+    const blueIdioms = rowSegments.filter((s) => s.kind === "blue_idiom");
+    const blueIdiomQuoteCount = blueIdioms.reduce(
+      (sum, s) => sum + Math.max(1, (s.zhText.match(QUOTED_PHRASE_RE) || []).length),
+      0,
+    );
+    const { span, nextCursor } = alignParagraphToScriptRows(zh, en, allScriptRows, cursor, {
+      minStartScore: 0.32,
+    });
+    if (span.rows.length > 0) cursor = nextCursor;
+    const targetDialogue = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+    const hasCitationInCatalog = catalog ? Boolean(findArticleInCatalog(catalog.articles, zh, zh, en)) : false;
+
+    const cleanedDialogue = applyLanguageSpecialCleanup(targetDialogue, rule.langCode);
+    const extraComments = collectLanguageSpecialComments(cleanedDialogue, rule.langCode, {
+      customProfiles: specialProfiles,
+    });
+    const combinedComment = !cleanedDialogue
+      ? "未对齐到剧本外文台词，请人工核对段落边界"
+      : extraComments.join("；");
+
+    const dialogueRuns = cleanedDialogue
+      ? buildNarrationRunsWithBlueIdioms(
+          cleanedDialogue,
+          blueIdiomQuoteCount,
+          en,
+          blueIdioms.map((b) => b.enText || "").filter(Boolean),
+          typo.fontFamily,
+          typo.bodyHalfPt,
+        )
+      : undefined;
+
+    previewRows.push({
+      rowIndex: i,
+      semantic,
+      status: cleanedDialogue ? (extraComments.length > 0 ? "warning" : "matched") : "missing",
+      chinese: zh,
+      english: en,
+      targetBefore: "",
+      targetAfter: cleanedDialogue,
+      targetRuns: dialogueRuns,
+      matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
+      note: cleanedDialogue
+        ? `台词对齐 ${span.rows.length} 行 (${Math.round(span.confidence * 100)}%)${
+            blueIdiomQuoteCount > 0 ? ` · 含 ${blueIdiomQuoteCount} 处蓝字俗语` : ""
+          }`
+        : hasCitationInCatalog
+          ? "未对齐到剧本行"
+          : "未在剧本中匹配到对应台词段落",
+      ...(combinedComment ? { comment: combinedComment } : {}),
+    });
+  }
+
+  return finalizeAndSelfCheckWorkflowResult(
+    {
+      workflowId: "script-to-article",
+      title: templateDocx.topParagraphs[0] || scriptDoc.title || "剧转文结果",
+      langName,
+      modeLabel: catalog ? "剧转文（云端单篇库已加载）" : "剧转文（本地离线对齐）",
+      rows: previewRows,
+      stats: computeStats(previewRows),
+      sourceDocx: templateDocx,
+      sourceScript: scriptDoc,
+      isRtl: isRtlLanguage(rule),
+      ...(dropEnglishColumn ? { dropEnglishColumn: true } : {}),
+    },
+    rule,
+  );
+}

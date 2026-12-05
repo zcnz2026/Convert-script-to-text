@@ -1,0 +1,64 @@
+name: Build & Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Desktop Build
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          if (!(Test-Path "node_modules/electron/dist/electron.exe")) {
+            node node_modules/electron/install.js
+          }
+
+      - name: Typecheck & run unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Package Windows Installer & Portable EXE
+        run: npm run dist:win
+
+      - name: Upload Windows artifacts to Actions run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ConvertScriptToText-Windows-x64
+          path: |
+            release/ConvertScriptToText-Setup-*.exe
+            release/ConvertScriptToText-Portable-*.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "剧本整理工作台 ${{ github.ref_name }} (Windows)"
+          generate_release_notes: true
+          body: |
+            ### 剧本整理工作台 ${{ github.ref_name }} — Windows 桌面版
+            - **安装版 (`ConvertScriptToText-Setup-*.exe`)**：支持自定义安装目录并自动生成桌面/开始菜单快捷方式。
+            - **绿色便携版 (`ConvertScriptToText-Portable-*.exe`)**：免安装单文件，下载后双击即可直接运行。
+          files: |
+            release/ConvertScriptToText-Setup-*.exe
+            release/ConvertScriptToText-Portable-*.exe
