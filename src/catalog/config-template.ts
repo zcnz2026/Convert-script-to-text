@@ -279,13 +279,25 @@ export function buildConfigTemplateXlsx(current?: Partial<CloudWorkspaceConfig>)
     ...buildPerLangPairs("默认", DEFAULT_LANG_SHEET_COLS),
   );
 
+  const tableKeyGroups: Array<Array<keyof PerLanguageSheetColumnConfig>> = [
+    ["catalogHeaderRow", "catalogZhBracketCol", "catalogTargetCiteCol", "catalogTargetBracketCiteCol", "catalogDocLinkCol"],
+    ["specialHeaderRow", "specialZhCol", "specialTargetCol"],
+    ["bibleHeaderRow", "bibleChapterCol", "bibleZhCol", "bibleTargetCol"],
+    ["hymnHeaderRow", "hymnZhCol", "hymnTargetCol", "hymnDocLinkCol"],
+    ["churchHymnHeaderRow", "churchHymnZhCol", "churchHymnTargetCol", "churchHymnDocLinkCol"],
+    ["idiomHeaderRow", "idiomZhCol", "idiomTargetCol"],
+    ["manuscriptZhColIndex", "manuscriptEnColIndex", "manuscriptTargetColIndex"],
+  ];
+
   for (const [lang, cfg] of Object.entries(current?.colsByLang ?? {})) {
     const merged = { ...DEFAULT_LANG_SHEET_COLS, ...cfg };
-    const diffs = buildPerLangPairs(lang, merged).filter((p, idx) => {
+    const pairs = buildPerLangPairs(lang, merged);
+    const activePairs = pairs.filter((p, idx) => {
       const def = buildPerLangPairs("默认", DEFAULT_LANG_SHEET_COLS)[idx];
-      return p.values.slice(2).join("|") !== def.values.slice(2).join("|");
+      const hasExplicitKey = (tableKeyGroups[idx] ?? []).some((k) => cfg[k] !== undefined);
+      return hasExplicitKey || p.values.slice(2).join("|") !== def.values.slice(2).join("|");
     });
-    colPairs.push(...diffs);
+    colPairs.push(...activePairs);
   }
 
   const colsTab: StyledSheetTab = {
@@ -373,9 +385,19 @@ function findSheet(map: Map<string, RichSheetGrid>, exact: string, prefixes: str
 }
 
 function isGuideRow(scope: string, values: string[]): boolean {
-  if (/[（()）]|说明|表头|备注|示例|标题/i.test(scope)) return true;
+  if (/说明|表头|备注|标题/i.test(scope)) return true;
+  if (/^越南语\s*[（(]\s*示例\s*[)）]$/i.test(scope.trim())) return true;
   const nonEmpty = values.filter(Boolean);
   return nonEmpty.length > 0 && nonEmpty.every((v) => !isColOrNumToken(v));
+}
+
+function normalizeScopeLangName(rawScope: string): string {
+  const cleaned = rawScope.replace(/[（(]\s*示例\s*[)）]/gi, "").trim();
+  if (/^(默认|通用|全部|ALL|公共)$/i.test(cleaned)) return cleaned;
+  const matched = BUILTIN_PUNCTUATION_RULES.find((r) =>
+    r.aliases.some((a) => a.toLowerCase() === cleaned.toLowerCase()),
+  );
+  return matched ? matched.langName : cleaned;
 }
 
 function applyColumnRow(
@@ -614,23 +636,30 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
   const gCols = findSheet(sheetsByName, CONFIG_TEMPLATE_SHEET_NAMES.cols, ["2_表内列位置定位", "2_列位置"]);
   if (gCols) {
     for (let r = 1; r < gCols.length; r += 1) {
-      const scope = cellStr(gCols, r, 0);
+      const rawScope = cellStr(gCols, r, 0);
       const tableName = cellStr(gCols, r, 1);
-      if (!scope || !tableName) continue;
+      if (!rawScope || !tableName) continue;
       const vals = Array.from({ length: 14 }, (_v, idx) => cellStr(gCols, r, idx + 2));
-      if (isGuideRow(scope, vals)) continue;
+      if (isGuideRow(rawScope, vals)) continue;
+      const scope = normalizeScopeLangName(rawScope);
+      if (!scope) continue;
       applyColumnRow(scope, tableName, vals, sourceCols, sharedSheets, defaultLangCols, langOverrides);
     }
   }
 
-  const colsByLang: Record<string, PerLanguageSheetColumnConfig> = {};
-  const defaultWasCustomized =
-    JSON.stringify(defaultLangCols) !== JSON.stringify(DEFAULT_LANG_SHEET_COLS);
+  const colsByLang: Record<string, Partial<PerLanguageSheetColumnConfig>> = {};
+  const defaultDiffPatch: Partial<PerLanguageSheetColumnConfig> = {};
+  for (const k of Object.keys(DEFAULT_LANG_SHEET_COLS) as Array<keyof PerLanguageSheetColumnConfig>) {
+    if (defaultLangCols[k] !== DEFAULT_LANG_SHEET_COLS[k]) {
+      (defaultDiffPatch as Record<string, unknown>)[k] = defaultLangCols[k];
+    }
+  }
+  const defaultWasCustomized = Object.keys(defaultDiffPatch).length > 0;
   const langKeysToEmit = defaultWasCustomized
     ? new Set([...Object.keys(linksByLang), ...langOverrides.keys()])
     : new Set([...langOverrides.keys()]);
   for (const l of langKeysToEmit) {
-    colsByLang[l] = { ...defaultLangCols, ...(langOverrides.get(l) ?? {}) };
+    colsByLang[l] = { ...defaultDiffPatch, ...(langOverrides.get(l) ?? {}) };
   }
 
   const gRules = findSheet(sheetsByName, CONFIG_TEMPLATE_SHEET_NAMES.rules, ["3_标点规则", "4_各语种剧本标点规则"]);

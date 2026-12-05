@@ -151,16 +151,16 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
     chinese: findCol([/^chinese$/i, /^中文/], 4),
     english: findCol([/^english/i, /^英文/], 5),
     targetLanguage: findCol([/target\s*language/i, /外文|译文|目标语/], 6),
-    note: findCol([/^note$/i, /改前|说明/], 7),
+    note: findCol([/^note$/i, /^说明$/], -1),
     remark: findCol([/^备注$/], 8),
-    sendRemark: findCol([/送翻备注/], 9),
+    sendRemark: findCol([/送翻备注|给录制/], -1),
     filterCategory: findCol([/筛选/], 10),
     needExtract: findCol([/需要摘/], 11),
   };
 
   const compoundCol = findCol([/复合声/], -1);
   const breakCol = findCol([/断行|#/], -1);
-  const extraNotesCol = findCol([/备注|细节|规则/], columnMap.note);
+  const extraNotesCol = findCol([/^note$/i, /细节|规则/], -1);
 
   return { headerRowIdx, columnMap, compoundCol, breakCol, extraNotesCol };
 }

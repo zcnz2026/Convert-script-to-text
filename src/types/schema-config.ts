@@ -107,7 +107,7 @@ export interface CloudWorkspaceConfig {
   sourceCols: SourceScriptColumnConfig;
   sharedSheets: SharedSheetsConfig;
   linksByLang: Record<string, LanguageResourceLinks>;
-  colsByLang: Record<string, PerLanguageSheetColumnConfig>;
+  colsByLang: Record<string, Partial<PerLanguageSheetColumnConfig>>;
   rules: PunctuationRule[];
 }
 

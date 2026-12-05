@@ -1,6 +1,7 @@
 import {
   collectQuotedPassagesFromDocxRows,
   precomputeAiExcerptsIntoCatalog,
+  repairFlaggedRowsWithAi,
 } from "../ai/excerpt-extractor";
 import { stripLeadingHymnNumber } from "../catalog/citation-parsers";
 import { CloudCatalogLoader } from "../catalog/cloud-loader";
@@ -169,10 +170,24 @@ async function preloadMatchingArticlesIntoCatalog(
       const entry = findArticleInCatalog(catalog.articles, p, p, p);
       if (!entry) {
         unmatchedProbes.add(p);
-      } else if (!entry.docUrl) {
-        emptyLinkTitles.add(entry.zhTitle || p);
-      } else if (!catalog.articleDocsCache.has(entry.docUrl)) {
-        urlsToFetch.add(entry.docUrl);
+      } else {
+        const candidateUrls = [
+          ...(entry.docUrl ? [entry.docUrl] : []),
+          ...(entry.childDocUrls ?? []),
+        ];
+        if (candidateUrls.length === 0) {
+          emptyLinkTitles.add(entry.zhTitle || p);
+        } else {
+          if (entry.childDocUrls && entry.childDocUrls.length > 0) {
+            diagLog.info(
+              "分段汇总检索",
+              `「${entry.zhTitle || p}」包含 ${entry.childDocUrls.length} 个下属选段文稿，已自动加入检索队列`,
+            );
+          }
+          for (const u of candidateUrls) {
+            if (!catalog.articleDocsCache.has(u)) urlsToFetch.add(u);
+          }
+        }
       }
     }
   }
@@ -191,24 +206,46 @@ async function preloadMatchingArticlesIntoCatalog(
     onTick?.(1, 1);
     return;
   }
-  const total = urlsToFetch.size;
-  diagLog.info("单篇加载", `正在从云端实时拉取最新单篇 .docx（共 ${total} 篇）...`);
+  const urlList = [...urlsToFetch];
+  const total = urlList.length;
+  diagLog.info("单篇加载", `正在从云端实时拉取最新单篇/选段 .docx（共 ${total} 篇）...`);
   let okCount = 0;
   let finishedCount = 0;
-  await Promise.all(
-    [...urlsToFetch].map(async (url) => {
+  let nextIdx = 0;
+  const CONCURRENCY = Math.min(4, total);
+
+  const worker = async () => {
+    while (nextIdx < urlList.length) {
+      const idx = nextIdx++;
+      const url = urlList[idx];
       try {
-        const paras = await catalogLoader.loadArticleManuscript(url, langCols);
+        let paras = await catalogLoader.loadArticleManuscript(url, langCols);
+        if (paras.length === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          paras = await catalogLoader.loadArticleManuscript(url, langCols);
+        }
         catalog.articleDocsCache.set(url, paras);
         if (paras.length > 0) okCount += 1;
       } catch (err) {
-        diagLog.error("单篇加载失败", `单篇读取失败: ${err instanceof Error ? err.message : String(err)}`);
+        try {
+          await new Promise((r) => setTimeout(r, 600));
+          const paras = await catalogLoader.loadArticleManuscript(url, langCols);
+          catalog.articleDocsCache.set(url, paras);
+          if (paras.length > 0) okCount += 1;
+        } catch (retryErr) {
+          diagLog.error(
+            "单篇加载失败",
+            `单篇读取失败: ${retryErr instanceof Error ? retryErr.message : String(err)}`,
+          );
+        }
       } finally {
         finishedCount += 1;
         onTick?.(finishedCount, total);
       }
-    }),
-  );
+    }
+  };
+
+  await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
   diagLog.info("单篇加载", `单篇实时拉取完成：成功解析 ${okCount}/${total} 篇`);
 }
 
@@ -317,6 +354,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
   root.innerHTML = `
     <div class="app-shell">
       <div id="slot-header"></div>
+      <div id="slot-update-banner"></div>
       <main class="workbench-tabpanel-host">
         <div class="workbench-grid">
           <div id="slot-rail"></div>
@@ -328,6 +366,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
   `;
 
   const slotHeader = root.querySelector<HTMLElement>("#slot-header")!;
+  const slotUpdateBanner = root.querySelector<HTMLElement>("#slot-update-banner")!;
   const slotRail = root.querySelector<HTMLElement>("#slot-rail")!;
   const slotStage = root.querySelector<HTMLElement>("#slot-stage")!;
   const settingsDlg = root.querySelector<HTMLDialogElement>("#settings-dialog")!;
@@ -807,6 +846,9 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         }
       }
 
+      setProgress(96, "正在执行 AI 对照英文自检纠偏与复核说明生成...");
+      await repairFlaggedRowsWithAi(result, rule, aiOpts);
+
       setProgress(100, "整理完成！");
       store.resultsByTab[store.activeTab] = result;
       diagLog.info(
@@ -823,12 +865,176 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     }
   };
 
+  const escHtml = (s: string) =>
+    (s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  let clearUpdateToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const checkAppUpdateAction = async (manual = false) => {
+    if (store.updateChecking || store.updateInstalling) return;
+    // If user clicked the header button when an update was already found & banner was dismissed, re-open banner immediately
+    if (manual && store.updateInfo?.hasUpdate && store.updateBannerDismissed) {
+      store.updateBannerDismissed = false;
+      notifyStateChanged();
+      return;
+    }
+    store.updateChecking = true;
+    store.updateStatusText = "";
+    notifyStateChanged();
+    try {
+      const info = await hostBridge.checkAppUpdate(manual);
+      store.updateInfo = info;
+      if (info.hasUpdate) {
+        store.updateBannerDismissed = false;
+        diagLog.info("版本更新", `检测到新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`);
+      } else if (manual) {
+        store.updateStatusText = `已是最新 v${info.currentVersion}`;
+        diagLog.info("版本更新", `当前已是最新版本 v${info.currentVersion}`);
+        if (clearUpdateToastTimer) clearTimeout(clearUpdateToastTimer);
+        clearUpdateToastTimer = setTimeout(() => {
+          store.updateStatusText = "";
+          notifyStateChanged();
+        }, 4500);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (manual) {
+        diagLog.warn("版本更新", `检查更新失败：${msg}`);
+        alert(`检查更新失败：${msg}`);
+      }
+    } finally {
+      store.updateChecking = false;
+      notifyStateChanged();
+    }
+  };
+
+  const performOneClickUpdateAction = async () => {
+    if (store.updateInstalling) return;
+    store.updateInstalling = true;
+    store.updateProgressPct = 2;
+    store.updateStatusText = "准备开始自动下载更新...";
+    notifyStateChanged();
+
+    const pollTimer = setInterval(async () => {
+      try {
+        const prog = await hostBridge.getUpdateProgress();
+        if (prog.percent > 0) store.updateProgressPct = prog.percent;
+        if (prog.message) store.updateStatusText = prog.message;
+        notifyStateChanged();
+      } catch {
+        // ignore transient poll error during restart
+      }
+    }, 350);
+
+    try {
+      const res = await hostBridge.performAppUpdate();
+      clearInterval(pollTimer);
+      if (res.action === "reload-page") {
+        store.updateProgressPct = 100;
+        store.updateStatusText = `已更新至 v${res.version || ""}，正在自动刷新...`;
+        notifyStateChanged();
+        setTimeout(() => window.location.reload(), 650);
+        return;
+      }
+      if (res.action === "open-url" && res.url) {
+        window.open(res.url, "_blank", "noopener");
+        store.updateInstalling = false;
+        store.updateStatusText = "";
+        notifyStateChanged();
+        return;
+      }
+      if (res.action === "restarting") {
+        store.updateProgressPct = 100;
+        store.updateStatusText = `更新包下载完成，正在自动安装 v${res.version || ""} 并重启工作台...`;
+        notifyStateChanged();
+        return;
+      }
+      store.updateInstalling = false;
+      notifyStateChanged();
+    } catch (err) {
+      clearInterval(pollTimer);
+      store.updateInstalling = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog.error("自动更新失败", msg);
+      alert(`自动更新失败：${msg}`);
+      notifyStateChanged();
+    }
+  };
+
+  const renderUpdateBanner = () => {
+    const info = store.updateInfo;
+    if (!info?.hasUpdate || store.updateBannerDismissed) {
+      slotUpdateBanner.innerHTML = "";
+      return;
+    }
+    const cleanNoteLine = (info.releaseNotes || "")
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[#*\-\s]+/, "").trim())
+      .find((l) => l.length > 0 && !/^剧本整理工作台/.test(l)) || "支持免手动下载一键自动升级并重启";
+
+    slotUpdateBanner.innerHTML = `
+      <div class="update-banner" role="status" aria-live="polite">
+        <div class="update-banner-main">
+          <div class="update-banner-headline">
+            <span class="update-banner-badge">新版本 v${escHtml(info.latestVersion)}</span>
+            <strong>发现可用更新（当前版本 v${escHtml(info.currentVersion)}）</strong>
+            <span class="update-banner-notes">${escHtml(store.updateInstalling ? store.updateStatusText : cleanNoteLine)}</span>
+          </div>
+          ${
+            store.updateInstalling
+              ? `
+                <div class="rail-progress-track">
+                  <div class="rail-progress-fill" style="inline-size: ${Math.max(3, Math.min(100, store.updateProgressPct))}%"></div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+        <div class="update-banner-actions">
+          <button
+            type="button"
+            id="btn-do-auto-update"
+            class="btn btn-primary btn-sm"
+            ${store.updateInstalling ? "disabled" : ""}
+          >
+            ${escHtml(store.updateInstalling ? `更新中 ${store.updateProgressPct}%` : "一键自动更新并重启")}
+          </button>
+          ${
+            info.htmlUrl && !store.updateInstalling
+              ? `<a href="${escHtml(info.htmlUrl)}" target="_blank" rel="noopener" class="btn btn-sm">查看更新说明</a>`
+              : ""
+          }
+          ${
+            !store.updateInstalling
+              ? `<button type="button" id="btn-dismiss-update" class="btn btn-sm">稍后提醒</button>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+
+    slotUpdateBanner.querySelector<HTMLButtonElement>("#btn-do-auto-update")?.addEventListener("click", () => {
+      void performOneClickUpdateAction();
+    });
+    slotUpdateBanner.querySelector<HTMLButtonElement>("#btn-dismiss-update")?.addEventListener("click", () => {
+      store.updateBannerDismissed = true;
+      notifyStateChanged();
+    });
+  };
+
   const renderAll = () => {
     renderHeaderBar(slotHeader, {
       onSwitchTab: (tab) => {
         store.activeTab = tab;
         store.statusFilter = "all";
         notifyStateChanged();
+      },
+      onCheckUpdate: () => {
+        void checkAppUpdateAction(true);
       },
       onOpenSettings: () =>
         openSettingsDialog(settingsDlg, {
@@ -838,6 +1044,8 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           onSyncCurrentLang: loadTargetLanguageCatalog,
         }),
     });
+
+    renderUpdateBanner();
 
     renderSetupPanel(slotRail, {
       onChangeLanguage: (lang) => {
@@ -994,4 +1202,12 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
 
   subscribeState(renderAll);
   renderAll();
+
+  // Automatically check GitHub Releases for new versions shortly after launch & every 2 hours
+  setTimeout(() => {
+    void checkAppUpdateAction(false);
+  }, 1500);
+  setInterval(() => {
+    void checkAppUpdateAction(false);
+  }, 2 * 60 * 60 * 1000);
 }

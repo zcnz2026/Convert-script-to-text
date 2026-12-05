@@ -41,11 +41,13 @@ describe.runIf(HAS_TU_SAMPLES)("Workflow 2: 三语更新 (trilingual-update dual
       expect(d.targetAfter).toBe(d.targetBefore);
     }
 
-    // Blue scripture / citation rows must be detected for update or review
+    // Blue scripture / citation rows must be detected for update or review, and surface editorial comments from 中英底稿
     const scriptureRows = result.rows.filter(
       (r) => r.semantic === "god_words" || r.semantic === "mixed_god_words" || r.semantic === "citation",
     );
     expect(scriptureRows.length).toBeGreaterThan(0);
+    const hasBaseCommentHint = scriptureRows.some((r) => (r.comment || "").includes("中英底稿批注"));
+    expect(hasBaseCommentHint).toBe(true);
   });
 
   it("runs dialogue_and_scripture mode on French sample 67 with new script xlsx and detects dialogue diffs", async () => {

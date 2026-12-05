@@ -23,6 +23,7 @@ export function renderHeaderBar(
   actions: {
     onSwitchTab: (tab: WorkflowId) => void;
     onOpenSettings: () => void;
+    onCheckUpdate: () => void;
   },
 ): void {
   const oauthConnected = store.auth.authorized;
@@ -32,6 +33,14 @@ export function renderHeaderBar(
       ? "status-dot-warn"
       : "status-dot-muted";
   const cloudDotClass = store.cloudConfig ? "status-dot-ok" : "status-dot-muted";
+
+  const hasUpdate = Boolean(store.updateInfo?.hasUpdate);
+  const currentVer = store.updateInfo?.currentVersion || APP_VERSION;
+  const updateBtnLabel = store.updateChecking
+    ? "正在检查..."
+    : hasUpdate
+      ? `发现新版本 v${store.updateInfo!.latestVersion}`
+      : store.updateStatusText || "检查更新";
 
   const settingsTooltip = [
     oauthConnected
@@ -46,7 +55,7 @@ export function renderHeaderBar(
       <div class="brand-group">
         <img src="/app-icon.svg" alt="" class="brand-logo" width="24" height="24" />
         <h1 class="brand-title">剧本整理工作台</h1>
-        <span class="version-link">v${esc(APP_VERSION)}</span>
+        <span class="version-link">v${esc(currentVer)}</span>
       </div>
 
       <div class="tablist-scroller main-tablist" role="tablist" aria-label="剧本整理功能切换">
@@ -70,6 +79,17 @@ export function renderHeaderBar(
       <div class="topbar-actions">
         <button
           type="button"
+          id="btn-check-update"
+          class="btn btn-update-check ${hasUpdate ? "btn-update-ready" : ""}"
+          ${store.updateChecking || store.updateInstalling ? "disabled" : ""}
+          title="${hasUpdate ? `检测到新版本 v${esc(store.updateInfo!.latestVersion)}，点击打开更新提醒栏一键升级` : "从 GitHub 检查是否有新版本发布"}"
+        >
+          ${icons.cloudSync}
+          <span>${esc(updateBtnLabel)}</span>
+        </button>
+
+        <button
+          type="button"
           id="btn-open-settings"
           class="btn btn-settings-trigger"
           title="${esc(settingsTooltip)}"
@@ -90,6 +110,10 @@ export function renderHeaderBar(
       const id = btn.dataset.tabId as WorkflowId;
       if (id) actions.onSwitchTab(id);
     });
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-check-update")?.addEventListener("click", () => {
+    actions.onCheckUpdate();
   });
 
   container.querySelector<HTMLButtonElement>("#btn-open-settings")?.addEventListener("click", () => {

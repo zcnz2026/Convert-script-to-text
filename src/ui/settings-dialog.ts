@@ -186,14 +186,10 @@ export function openSettingsDialog(
         <div id="gemini-test-results" class="field-hint"></div>
       </div>
 
-      <div class="field-hint" style="font-weight:600;color:var(--text-primary);padding-inline:0.15rem;">
-        第 3 步：逐项配置各子表链接（直接在下方逐项粘贴当前语种，或用 Excel 模板一次配好多个语种）：
-      </div>
-
       <div class="method-card method-card-recommended">
         <div class="method-card-head">
           <div class="method-card-title">
-            <span>方式一（直观逐项填）：当前语种「${esc(rule.langName)}」各子表链接</span>
+            <span>当前语种「${esc(rule.langName)}」各子表链接</span>
             ${qOv.articleCatalogUrl || qOv.bibleSheetUrl ? `<span class="settings-status-pill pill-ok">已配置</span>` : `<span class="settings-status-pill pill-info">点开对应子表复制地址栏 #gid= 链接粘贴</span>`}
           </div>
         </div>

@@ -11,7 +11,6 @@ import {
   parseTaskMasterLinksGrid,
   parseVol4ShortCitationsFromCatalogGrid,
 } from "../src/catalog/master-tables-loader";
-import { DEFAULT_LANG_SHEET_COLS } from "../src/types/schema-config";
 import {
   applyLanguageSpecialCleanup,
   collectLanguageSpecialComments,
@@ -27,10 +26,11 @@ import {
 } from "../src/catalog/sheet-parsers";
 import {
   precomputeAiExcerptsIntoCatalog,
+  repairFlaggedRowsWithAi,
   snapSegmentToVerbatimSource,
 } from "../src/ai/excerpt-extractor";
-import { findArticleInCatalog } from "../src/engine/text-matcher";
-import { parseRichDocx } from "../src/docx/docx-model";
+import { detectSilentInternalOmission, findArticleInCatalog } from "../src/engine/text-matcher";
+import { extractStyledSegmentsFromRow, parseRichDocx } from "../src/docx/docx-model";
 import { gridToScriptDocument, readCsvGrid, readXlsxAllSheets } from "../src/docx/script-table-reader";
 import { runReportToArticle } from "../src/workflows/report-to-article";
 import {
@@ -654,7 +654,12 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
         { text: "修改原因：之前版本用词太老旧" },
       ],
     ];
-    const parsedViBible = parseBibleLibrarySheet(viBibleGrid, DEFAULT_LANG_SHEET_COLS);
+    // Unconfigured (undefined) -> auto-detects C/D/E/F/G; Configured (parsedCfg.colsByLang["越南语"]) -> strictly reads user-specified C/D/E/F/G
+    const parsedViBibleAuto = parseBibleLibrarySheet(viBibleGrid);
+    expect(parsedViBibleAuto).toHaveLength(1);
+    expect(parsedViBibleAuto[0].chapterRef).toBe("Genesis 1:3–5");
+
+    const parsedViBible = parseBibleLibrarySheet(viBibleGrid, parsedCfg.colsByLang["越南语"]);
     expect(parsedViBible).toHaveLength(1);
     expect(parsedViBible[0].chapterRef).toBe("Genesis 1:3–5");
     expect(parsedViBible[0].chinese).toBe("神说：“要有光。”就有了光。");
@@ -759,7 +764,10 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
         13: { text: "(Làm thế nào để mưu cầu lẽ thật (11), Lời, Quyển 6)" },
       }),
     ];
-    const parsedVol6 = parseArticleCatalogSheet(viVol6Grid, DEFAULT_LANG_SHEET_COLS);
+    const parsedVol6Auto = parseArticleCatalogSheet(viVol6Grid);
+    expect(parsedVol6Auto[0].zhTitle).toBe("怎样追求真理（十）");
+
+    const parsedVol6 = parseArticleCatalogSheet(viVol6Grid, parsedCfg.colsByLang["越南语"]);
     expect(parsedVol6[0].zhTitle).toBe("怎样追求真理（十）");
     expect(parsedVol6[0].docUrl).toBe("https://docs.google.com/document/d/vol6_10_docx/edit");
     expect(parsedVol6[0].targetBracketCite).toBe("(Làm thế nào để mưu cầu lẽ thật (10), Lời, Quyển 6)");
@@ -862,7 +870,7 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     );
     expect(midEllipsisHit.found).toBe(true);
     expect(midEllipsisHit.targetText).toBe(
-      "Đoạn đầu đây là sai lầm. … Đối với hôn nhân mà nói, đây là điều ngươi nên hiểu.",
+      "Đoạn đầu đây là sai lầm. (…) Đối với hôn nhân mà nói, đây là điều ngươi nên hiểu.",
     );
 
     // 9. Self-check & auto-heal engine (cross-run ")..", ".”" -> "”.", "[a]", unbalanced quotes & lowercase quote start)
@@ -921,5 +929,313 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     expect(selfChecked.rows[1].status).toBe("warning");
     expect(selfChecked.rows[1].comment).toContain("双引号数量不闭合");
     expect(selfChecked.rows[1].comment).toContain("小写字母");
+
+    // 10. Silent internal omission detection & AI repair for unbalanced hymn quotes with human-review explanation
+    const silentSplit = detectSilentInternalOmission(
+      "第一段歌词珍贵无比。第二段歌词应当向往。",
+      "第一段歌词珍贵无比。到那一天，我相信有一些人会说：“第二段歌词应当向往。”",
+    );
+    expect(silentSplit?.part1).toBe("第一段歌词珍贵无比。");
+    expect(silentSplit?.part2).toBe("第二段歌词应当向往。");
+    expect(silentSplit?.omittedSource).toContain("到那一天");
+
+    const hymnRepairResult: WorkflowRunResult = finalizeAndSelfCheckWorkflowResult(
+      {
+        workflowId: "script-to-article",
+        title: "hymn-repair",
+        langName: "越南语",
+        modeLabel: "test",
+        isRtl: false,
+        stats: { totalRows: 1, matchedCount: 1, warningCount: 0, missingCount: 0, skippedCount: 0, commentCount: 0 },
+        rows: [
+          {
+            rowIndex: 14,
+            semantic: "hymn_lyrics",
+            status: "matched",
+            chinese: "2　前半段宝贵歌词内容。后半段追求与向往内容。",
+            english: "2  First precious stanza clause. Second yearning and pursuit clause.",
+            targetBefore: "",
+            targetAfter:
+              "2  Phần đầu lời ca quý giá. Khi ngày đó đến, Ta tin sẽ có một số người nói: “Phần sau lời ca khao khát và hướng đến.",
+            note: "神话语诗歌",
+          },
+        ],
+      },
+      viRule,
+    );
+    expect(hymnRepairResult.rows[0].comment).toContain("左右双引号数量不闭合");
+
+    const repaired = await repairFlaggedRowsWithAi(hymnRepairResult, viRule, {
+      enabled: true,
+      hasKeys: true,
+      model: "gemini-3.8-flash",
+      runner: async <T>() =>
+        ({
+          items: [
+            {
+              id: "r_14",
+              correctedTarget: "2  Phần đầu lời ca quý giá. Phần sau lời ca khao khát và hướng đến.",
+              explanationZh:
+                "删去原单篇中英文已省去的过渡语「Khi ngày đó đến, Ta tin sẽ có một số người nói: “」以闭合引号并对应英文",
+            },
+          ],
+        }) as unknown as T,
+    });
+    expect(repaired).toBe(1);
+    expect(hymnRepairResult.rows[0].targetAfter).toBe(
+      "2  Phần đầu lời ca quý giá. Phần sau lời ca khao khát và hướng đến.",
+    );
+    expect(hymnRepairResult.rows[0].status).toBe("warning");
+    expect(hymnRepairResult.rows[0].note).toContain("AI 已对照英文自动纠正");
+    expect(hymnRepairResult.rows[0].comment).toContain("Khi ngày đó đến");
+    expect(hymnRepairResult.rows[0].comment).not.toContain("左右双引号数量不闭合");
+    expect(hymnRepairResult.rows[0].targetRuns?.[0]?.bold).toBe(false);
+    expect(hymnRepairResult.rows[0].targetRuns?.[1]?.bold).toBe(true);
+  });
+
+  it("handles French 摘自汇总 E/F/G/H/I headers, 法语(示例) config rows, and mid-quote (No.) cropping cleanly", () => {
+    const cell = (text: string, url?: string) => ({ text, ...(url ? { url } : {}) });
+    // 1. French 摘自汇总 layout where E="括号版摘自" (Chinese!) and I="法语括号版+书名的摘自"
+    const frCatGrid: RichSheetGrid = [
+      [
+        cell(""),
+        cell("中文"),
+        cell("英语"),
+        cell("法文目录"),
+        cell("括号版摘自"),
+        cell("单独一行的摘自"),
+        cell("三语定稿"),
+        cell("独一行+书名的摘自"),
+        cell("法语括号版+书名的摘自"),
+        cell("LRC摘自"),
+      ],
+      [
+        cell(""),
+        cell("你与神的关系如何"),
+        cell("How Is Your Relationship With God?"),
+        cell("Quelle est ta relation avec Dieu ?"),
+        cell("《话・卷一　神的显现与作工・你与神的关系如何》"),
+        cell("——《话・卷一　神的显现与作工・你与神的关系如何》"),
+        cell("https://docs.google.com/document/d/fr_vol1_rel/edit", "https://docs.google.com/document/d/fr_vol1_rel/edit"),
+        cell("– La Parole, vol. 1 : L’apparition et l’œuvre de Dieu, Quelle est ta relation avec Dieu ?"),
+        cell("(La Parole, vol. 1 : L’apparition et l’œuvre de Dieu, Quelle est ta relation avec Dieu ?)."),
+        cell("Extrait de La Parole, vol. 1 : L’apparition et l’œuvre de Dieu"),
+      ],
+      [
+        cell(""),
+        cell("尽好本分起码得具备良心理智"),
+        cell("To Perform One’s Duty Well, One Must at Least Be Possessed of a Conscience and Reason"),
+        cell("Pour bien accomplir son devoir, il faut au moins avoir une conscience et de la raison"),
+        cell("《话・卷三　末世基督座谈纪要・尽好本分起码得具备良心理智》"),
+        cell("——《话・卷三　末世基督座谈纪要・尽好本分起码得具备良心理智》"),
+        cell("https://docs.google.com/document/d/fr_vol3_duty/edit", "https://docs.google.com/document/d/fr_vol3_duty/edit"),
+        cell("– La Parole, vol. 3 : Les discours du Christ des derniers jours, Pour bien accomplir son devoir, il faut au moins avoir une conscience et de la raison"),
+        cell("(La Parole, vol. 3 : Les discours du Christ des derniers jours, Pour bien accomplir son devoir, il faut au moins avoir une conscience et de la raison)."),
+        cell("Extrait de La Parole, vol. 3"),
+      ],
+    ];
+
+    const frEntries = parseArticleCatalogSheet(frCatGrid);
+    expect(frEntries.length).toBe(2);
+    expect(frEntries[1].targetCite).toContain("– La Parole, vol. 3");
+    expect(frEntries[1].targetBracketCite).toBe(
+      "(La Parole, vol. 3 : Les discours du Christ des derniers jours, Pour bien accomplir son devoir, il faut au moins avoir une conscience et de la raison).",
+    );
+
+    const frRule = resolvePunctuationRule("法语");
+    const frCat: LanguageCatalog = {
+      langName: "法语",
+      rule: frRule,
+      articles: frEntries,
+      citations: [],
+      hymns: [],
+      bibleEntries: [],
+      idioms: [],
+      rosterEntries: [],
+      commonFixedTerms: new Map(),
+      godSaysText: "Dieu dit :",
+      lordsPrayer: [],
+      articleDocsCache: new Map(),
+    };
+
+    const inlineCite = formatArticleCitation(
+      "（《话・卷三　末世基督座谈纪要・尽好本分起码得具备良心理智》）",
+      "god_words",
+      frCat,
+      frRule,
+      false,
+    );
+    expect(inlineCite).toBe(
+      "(La Parole, vol. 3 : Les discours du Christ des derniers jours, Pour bien accomplir son devoir, il faut au moins avoir une conscience et de la raison)",
+    );
+
+    // 2. Excel template row where user kept "(示例)" as "法语(示例)"
+    const parsedCfg = parseCloudConfigSheets(
+      new Map([
+        [
+          "2_表内列位置定位",
+          [
+            [cell("语系"), cell("表格名称"), cell("表头行"), cell("列1"), cell("列2"), cell("列3"), cell("列4"), cell("列5"), cell("列6"), cell("列7"), cell("列8"), cell("列9"), cell("列10")],
+            [cell("法语(示例)(说明)"), cell("摘自汇总"), cell("表头行"), cell("中文括号"), cell("中文单行"), cell("中文篇名"), cell("英文篇名"), cell("篇名"), cell("单篇链接"), cell("破折号版"), cell("括号版"), cell("from版"), cell("卷四破折号")],
+            [cell("法语(示例)"), cell("摘自汇总"), cell("1"), cell("E"), cell("F"), cell("B"), cell("C"), cell("D"), cell("G"), cell("H"), cell("I"), cell(""), cell("M")],
+          ],
+        ],
+      ]),
+    );
+    expect(parsedCfg.colsByLang["法语"]?.catalogZhBracketCol).toBe("E");
+    expect(parsedCfg.colsByLang["法语"]?.catalogTargetBracketCiteCol).toBe("I");
+    // Unconfigured tables (e.g. bible) remain undefined on colsByLang["法语"], while configured 摘自汇总 strictly reads specified columns without header guessing
+    expect(parsedCfg.colsByLang["法语"]?.bibleTargetCol).toBeUndefined();
+    const strictFrEntries = parseArticleCatalogSheet(frCatGrid, parsedCfg.colsByLang["法语"]);
+    expect(strictFrEntries[0].targetCite).toContain("– La Parole, vol. 1");
+    expect(strictFrEntries[0].targetBracketCite).toContain("(La Parole, vol. 1");
+    expect(strictFrEntries[0].targetSubtitleBandCite).toBeUndefined();
+
+    // 3. Mid-quote blue non-bold "（不是。）" / "(No.)" stays inside ONE single god_words_block
+    const segs = extractStyledSegmentsFromRow({
+      rowIndex: 4,
+      rawXml: "",
+      cells: [
+        {
+          text: "神说：“前半句责备的话，你们是不是这样的人？（不是。）后半句警戒的话。”（《话・卷三》）",
+          hasBlue: true,
+          hasGreen: false,
+          hasBold: true,
+          colors: ["0000FF"],
+          maxSzHalfPt: 24,
+          minSzHalfPt: 21,
+          paragraphs: [
+            {
+              text: "",
+              runs: [
+                { text: "神说：“", color: "0000FF", bold: false, szHalfPt: 24 },
+                { text: "前半句责备的话，你们是不是这样的人？", color: "0000FF", bold: true, szHalfPt: 24 },
+                { text: "（不是。）", color: "0000FF", bold: false, szHalfPt: 24 },
+                { text: "后半句警戒的话。", color: "0000FF", bold: true, szHalfPt: 24 },
+                { text: "”", color: "0000FF", bold: false, szHalfPt: 24 },
+                { text: "（《话・卷三》）", color: "0000FF", bold: false, szHalfPt: 21 },
+              ],
+            },
+          ],
+        },
+        {
+          text: 'God says: “First reproving clause. Are you the same way? (No.) Second warning clause” (The Word, Vol. 3).',
+          hasBlue: true,
+          hasGreen: false,
+          hasBold: true,
+          colors: ["0000FF"],
+          maxSzHalfPt: 24,
+          minSzHalfPt: 21,
+          paragraphs: [
+            {
+              text: "",
+              runs: [
+                { text: "God says: “", color: "0000FF", bold: false, szHalfPt: 24 },
+                { text: "First reproving clause. Are you the same way? ", color: "0000FF", bold: true, szHalfPt: 24 },
+                { text: "(No.) ", color: "0000FF", bold: false, szHalfPt: 24 },
+                { text: "Second warning clause", color: "0000FF", bold: true, szHalfPt: 24 },
+                { text: "” ", color: "0000FF", bold: false, szHalfPt: 24 },
+                { text: "(The Word, Vol. 3)", color: "0000FF", bold: false, szHalfPt: 21 },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const godBlocks = segs.filter((s) => s.kind === "god_words_block");
+    expect(godBlocks.length).toBe(1);
+    expect(godBlocks[0].bodyZh).toContain("（不是。）后半句警戒的话");
+    expect(godBlocks[0].bodyEn).toContain("(No.) Second warning clause");
+
+    // 4. snapSegmentToVerbatimSource tolerates French œ/coeur & question marks, and offline fallback slices unquoted leading sentences
+    const fullFrPara =
+      "Les gens volontaires première phrase. Deuxième phrase non citée. Si tu ne fais pas d'effort dans l'œuvre avec ton cœur : Êtes-vous ainsi ? (Non.) Si vous ne repentez pas, vous serez éliminés.";
+    const snappedFr = snapSegmentToVerbatimSource(
+      "Si tu ne fais pas d’effort dans l’oeuvre avec ton coeur: Etes-vous ainsi? (Non.) Si vous ne repentez pas, vous serez éliminés",
+      fullFrPara,
+    );
+    expect(snappedFr).toBe(
+      "Si tu ne fais pas d'effort dans l'œuvre avec ton cœur : Êtes-vous ainsi ? (Non.) Si vous ne repentez pas, vous serez éliminés.",
+    );
+
+    frCat.articleDocsCache.set("https://docs.google.com/document/d/fr_vol3_duty/edit", [
+      {
+        chinese: "第一句未引用的话。第二句未引用的话。如果你不真下功夫：你们是不是这样的人？（不是。）如果不悔改就得淘汰。",
+        english:
+          "First unquoted sentence. Second unquoted sentence. If you do not really make an effort: Are you the same way? (No.) If you do not repent, you must be eliminated.",
+        target: fullFrPara,
+      },
+    ]);
+    const offlineCropped = lookupGodWordsInCatalog(
+      "神说：“如果你不真下功夫：你们是不是这样的人？（不是。）如果不悔改就得淘汰。”",
+      "God says: “If you do not really make an effort: Are you the same way? (No.) If you do not repent, you must be eliminated.”",
+      frCat,
+      frRule,
+    );
+    expect(offlineCropped.found).toBe(true);
+    expect(offlineCropped.targetText.startsWith("Si tu ne fais pas d’effort")).toBe(true);
+    expect(offlineCropped.targetText).not.toContain("Les gens volontaires");
+
+    // 5. Section header row (《话・卷三　末世基督座谈纪要・第三部分》, empty G link) + child 选段 rows underneath (G links populated, H/I empty)
+    const part3Grid: RichSheetGrid = [
+      frCatGrid[0],
+      [
+        cell(""),
+        cell("第三部分"),
+        cell("Part Three"),
+        cell("Troisième partie"),
+        cell("《话・卷三　末世基督座谈纪要・第三部分》"),
+        cell("——《话・卷三　末世基督座谈纪要・第三部分》"),
+        cell(""),
+        cell("– La Parole, vol. 3 : Discours de Christ des derniers jours, Troisième partie"),
+        cell("(La Parole, vol. 3 : Discours de Christ des derniers jours, Troisième partie)."),
+        cell("Extrait de La Parole, vol. 3 : Discours de Christ des derniers jours, Troisième partie"),
+      ],
+      [
+        cell(""),
+        cell("1-9 怎样对待真理"),
+        cell("Words on How to Approach the Truth"),
+        cell("Paroles sur la manière d’aborder la vérité"),
+        cell("选段1-9"),
+        cell("选段1-9"),
+        cell("https://docs.google.com/document/d/fr_part3_1_9/edit", "https://docs.google.com/document/d/fr_part3_1_9/edit"),
+        cell(""),
+        cell(""),
+        cell(""),
+      ],
+      [
+        cell(""),
+        cell("49-58 如何解决败坏性情"),
+        cell("Words on How to Resolve Corrupt Dispositions"),
+        cell("Paroles sur la manière de résoudre les tempéraments corrompus"),
+        cell("选段49-58"),
+        cell("选段49-58"),
+        cell("https://docs.google.com/document/d/fr_part3_49_58/edit", "https://docs.google.com/document/d/fr_part3_49_58/edit"),
+        cell(""),
+        cell(""),
+        cell(""),
+      ],
+    ];
+
+    const part3Entries = parseArticleCatalogSheet(part3Grid, parsedCfg.colsByLang["法语"]);
+    const parentPart3 = findArticleInCatalog(part3Entries, "《话・卷三　末世基督座谈纪要・第三部分》");
+    expect(parentPart3).toBeDefined();
+    expect(parentPart3?.docUrl).toBe("");
+    expect(parentPart3?.childDocUrls).toEqual([
+      "https://docs.google.com/document/d/fr_part3_1_9/edit",
+      "https://docs.google.com/document/d/fr_part3_49_58/edit",
+    ]);
+    expect(parentPart3?.targetBracketCite).toBe(
+      "(La Parole, vol. 3 : Discours de Christ des derniers jours, Troisième partie).",
+    );
+  });
+
+  it("compares semantic versions accurately in server/updater.mjs", async () => {
+    const updater = await import("../server/updater.mjs");
+    expect(updater.compareSemver("0.0.2", "0.0.1")).toBe(1);
+    expect(updater.compareSemver("v0.0.10", "0.0.2")).toBe(1);
+    expect(updater.compareSemver("0.0.2", "v0.0.2")).toBe(0);
+    expect(updater.compareSemver("0.0.1", "0.1.0")).toBe(-1);
+    expect(updater.getAppCurrentVersion()).toBe("0.0.2");
   });
 });

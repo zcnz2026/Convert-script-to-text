@@ -922,3 +922,90 @@ export function replaceNoteXxPlaceholders(
   }
   return { updatedNote: lines.join("\n"), replacedCount, missingCount, usedRoster };
 }
+
+export interface SilentInternalOmissionSplit {
+  part1: string;
+  part2: string;
+  omittedSource: string;
+}
+
+/**
+ * Detects when `quotedText` seamlessly omits an internal transitional clause from `fullText`
+ * without inserting an explicit `……` / `...` ellipsis (for example, prose adapted into hymn lyrics
+ * dropping `到那一天，我相信有一些人会说：“` / `When that day comes, I believe there will be some people who say: “`).
+ */
+export function detectSilentInternalOmission(
+  quotedText: string,
+  fullText: string,
+): SilentInternalOmissionSplit | null {
+  const cleanQ = (quotedText || "").replace(/\[[A-Za-z]?\d+(?:\.\d+)?\]/g, "").replace(/\[[a-z]\]/g, "").trim();
+  const cleanF = (fullText || "").replace(/\[[a-z]\]/g, "").trim();
+  if (!cleanQ || !cleanF) return null;
+
+  const toNormMap = (s: string) => {
+    const chars: string[] = [];
+    const idx: number[] = [];
+    for (let i = 0; i < s.length; i += 1) {
+      if (/[\p{L}\p{N}]/u.test(s[i])) {
+        chars.push(s[i].toLowerCase());
+        idx.push(i);
+      }
+    }
+    return { norm: chars.join(""), idx };
+  };
+
+  const qMap = toNormMap(cleanQ);
+  const fMap = toNormMap(cleanF);
+  if (qMap.norm.length < 14 || fMap.norm.includes(qMap.norm)) return null;
+
+  const anchorLen = Math.min(8, Math.floor(qMap.norm.length / 2));
+  const headAnchor = qMap.norm.slice(0, anchorLen);
+  const tailAnchor = qMap.norm.slice(-anchorLen);
+  const fHead = fMap.norm.indexOf(headAnchor);
+  if (fHead < 0) return null;
+  const fTailStart = fMap.norm.lastIndexOf(tailAnchor);
+  if (fTailStart < 0) return null;
+  const fTailEnd = fTailStart + tailAnchor.length;
+  if (fTailEnd <= fHead + qMap.norm.length) return null;
+
+  let pLen = 0;
+  while (
+    pLen < qMap.norm.length &&
+    fHead + pLen < fMap.norm.length &&
+    qMap.norm[pLen] === fMap.norm[fHead + pLen]
+  ) {
+    pLen += 1;
+  }
+
+  let sLen = 0;
+  while (
+    sLen < qMap.norm.length &&
+    fTailEnd - 1 - sLen >= fHead &&
+    qMap.norm[qMap.norm.length - 1 - sLen] === fMap.norm[fTailEnd - 1 - sLen]
+  ) {
+    sLen += 1;
+  }
+
+  if (pLen < 6 || sLen < 6 || pLen + sLen < qMap.norm.length) return null;
+
+  const splitNormIdx = Math.min(pLen, qMap.norm.length - 6);
+  const remNormLen = qMap.norm.length - splitNormIdx;
+  const gapNormLen = fTailEnd - remNormLen - (fHead + splitNormIdx);
+  if (gapNormLen < 2 || gapNormLen > 200) return null;
+
+  let qSplitOrig = qMap.idx[splitNormIdx - 1] + 1;
+  while (qSplitOrig < cleanQ.length && !/[\p{L}\p{N}]/u.test(cleanQ[qSplitOrig])) {
+    qSplitOrig += 1;
+  }
+
+  const fGapStartOrig = fMap.idx[fHead + splitNormIdx - 1] + 1;
+  const fGapEndOrig = fMap.idx[fTailEnd - remNormLen];
+  const omittedRaw = cleanF.slice(fGapStartOrig, fGapEndOrig).replace(/^[。！？.!?,，;；\s]+/, "").trim();
+
+  const part1 = cleanQ.slice(0, qSplitOrig).trim();
+  const part2 = cleanQ.slice(qSplitOrig).trim();
+  if (!part1 || !part2 || !omittedRaw) return null;
+
+  return { part1, part2, omittedSource: omittedRaw };
+}
+

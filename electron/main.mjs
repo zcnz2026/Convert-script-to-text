@@ -25,7 +25,13 @@ if (!gotTheLock) {
       process.env.WORKBENCH_USER_DATA_DIR = app.getPath("userData");
       process.env.WORKBENCH_DIST_DIR = path.resolve(__dirname, "..", "dist");
 
-      const { server, url } = await startWorkbenchServer({ openBrowser: false, isDev: false });
+      const { server, url } = await startWorkbenchServer({
+        openBrowser: false,
+        isDev: false,
+        onRequestQuit: () => {
+          app.quit();
+        },
+      });
       httpServer = server;
 
       mainWindow = new BrowserWindow({

@@ -24,6 +24,7 @@ export interface DocxCell {
   maxSzHalfPt: number;
   minSzHalfPt: number;
   firstPPrXml?: string;
+  commentIds?: number[];
 }
 
 export type DocxSegmentKind =
@@ -158,6 +159,10 @@ function parseRun(rXml: string, defaultSzHalfPt?: number): DocxRun | null {
 }
 
 function parseCell(tcXml: string, defaultSzHalfPt?: number): DocxCell {
+  const commentIdSet = new Set<number>();
+  for (const cm of tcXml.matchAll(/<w:(?:commentRangeStart|commentReference)\b[^>]*w:id="(\d+)"/g)) {
+    commentIdSet.add(Number.parseInt(cm[1], 10));
+  }
   const withoutDeletions = tcXml.replace(/<w:del\b[\s\S]*?<\/w:del>/g, "");
   const pMatches = withoutDeletions.match(/<w:p\b[\s\S]*?<\/w:p>/g) ?? [];
   const paragraphs: DocxParagraph[] = [];
@@ -207,7 +212,21 @@ function parseCell(tcXml: string, defaultSzHalfPt?: number): DocxCell {
     maxSzHalfPt: maxSz || 24,
     minSzHalfPt: minSz === 999 ? 24 : minSz,
     ...(firstPPrXml ? { firstPPrXml } : {}),
+    ...(commentIdSet.size > 0 ? { commentIds: [...commentIdSet] } : {}),
   };
+}
+
+export function getRowCommentTexts(doc: RichDocxDocument, rowIndex: number): string[] {
+  const row = doc.rows[rowIndex];
+  if (!row || doc.comments.length === 0) return [];
+  const ids = new Set<number>();
+  for (const cell of row.cells) {
+    for (const cid of cell.commentIds ?? []) ids.add(cid);
+  }
+  if (ids.size === 0) return [];
+  return doc.comments
+    .filter((c) => ids.has(c.id) && c.text.trim().length > 0)
+    .map((c) => c.text.replace(/\s*\r?\n\s*/g, " ").trim());
 }
 
 export function parseCommentsXml(commentsXml: string): DocxCommentItem[] {
@@ -342,6 +361,7 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
   const trimmed = zh.trim();
 
   if (!trimmed && !en.trim()) return "dialogue";
+  if (/^\s*🔖/u.test(trimmed) || /^\s*🔖/u.test(en)) return "speaker_heading";
   if (/^[….\s]{3,}$/.test(trimmed)) return "ellipsis";
 
   if (
@@ -373,12 +393,25 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
   }
 
   const c0Runs = c0 ? c0.paragraphs.flatMap((p) => p.runs) : [];
-  const hasBlackNarration = c0Runs.some(
-    (r) => /[\p{L}\p{N}]/u.test(r.text) && !isBlueColor(r.color) && !isGreenColor(r.color),
-  );
-  const hasBlueBoldText = c0Runs.some(
-    (r) => /[\p{L}\p{N}]/u.test(r.text) && isBlueColor(r.color) && Boolean(r.bold),
-  );
+  // Ignore leading 【Speaker】 tag when checking whether the cell contains blue+bold scripture text
+  const speakerPrefixLen = /^【[^】]+】/.exec(zh)?.[0]?.length ?? 0;
+  let charOffset = 0;
+  let hasBlackNarration = false;
+  let hasBlueBoldText = false;
+  for (const r of c0Runs) {
+    const rStart = charOffset;
+    charOffset += r.text.length;
+    if (!/[\p{L}\p{N}]/u.test(r.text)) continue;
+    if (!isBlueColor(r.color) && !isGreenColor(r.color)) {
+      hasBlackNarration = true;
+    } else if (isBlueColor(r.color) && Boolean(r.bold) && charOffset > speakerPrefixLen) {
+      // Only count portion after leading 【Speaker】 tag
+      const afterPrefix = rStart < speakerPrefixLen ? r.text.slice(speakerPrefixLen - rStart) : r.text;
+      if (/[\p{L}\p{N}]/u.test(afterPrefix)) {
+        hasBlueBoldText = true;
+      }
+    }
+  }
 
   // Golden invariant: any cell containing BOTH black human narration words AND blue+bold scripture words is ALWAYS mixed_god_words
   if (hasBlackNarration && hasBlueBoldText) {
@@ -412,7 +445,7 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
     if (trimmed.startsWith("“")) {
       return "god_words";
     }
-    if (trimmed.length <= 36 && !/[。！？!?]$/.test(trimmed)) {
+    if (trimmed.length <= 36 && !/[。！？!?，,；;：:]$/.test(trimmed)) {
       return "hymn_title";
     }
     if (c0.hasBold) {
@@ -484,11 +517,16 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
 
       // Keep consuming embedded mid-quote citations (e.g. "…离开我去吧！”’（太7:22-23）为什么主耶稣说这话？…")
       // when the outer quote has NOT closed yet and more blue+bold body text immediately follows.
-      while (spans[nextIdx]?.isSmallCite) {
+      while (
+        spans[nextIdx]?.blue &&
+        !spans[nextIdx]?.bold &&
+        (spans[nextIdx].isSmallCite || !/[”"»“❞」』]/u.test(spans[nextIdx].text))
+      ) {
         if (spans[nextIdx + 1]?.blue && spans[nextIdx + 1]?.bold && spans[nextIdx + 1].text.trim().length > 0) {
           body += spans[nextIdx].text + spans[nextIdx + 1].text;
           nextIdx += 2;
         } else if (
+          spans[nextIdx].isSmallCite &&
           spans[nextIdx + 1]?.blue &&
           !spans[nextIdx + 1]?.bold &&
           /^[\s.]+$/.test(spans[nextIdx + 1].text) &&
@@ -548,11 +586,16 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
       let body = cur.text;
       let nextIdx = idx + 1;
 
-      while (spans[nextIdx]?.isSmallCite) {
+      while (
+        spans[nextIdx]?.blue &&
+        !spans[nextIdx]?.bold &&
+        (spans[nextIdx].isSmallCite || !/[”"»“❞」』]/u.test(spans[nextIdx].text))
+      ) {
         if (spans[nextIdx + 1]?.blue && spans[nextIdx + 1]?.bold && spans[nextIdx + 1].text.trim().length > 0) {
           body += spans[nextIdx].text + spans[nextIdx + 1].text;
           nextIdx += 2;
         } else if (
+          spans[nextIdx].isSmallCite &&
           spans[nextIdx + 1]?.blue &&
           !spans[nextIdx + 1]?.bold &&
           /^[\s.]+$/.test(spans[nextIdx + 1].text) &&
@@ -635,6 +678,10 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
   }
 
   return out;
+}
+
+export function extractCellStyledSegments(cell: DocxCell | undefined): DocxStyledSegment[] {
+  return parseSpansIntoSegments(mergeCellRunsByStyle(cell));
 }
 
 export function extractStyledSegmentsFromRow(row: DocxTableRow): DocxStyledSegment[] {

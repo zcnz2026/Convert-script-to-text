@@ -14,6 +14,11 @@ import {
   saveClientJsonToVault,
 } from "./oauth-bridge.mjs";
 import { maskSecret, readVault, writeVault } from "./secret-store.mjs";
+import {
+  checkGithubUpdate,
+  getUpdateProgress,
+  performOneClickUpdate,
+} from "./updater.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -83,7 +88,18 @@ async function callSingleGeminiKey(apiKey, { model, systemInstruction, userPromp
   return JSON.parse(rawText);
 }
 
+let quitForUpdateHandler = null;
+
 async function dispatchApi(cmd, body) {
+  if (cmd === "check_update") {
+    return checkGithubUpdate({ force: Boolean(body.force) });
+  }
+  if (cmd === "get_update_progress") {
+    return getUpdateProgress();
+  }
+  if (cmd === "perform_update") {
+    return performOneClickUpdate({ onRequestQuit: quitForUpdateHandler });
+  }
   if (cmd === "get_auth_status") {
     return buildAuthStatus(readVault());
   }
@@ -323,6 +339,9 @@ function listenWithPreferredPorts(server, candidatePorts) {
 }
 
 export async function startWorkbenchServer(opts = {}) {
+  if (typeof opts.onRequestQuit === "function") {
+    quitForUpdateHandler = opts.onRequestQuit;
+  }
   const isDev = Boolean(opts.isDev ?? process.argv.includes("--dev"));
   const openBrowser = Boolean(opts.openBrowser ?? !process.argv.includes("--no-open"));
   let vite = null;

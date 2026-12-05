@@ -224,10 +224,6 @@ export class CloudCatalogLoader {
       ...DEFAULT_SHARED_SHEETS_CONFIG,
       ...(opts?.sharedSheets ?? {}),
     };
-    const langCols: PerLanguageSheetColumnConfig = {
-      ...DEFAULT_LANG_SHEET_COLS,
-      ...(opts?.langCols ?? {}),
-    };
 
     const commonUrl = links.commonTermsUrl || sharedCfg.commonTermsUrl;
     const wordCitUrl =
@@ -450,7 +446,15 @@ export class CloudCatalogLoader {
       ...hymnCites,
     ];
     const articles = parseArticleCatalogSheet(articleGrid, opts?.langCols);
-    parseVol4ShortCitationsFromCatalogGrid(articleGrid, articles);
+    const hasExplicitCatalogCols = Boolean(
+      opts?.langCols &&
+        (opts.langCols.catalogZhBracketCol !== undefined ||
+          opts.langCols.catalogTargetCiteCol !== undefined ||
+          opts.langCols.catalogTargetBracketCiteCol !== undefined),
+    );
+    if (!hasExplicitCatalogCols) {
+      parseVol4ShortCitationsFromCatalogGrid(articleGrid, articles);
+    }
 
     const specialCitations =
       effectiveSpecialGrid.length > 0
@@ -471,7 +475,7 @@ export class CloudCatalogLoader {
     const directHymnDir = isHymnTitleDirectory
       ? parseHymnCatalogIndexSheet(effectiveHymnGrid, opts?.langCols)
       : { hymns: [] as HymnEntry[], collectionDocUrl: undefined };
-    const parsedHymnLines = isHymnTitleDirectory ? [] : parseHymnSheet(effectiveHymnGrid, langCols);
+    const parsedHymnLines = isHymnTitleDirectory ? [] : parseHymnSheet(effectiveHymnGrid, opts?.langCols);
     const churchColsOverride: Partial<PerLanguageSheetColumnConfig> | undefined =
       opts?.langCols?.churchHymnZhCol || opts?.langCols?.churchHymnDocLinkCol || opts?.langCols?.churchHymnHeaderRow
         ? {

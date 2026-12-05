@@ -34,9 +34,42 @@ async function callHost<T>(command: string, payload: Record<string, unknown> = {
   return data.result as T;
 }
 
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  htmlUrl: string;
+  runtimeMode: "electron-nsis" | "electron-portable" | "electron-mac" | "git-dev" | "standalone";
+  assets: Array<{ name: string; size: number; downloadUrl: string }>;
+}
+
+export interface AppUpdateProgress {
+  phase: "idle" | "checking" | "downloading" | "installing" | "done" | "error";
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+  error: string;
+}
+
 export const hostBridge = {
   initSessionToken(): void {
     getLocalSessionToken();
+  },
+
+  checkAppUpdate(force = false): Promise<AppUpdateInfo> {
+    return callHost<AppUpdateInfo>("check_update", { force });
+  },
+
+  getUpdateProgress(): Promise<AppUpdateProgress> {
+    return callHost<AppUpdateProgress>("get_update_progress");
+  },
+
+  performAppUpdate(): Promise<{ action: string; version?: string; url?: string }> {
+    return callHost<{ action: string; version?: string; url?: string }>("perform_update");
   },
 
   getAuthStatus(): Promise<OAuthSessionInfo> {

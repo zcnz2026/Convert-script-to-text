@@ -13,6 +13,7 @@ import {
 } from "../catalog/special-rules";
 import type { RichDocxDocument } from "../docx/docx-model";
 import type { ExtendedScriptDocument, ParsedSheetTab } from "../docx/script-table-reader";
+import type { AppUpdateInfo } from "../platform/bridge";
 import type { KeyRotationStrategy, OAuthSessionInfo } from "../types/config";
 import type { PunctuationRule } from "../types/domain";
 import type { CloudWorkspaceConfig, PerLanguageSheetColumnConfig } from "../types/schema-config";
@@ -100,6 +101,14 @@ export interface AppState {
   esYtbFileName: string;
   esYtbSheets: ParsedSheetTab[];
   esYtbSelectedSheet: string;
+
+  // App auto-update state
+  updateChecking: boolean;
+  updateInstalling: boolean;
+  updateProgressPct: number;
+  updateStatusText: string;
+  updateBannerDismissed: boolean;
+  updateInfo: AppUpdateInfo | null;
 
   // Run & preview state
   busy: boolean;
@@ -193,6 +202,13 @@ export const store: AppState = {
   esYtbFileName: "",
   esYtbSheets: [],
   esYtbSelectedSheet: "",
+
+  updateChecking: false,
+  updateInstalling: false,
+  updateProgressPct: 0,
+  updateStatusText: "",
+  updateBannerDismissed: false,
+  updateInfo: null,
 
   busy: false,
   progressPercent: 0,

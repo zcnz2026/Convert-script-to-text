@@ -185,32 +185,37 @@ export function parseHymnSheet(
   let colEn = colLetterToIndex(m.hymnEnCol, 1);
   let colTarget = colLetterToIndex(m.hymnTargetCol, 2);
 
-  // Auto-detect shifted columns (e.g. A blank, B=中文, C=英文, D=外文)
-  let detectedByHeader = false;
-  for (let r = 0; r < Math.min(grid.length, 5); r += 1) {
-    const row = grid[r] ?? [];
-    const zhIdx = row.findIndex((c) => /^中文$|^chinese$/i.test((c?.text ?? "").trim()));
-    const enIdx = row.findIndex((c) => /^英文$|^english$/i.test((c?.text ?? "").trim()));
-    if (zhIdx >= 0 && enIdx > zhIdx) {
-      colZh = zhIdx;
-      colEn = enIdx;
-      const tgIdx = row.findIndex((c, idx) => idx > enIdx && (c?.text ?? "").trim().length > 0);
-      colTarget = tgIdx > enIdx ? tgIdx : enIdx + 1;
-      detectedByHeader = true;
-      break;
+  const hasExplicitHymnCols = Boolean(
+    cfg && (cfg.hymnZhCol !== undefined || cfg.hymnEnCol !== undefined || cfg.hymnTargetCol !== undefined),
+  );
+  if (!hasExplicitHymnCols) {
+    // Auto-detect shifted columns ONLY when user did NOT specify hymn columns
+    let detectedByHeader = false;
+    for (let r = 0; r < Math.min(grid.length, 5); r += 1) {
+      const row = grid[r] ?? [];
+      const zhIdx = row.findIndex((c) => /^中文$|^chinese$/i.test((c?.text ?? "").trim()));
+      const enIdx = row.findIndex((c) => /^英文$|^english$/i.test((c?.text ?? "").trim()));
+      if (zhIdx >= 0 && enIdx > zhIdx) {
+        colZh = zhIdx;
+        colEn = enIdx;
+        const tgIdx = row.findIndex((c, idx) => idx > enIdx && (c?.text ?? "").trim().length > 0);
+        colTarget = tgIdx > enIdx ? tgIdx : enIdx + 1;
+        detectedByHeader = true;
+        break;
+      }
     }
-  }
-  if (!detectedByHeader && !cfg?.hymnZhCol && colZh === 0) {
-    let col0Hits = 0;
-    let col123Hits = 0;
-    for (let r = 0; r < Math.min(grid.length, 60); r += 1) {
-      if (txt(grid, r, 0)) col0Hits += 1;
-      if (txt(grid, r, 1) && txt(grid, r, 2) && txt(grid, r, 3)) col123Hits += 1;
-    }
-    if (col0Hits <= 1 && col123Hits >= 3) {
-      colZh = 1;
-      colEn = 2;
-      colTarget = 3;
+    if (!detectedByHeader && colZh === 0) {
+      let col0Hits = 0;
+      let col123Hits = 0;
+      for (let r = 0; r < Math.min(grid.length, 60); r += 1) {
+        if (txt(grid, r, 0)) col0Hits += 1;
+        if (txt(grid, r, 1) && txt(grid, r, 2) && txt(grid, r, 3)) col123Hits += 1;
+      }
+      if (col0Hits <= 1 && col123Hits >= 3) {
+        colZh = 1;
+        colEn = 2;
+        colTarget = 3;
+      }
     }
   }
 
@@ -320,65 +325,81 @@ export function parseHymnCatalogIndexSheet(
     }
   }
 
-  // Locate header row in top 3 rows
+  const hasExplicitHymnDirCols = Boolean(
+    cfg &&
+      (cfg.hymnZhCol !== undefined ||
+        cfg.hymnEnCol !== undefined ||
+        cfg.hymnTargetCol !== undefined ||
+        cfg.hymnDocLinkCol !== undefined),
+  );
+
   let headerIdx = 0;
-  let bestScore = -1;
-  for (let r = 0; r < Math.min(grid.length, 3); r += 1) {
-    const score = (grid[r] ?? []).filter((c) =>
-      /中文题目|英文题目|题目|云端链接|定稿|稿子类别/i.test((c?.text ?? "").trim()),
-    ).length;
-    if (score > bestScore) {
-      bestScore = score;
-      headerIdx = r;
+  let colZh = -1;
+  let colEn = -1;
+  let colTarget = -1;
+  let colLink = -1;
+
+  if (hasExplicitHymnDirCols && cfg) {
+    headerIdx = Math.max(0, (cfg.hymnHeaderRow || 1) - 1);
+    colZh = cfg.hymnZhCol && /^[A-Z]{1,2}$/i.test(cfg.hymnZhCol.trim()) ? colLetterToIndex(cfg.hymnZhCol, 1) : 1;
+    colEn = cfg.hymnEnCol && /^[A-Z]{1,2}$/i.test(cfg.hymnEnCol.trim()) ? colLetterToIndex(cfg.hymnEnCol, colZh + 1) : colZh + 1;
+    colTarget =
+      cfg.hymnTargetCol && /^[A-Z]{1,2}$/i.test(cfg.hymnTargetCol.trim())
+        ? colLetterToIndex(cfg.hymnTargetCol, colEn + 1)
+        : colEn + 1;
+    colLink =
+      cfg.hymnDocLinkCol && /^[A-Z]{1,2}$/i.test(cfg.hymnDocLinkCol.trim())
+        ? colLetterToIndex(cfg.hymnDocLinkCol, -1)
+        : -1;
+  } else {
+    // Auto-detect header row & columns ONLY when user did NOT specify 诗歌目录 columns
+    let bestScore = -1;
+    for (let r = 0; r < Math.min(grid.length, 3); r += 1) {
+      const score = (grid[r] ?? []).filter((c) =>
+        /中文题目|英文题目|题目|云端链接|定稿|稿子类别/i.test((c?.text ?? "").trim()),
+      ).length;
+      if (score > bestScore) {
+        bestScore = score;
+        headerIdx = r;
+      }
     }
-  }
 
-  const hdr = grid[headerIdx] ?? [];
-  const findCol = (re: RegExp, excl?: RegExp) =>
-    hdr.findIndex((c) => {
-      const t = (c?.text ?? "").trim();
-      return t && re.test(t) && (!excl || !excl.test(t));
-    });
+    const hdr = grid[headerIdx] ?? [];
+    const findCol = (re: RegExp, excl?: RegExp) =>
+      hdr.findIndex((c) => {
+        const t = (c?.text ?? "").trim();
+        return t && re.test(t) && (!excl || !excl.test(t));
+      });
 
-  let colZh = findCol(/中文题目|^中文$/i);
-  let colEn = findCol(/英文题目|^英文$/i);
-  let colTarget = findCol(/题目/i, /中文|英文|修改/);
-  let colLink = findCol(/云端链接|歌词链接|^链接$|link/i);
+    colZh = findCol(/中文题目|^中文$/i);
+    colEn = findCol(/英文题目|^英文$/i);
+    colTarget = findCol(/题目/i, /中文|英文|修改/);
+    colLink = findCol(/云端链接|歌词链接|^链接$|link/i);
 
-  const hasExplicitCols = Boolean(cfg?.hymnZhCol && /^[A-Z]{1,2}$/i.test(cfg.hymnZhCol.trim()) && colZh < 0);
-  if (colZh < 0) colZh = hasExplicitCols ? colLetterToIndex(cfg!.hymnZhCol!, 1) : 1;
-  if (colEn < 0) colEn = cfg?.hymnEnCol && colZh === colLetterToIndex(cfg.hymnZhCol || "", -1)
-    ? colLetterToIndex(cfg.hymnEnCol, colZh + 1)
-    : colZh + 1;
-  if (colTarget < 0 || colTarget <= colEn) {
-    colTarget = cfg?.hymnTargetCol && colZh === colLetterToIndex(cfg.hymnZhCol || "", -1)
-      ? colLetterToIndex(cfg.hymnTargetCol, colEn + 1)
-      : colEn + 1;
-  }
+    if (colZh < 0) colZh = 1;
+    if (colEn < 0) colEn = colZh + 1;
+    if (colTarget < 0 || colTarget <= colEn) colTarget = colEn + 1;
 
-  // Override doc link col if explicitly configured
-  if (cfg?.hymnDocLinkCol && /^[A-Z]{1,2}$/i.test(cfg.hymnDocLinkCol.trim())) {
-    colLink = colLetterToIndex(cfg.hymnDocLinkCol, colLink);
-  } else if (colLink < 0) {
-    // Scan URL density in first 40 data rows
-    const counts = new Map<number, number>();
-    for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 41); r += 1) {
-      for (let c = 0; c < (grid[r] ?? []).length; c += 1) {
-        const u = urlOfCell(grid, r, c);
-        if (u && /docs\.google\.com|drive\.google\.com/i.test(u)) {
-          counts.set(c, (counts.get(c) ?? 0) + 1);
+    if (colLink < 0) {
+      const counts = new Map<number, number>();
+      for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 41); r += 1) {
+        for (let c = 0; c < (grid[r] ?? []).length; c += 1) {
+          const u = urlOfCell(grid, r, c);
+          if (u && /docs\.google\.com|drive\.google\.com/i.test(u)) {
+            counts.set(c, (counts.get(c) ?? 0) + 1);
+          }
         }
       }
-    }
-    let bestC = -1;
-    let bestCnt = 0;
-    for (const [c, cnt] of counts.entries()) {
-      if (cnt > bestCnt) {
-        bestCnt = cnt;
-        bestC = c;
+      let bestC = -1;
+      let bestCnt = 0;
+      for (const [c, cnt] of counts.entries()) {
+        if (cnt > bestCnt) {
+          bestCnt = cnt;
+          bestC = c;
+        }
       }
+      if (bestCnt >= 1) colLink = bestC;
     }
-    if (bestCnt >= 1) colLink = bestC;
   }
 
   for (let r = headerIdx + 1; r < grid.length; r += 1) {

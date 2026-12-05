@@ -27,6 +27,7 @@ import {
 } from "../engine/punctuation";
 import {
   aggregateHymnSublinesForBlock,
+  detectSilentInternalOmission,
   findArticleInCatalog,
   findBibleVerse,
   findHymnMatch,
@@ -54,16 +55,20 @@ export function isIgnorableScriptRow(row: ExtendedScriptRow): boolean {
   const note = (row.note || "").trim().toLowerCase();
   const compound = (row.compoundFlag || "").trim();
 
+  const sendRem = (row.sendRemark || "").trim();
+  const rem = (row.remark || "").trim();
+
   if (compound && /复合声|剔除|不要|skip/i.test(compound)) return true;
   if (/no need to translate/i.test(tgt)) return true;
   if (!zh && !en && !tgt) return true;
+  if (ch === "intro" && !row.line) return true;
   if (ch === "subtitle" && /此经历见证由|recounting|no need to translate/i.test(`${zh} ${en} ${tgt}`)) {
     return true;
   }
   if (/^title\s*[ⅰⅱⅲiv123]/i.test(ch) && /新时代|the new age|中共暴政/i.test(`${zh} ${en}`)) {
     return true;
   }
-  if (/^caption$/i.test(ch) && /资料画面|影视资料|情景再现|重点提要/i.test(zh) && /不用录制/i.test(note)) {
+  if (/^caption$/i.test(ch) && /资料画面|影视资料|情景再现|重点提要/i.test(zh) && /不用录制/i.test(`${note} ${rem} ${sendRem}`)) {
     return true;
   }
   return false;
@@ -208,6 +213,29 @@ export function alignParagraphToScriptRows(
 
     const rZh = normMatchKey(r.chinese);
     const rEn = normMatchKey(r.english);
+
+    // Mid-paragraph filter: skip pure on-screen graphic cards (Caption/Subtitle) or single-word backchannel interjections ("Mmm.", "嗯。")
+    // that the article editor omitted from the spoken paragraph while subsequent rows continue the paragraph.
+    if (matched.length > 0 && targetKeyZh.length > 16) {
+      const chTrim = (r.character || "").trim();
+      const fcTrim = (r.filterCategory || "").trim();
+      const isGraphicCard =
+        /^(?:caption|subtitle)$/i.test(chTrim) ||
+        /^(?:期号|主播名|频道名|频道标题|栏目名|栏目标题|.*图解)$/.test(fcTrim);
+      const isShortBackchannel =
+        (rZh.length <= 3 && /^(?:嗯|哦|啊|噢)[。！，….]*$/.test((r.chinese || "").trim())) ||
+        /^(?:mmm|mm-hmm|uh-huh|oh)[.!?,…]*$/i.test((r.english || "").trim());
+
+      if (isGraphicCard || isShortBackchannel) {
+        const coveredZhNow = normMatchKey(accZh).length;
+        const remZhNow = targetKeyZh.slice(Math.max(0, coveredZhNow - 8));
+        const inRemaining = rZh.length >= 3 && remZhNow.includes(rZh.slice(0, Math.min(8, rZh.length)));
+        if (!inRemaining) {
+          endCursor = j + 1;
+          continue;
+        }
+      }
+    }
 
     // Per-row boundary guard: once we've started matching, reject rows that belong to the NEXT paragraph
     let zhBelongs = false;
@@ -428,9 +456,20 @@ export function formatArticleCitation(
   }
 
   let out = trimmed;
-  if (!isNextAfterLyrics && /^from\s+/i.test(out)) {
+  if (isNextAfterLyrics) {
+    if (/^from\s+/i.test(out)) {
+      out = `—${out.replace(/^from\s+/i, "").trim()}`;
+    } else if (/^من\s+/.test(out)) {
+      out = `– ${out.replace(/^من\s+/, "").trim()}`;
+    }
+  } else if (/^from\s+/i.test(out)) {
     out = out.replace(/^from\s+/i, "").trim();
     if (!rule.standaloneCitationStripParens && !out.startsWith("(")) {
+      out = `(${out})`;
+    }
+  } else if (/^من\s+/.test(out)) {
+    out = out.replace(/^من\s+/, "").trim();
+    if (!rule.standaloneCitationStripParens && !out.startsWith("(") && !out.startsWith("[")) {
       out = `(${out})`;
     }
   }
@@ -567,8 +606,13 @@ export function lookupGodWordsInCatalog(
         isGodWords: true,
         customProfiles: specialProfiles,
       });
-      const modComment = aiHit.hasEllipsisOrMod
-        ? ["此处含省略号截取或主语微调（已由 Gemini AI 精准定位单篇原句），请复核省略号与引号边界", ...specialComments].join("；")
+      const baseDetail =
+        aiHit.correctionDetail ||
+        (aiHit.hasEllipsisOrMod
+          ? "此处含省略号截取或主语微调（已由 Gemini AI 精准定位单篇原句），请复核省略号与引号边界"
+          : "");
+      const modComment = baseDetail
+        ? [baseDetail, ...specialComments].join("；")
         : specialComments.length > 0
           ? specialComments.join("；")
           : undefined;
@@ -576,7 +620,9 @@ export function lookupGodWordsInCatalog(
         found: true,
         targetText: cleanedTarget,
         isTruncatedOrModified: aiHit.hasEllipsisOrMod,
-        note: "已通过 Gemini AI 从单篇原文精准对齐摘取（100% 原文逐字核验）",
+        note: aiHit.correctionDetail
+          ? `${aiHit.correctionDetail}`
+          : "已通过 Gemini AI 从单篇原文精准对齐摘取（100% 原文逐字核验）",
         ...(modComment ? { comment: modComment } : {}),
       };
     }
@@ -613,8 +659,9 @@ export function lookupGodWordsInCatalog(
         subTargets.push(stripped);
       }
       if (allSubFound && subTargets.length === zhParts.length) {
-        const joiner = NO_SPACE_LANGS.has(rule.langCode) ? "…" : " … ";
-        const joined = subTargets.join(joiner);
+        const ell = rule.ellipsis || "...";
+        const joiner = NO_SPACE_LANGS.has(rule.langCode) ? ell : ` ${ell} `;
+        const joined = subTargets.join(joiner).replace(/\s{2,}/g, " ");
         return {
           found: true,
           targetText: applyLanguageSpecialCleanup(joined, rule.langCode, { isGodWords: true }),
@@ -622,6 +669,46 @@ export function lookupGodWordsInCatalog(
           note: "检测到中间省略号，已分段精准摘取单篇对应原句并拼接省略号",
           comment: "此处涉及中间省略号分段截取，请结合中英底稿复核省略号前后边界",
         };
+      }
+    }
+  }
+
+  // 0c. Deterministic fallback when prose adapted into hymn/excerpt silently omits an internal speaker clause (without ……)
+  if (!hasEllipsis && catalog.articleDocsCache.size > 0) {
+    for (const paras of catalog.articleDocsCache.values()) {
+      for (const p of paras) {
+        const silentZh = detectSilentInternalOmission(searchZh, p.chinese);
+        const silentEn = detectSilentInternalOmission(searchEn, p.english);
+        if (!silentZh && !silentEn) continue;
+        const p1Zh = silentZh?.part1 ?? "";
+        const p2Zh = silentZh?.part2 ?? "";
+        const p1En = silentEn?.part1 ?? "";
+        const p2En = silentEn?.part2 ?? "";
+        const r1 = lookupGodWordsInCatalog(p1Zh, p1En, catalog, rule, specialProfiles);
+        const r2 = lookupGodWordsInCatalog(p2Zh, p2En, catalog, rule, specialProfiles);
+        if (r1.found && r1.targetText && r2.found && r2.targetText) {
+          const clean1 = stripOuterDoubleQuotes(r1.targetText.replace(/\[[a-z]\]/g, "")).trim();
+          let clean2 = stripOuterDoubleQuotes(r2.targetText.replace(/\[[a-z]\]/g, "")).trim();
+          // Strip omitted speaker intro + opening quote (e.g. "Khi ngày đó đến, Ta tin sẽ có một số người nói: “") when English part2 has none
+          if (!/[:：]\s*[“"«„]/.test(p2En) && /^[^“"«„「『:：]{2,90}[:：]\s*[“"«„「『]/.test(clean2)) {
+            clean2 = clean2.replace(/^[^“"«„「『:：]{2,90}[:：]\s*[“"«„「『]\s*/u, "").trim();
+          }
+          const pChar = rule.sentencePeriodChar ?? ".";
+          if (pChar && /[。.]\s*$/.test(p2Zh || p2En) && /\p{L}$/u.test(clean2)) {
+            clean2 = `${clean2}${pChar}`;
+          }
+          const joiner = NO_SPACE_LANGS.has(rule.langCode) ? "" : " ";
+          const omittedHint = silentEn?.omittedSource || silentZh?.omittedSource || "";
+          return {
+            found: true,
+            targetText: applyLanguageSpecialCleanup(`${clean1}${joiner}${clean2}`.trim(), rule.langCode, {
+              isGodWords: true,
+            }),
+            isTruncatedOrModified: true,
+            note: `检测到单篇改编省去中间过渡语，已对照英文自动删去并闭合引号（需人工核对）`,
+            comment: `自动纠正说明：原单篇含英文已省去的中间过渡语「${omittedHint}」及引号，已对照英文同步删去，请人工检查确认`,
+          };
+        }
       }
     }
   }
@@ -702,7 +789,49 @@ export function lookupGodWordsInCatalog(
   const looksTruncated = hasEllipsis || bestIsPartial || (normDocEn.length > 15 && ratio < 0.82);
 
   if (looksTruncated) {
-    const specialComments = collectLanguageSpecialComments(bestTarget, rule.langCode, {
+    // Deterministic sentence-window crop fallback when AI excerpt cache was bypassed/offline and searchEn is a clean contiguous slice of bestEn
+    let croppedFallback = bestTarget;
+    if (!hasEllipsis && normDocEn.length >= 24 && normLibEn.length > normDocEn.length * 1.25) {
+      const splitSents = (s: string) =>
+        s
+          .replace(/\s+/g, " ")
+          .trim()
+          .split(/(?<=[.!?。！？])\s+(?=[“"«„(（\p{Lu}\u4e00-\u9fa5])/u)
+          .map((x) => x.trim())
+          .filter(Boolean);
+      const enSents = splitSents(bestEn);
+      const tgtSents = splitSents(bestTarget);
+      if (enSents.length >= 4 && tgtSents.length >= 4) {
+        const headProbe = normDocEn.slice(0, Math.min(28, normDocEn.length));
+        const tailProbe = normDocEn.slice(-Math.min(28, normDocEn.length));
+        const sStart = enSents.findIndex((s) => normMatchKey(s).includes(headProbe));
+        let sEnd = -1;
+        for (let idx = enSents.length - 1; idx >= Math.max(0, sStart); idx -= 1) {
+          if (normMatchKey(enSents[idx]).includes(tailProbe)) {
+            sEnd = idx;
+            break;
+          }
+        }
+        if (sStart >= 0 && sEnd >= sStart && (sStart > 0 || sEnd < enSents.length - 1)) {
+          const tStart =
+            enSents.length === tgtSents.length
+              ? sStart
+              : Math.min(tgtSents.length - 1, Math.round((sStart / enSents.length) * tgtSents.length));
+          const tEnd =
+            sEnd === enSents.length - 1
+              ? tgtSents.length - 1
+              : enSents.length === tgtSents.length
+                ? sEnd
+                : Math.max(tStart, Math.min(tgtSents.length - 1, Math.round(((sEnd + 1) / enSents.length) * tgtSents.length) - 1));
+          const candidateSlice = tgtSents.slice(tStart, tEnd + 1).join(" ").trim();
+          if (candidateSlice.length >= 20) {
+            croppedFallback = candidateSlice;
+          }
+        }
+      }
+    }
+
+    const specialComments = collectLanguageSpecialComments(croppedFallback, rule.langCode, {
       isTruncated: true,
       isGodWords: true,
       customProfiles: specialProfiles,
@@ -710,7 +839,7 @@ export function lookupGodWordsInCatalog(
     const baseComment = "此处涉及神话截取或主语调整，请结合中英底稿核对外文截取边界";
     return {
       found: true,
-      targetText: applyLanguageSpecialCleanup(bestTarget.replace(/\[[a-z]\]/g, ""), rule.langCode, { isGodWords: true }),
+      targetText: applyLanguageSpecialCleanup(croppedFallback.replace(/\[[a-z]\]/g, ""), rule.langCode, { isGodWords: true }),
       isTruncatedOrModified: true,
       note: `${fromFellowship ? "零散片段/神的交通：" : ""}检测到神话截取/改主语，已标注批注提醒核对`,
       comment: [baseComment, ...specialComments].join("；"),
@@ -779,7 +908,7 @@ function maybeSlicePartialBibleClause(
   quotedZh: string,
   quotedEn: string,
   entriesPool: Array<{ chinese: string; english: string; targetText: string }>,
-  aiCache?: Map<string, { targetText: string; hasEllipsisOrMod: boolean }>,
+  aiCache?: Map<string, { targetText: string; hasEllipsisOrMod: boolean; correctionDetail?: string }>,
 ): string {
   const cleanQZh = stripOuterDoubleQuotes(quotedZh.replace(/[（(][^()（）]*\d+\s*[:：]\s*\d+[^()（）]*[)）]/g, "")).trim();
   const cleanQEn = stripOuterDoubleQuotes(quotedEn.replace(/\([^()]*\d+\s*:\s*\d+[^()]*\)/g, "")).trim();
@@ -961,6 +1090,40 @@ export function lookupHymnLineInCatalog(
   return { found: false, targetText: "", note: "诗歌库未命中该句" };
 }
 
+export function lookupHymnTitleInCatalog(
+  zh: string,
+  en: string,
+  catalog: LanguageCatalog,
+  rule: PunctuationRule,
+): { found: boolean; targetText: string; note: string } {
+  const stripNum = (s: string) =>
+    (s || "")
+      .replace(/^(?:诗歌|Hymn)\s*\d+\s*[:：\-—.]?\s*/i, "")
+      .replace(/^\d+[\s.、．\-—]+/, "")
+      .replace(/^[《“"«]+|[》”"»]+$/g, "")
+      .trim();
+  const kZh = normMatchKey(stripNum(zh));
+  const kEn = normMatchKey(stripNum(en));
+  for (const h of catalog.hymns) {
+    if (!h.targetTitle || h.zhTitle === "__collection__") continue;
+    const hZh = normMatchKey(stripNum(h.zhTitle));
+    const hEn = normMatchKey(stripNum(h.enTitle));
+    if ((kZh && hZh === kZh) || (kEn && hEn === kEn)) {
+      const cleaned = applyLanguageSpecialCleanup(
+        stripNum(h.targetTitle),
+        rule.langCode,
+        { isTitle: true },
+      );
+      return {
+        found: true,
+        targetText: cleaned,
+        note: `已从诗歌表更新歌名《${h.zhTitle || h.enTitle}》`,
+      };
+    }
+  }
+  return { found: false, targetText: "", note: "诗歌表未命中该歌名" };
+}
+
 export function computeStats(rows: WorkflowRowPreview[]): WorkflowRunStats {
   let matchedCount = 0;
   let warningCount = 0;
@@ -1024,13 +1187,17 @@ export async function exportWorkflowResultToDocx(result: WorkflowRunResult): Pro
       row.semantic === "god_words" ||
       row.semantic === "hymn_title" ||
       row.semantic === "hymn_lyrics";
+    const defaultBodySz =
+      result.workflowId === "report-to-article" && srcRow?.cells[1]?.maxSzHalfPt
+        ? srcRow.cells[1].maxSzHalfPt
+        : typo.bodyHalfPt;
     const szHalfPt = isTitle
       ? typo.titleHalfPt
       : isAuthor
         ? typo.authorHalfPt
         : isCitation
           ? typo.citationHalfPt
-          : typo.bodyHalfPt;
+          : defaultBodySz;
 
     const pPrSource = srcRow?.cells[1]?.firstPPrXml ?? srcRow?.cells[0]?.firstPPrXml;
     const upd: DocxRowUpdate = { rowIndex: row.rowIndex };
@@ -1056,17 +1223,34 @@ export async function exportWorkflowResultToDocx(result: WorkflowRunResult): Pro
       };
       changed = true;
     }
-    if (row.targetAfter || result.sourceDocx.tableColumnCount === 2 || row.status === "skipped") {
+    const isExpandTo3 = result.sourceDocx.tableColumnCount === 2;
+    const isUnchangedExisting3Col =
+      !isExpandTo3 &&
+      result.workflowId !== "extract-scripture" &&
+      (row.status === "skipped" ||
+        (Boolean(row.targetBefore) &&
+          row.targetAfter === row.targetBefore &&
+          (!row.targetRuns || row.targetRuns.length === 0)));
+
+    const shouldWriteCol2 =
+      !isUnchangedExisting3Col &&
+      (Boolean(row.targetAfter) ||
+        isExpandTo3 ||
+        (row.status === "skipped" && Boolean(srcRow?.cells[2]?.text)));
+
+    if (shouldWriteCol2) {
       const runsMatchText = Boolean(
         row.targetRuns &&
           row.targetRuns.length > 0 &&
           normMatchKey(row.targetRuns.map((r) => r.text).join("")) === normMatchKey(row.targetAfter || ""),
       );
+      const effectiveBold =
+        row.semantic === "ellipsis" ? Boolean(srcRow?.cells[0]?.hasBold) : isBold;
       upd.col2 = {
         ...(runsMatchText ? { runs: row.targetRuns } : {}),
         text: row.targetAfter,
         isBlue,
-        isBold,
+        isBold: effectiveBold,
         szHalfPt,
         rtl,
         font: typo.fontFamily,

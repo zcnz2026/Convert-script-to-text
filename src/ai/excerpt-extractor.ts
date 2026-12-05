@@ -1,15 +1,22 @@
 import type { ArticleParagraph, LanguageCatalog } from "../catalog/catalog-types";
+import { getLanguageTypographySpec } from "../catalog/special-rules";
 import {
   classifyDocxRow,
+  type DocxRun,
   type DocxTableRow,
   extractStyledSegmentsFromRow,
 } from "../docx/docx-model";
 import { stripOuterDoubleQuotes } from "../engine/punctuation";
-import { locateParagraphInManuscript, normMatchKey } from "../engine/text-matcher";
+import {
+  detectSilentInternalOmission,
+  locateParagraphInManuscript,
+  normMatchKey,
+} from "../engine/text-matcher";
 import { hostBridge } from "../platform/bridge";
 import { diagLog } from "../platform/diag-log";
 import type { GeminiModelId, KeyRotationStrategy } from "../types/config";
 import type { PunctuationRule, ScriptRow } from "../types/domain";
+import type { WorkflowRunResult } from "../workflows/types";
 
 export const SUPPORTED_GEMINI_MODELS: Array<{
   id: GeminiModelId;
@@ -94,6 +101,17 @@ interface PendingExcerptItem {
   hasEllipsis: boolean;
 }
 
+interface SilentOmissionGroup {
+  keyZh: string;
+  keyEn: string;
+  part1KeyZh: string;
+  part1KeyEn: string;
+  part2KeyZh: string;
+  part2KeyEn: string;
+  fullTarget: string;
+  omittedSourceHint: string;
+}
+
 function makeDummyRow(chinese: string, english: string): ScriptRow {
   return {
     rowIndex: 0,
@@ -139,6 +157,33 @@ function findContainingParagraph(
     if (probesEn.length >= 2 && probesEn.every((pr) => pEn.includes(pr))) return p;
   }
 
+  // Handle quotes spanning 2–3 consecutive paragraphs in the single-article manuscript (e.g. split around "(No.)" or speaker pause)
+  if (probesZh.length >= 2 || probesEn.length >= 2) {
+    const headZh = probesZh[0] ?? "";
+    const tailZh = probesZh[probesZh.length - 1] ?? "";
+    const headEn = probesEn[0] ?? "";
+    const tailEn = probesEn[probesEn.length - 1] ?? "";
+    for (let k = 0; k < paras.length - 1; k += 1) {
+      const pZh = normMatchKey(paras[k].chinese);
+      const pEn = normMatchKey(paras[k].english);
+      const headHit = (headZh.length >= 5 && pZh.includes(headZh)) || (headEn.length >= 10 && pEn.includes(headEn));
+      if (!headHit) continue;
+      for (let endK = k + 1; endK <= Math.min(paras.length - 1, k + 2); endK += 1) {
+        const endZh = normMatchKey(paras[endK].chinese);
+        const endEn = normMatchKey(paras[endK].english);
+        const tailHit = (tailZh.length >= 5 && endZh.includes(tailZh)) || (tailEn.length >= 10 && endEn.includes(tailEn));
+        if (tailHit) {
+          const slice = paras.slice(k, endK + 1);
+          return {
+            chinese: slice.map((x) => x.chinese.trim()).filter(Boolean).join(""),
+            english: slice.map((x) => x.english.trim()).filter(Boolean).join(" "),
+            target: slice.map((x) => x.target.trim()).filter(Boolean).join(" "),
+          };
+        }
+      }
+    }
+  }
+
   const loc = locateParagraphInManuscript(paras, [makeDummyRow(searchZh, searchEn)]);
   if (loc?.fullParagraphTarget) {
     return {
@@ -171,29 +216,36 @@ export function snapSegmentToVerbatimSource(
   const cleanCand = (candidate || "")
     .replace(/\[[a-z]\]/g, "")
     .trim()
-    .replace(/^(?:…|\.\.\.|\(…\))\s*|\s*(?:…|\.\.\.|\(…\))$/g, "")
+    .replace(/^(?:…|\.\.\.|\[\.\.\.\]|\(\.\.\.\)|\(…\)|\[…\])\s*|\s*(?:…|\.\.\.|\[\.\.\.\]|\(\.\.\.\)|\(…\)|\[…\])$/g, "")
     .trim();
   const cleanFull = (fullTarget || "").replace(/\[[a-z]\]/g, "");
   if (!cleanCand || !cleanFull) return null;
 
-  // Build normalized char-to-original-index map ignoring whitespace & quote glyph variants
-  const isIgnorable = (ch: string) => /[\s\u00A0\u3000""“”''‘’«»„‚]/u.test(ch);
+  // Build normalized alphanumeric/letter-to-original-index map (ignoring whitespace, punctuation, quotes & folding œ/æ/diacritics)
+  // while snapping back onto 100% verbatim offsets in `cleanFull`!
+  const foldLetters = (ch: string): string => {
+    const low = ch.toLowerCase();
+    if (low === "œ") return "oe";
+    if (low === "æ") return "ae";
+    const base = low.normalize("NFD").replace(/\p{M}+/gu, "");
+    return /[\p{L}\p{N}]/u.test(base) ? base : "";
+  };
+
   const normChars: string[] = [];
   const origIndices: number[] = [];
+  const origEndIndices: number[] = [];
   for (let i = 0; i < cleanFull.length; i += 1) {
-    const ch = cleanFull[i];
-    if (!isIgnorable(ch)) {
-      normChars.push(ch.toLowerCase());
+    const folded = foldLetters(cleanFull[i]);
+    if (!folded) continue;
+    for (let fi = 0; fi < folded.length; fi += 1) {
+      normChars.push(folded[fi]);
       origIndices.push(i);
+      origEndIndices.push(i + cleanFull[i].length);
     }
   }
   const normFull = normChars.join("");
 
-  const normCand = [...cleanCand]
-    .filter((ch) => !isIgnorable(ch))
-    .map((ch) => ch.toLowerCase())
-    .join("");
-
+  const normCand = [...cleanCand].map(foldLetters).join("");
   if (normCand.length < 4) return null;
 
   let startOrig = -1;
@@ -202,21 +254,29 @@ export function snapSegmentToVerbatimSource(
   const hitIdx = normFull.indexOf(normCand);
   if (hitIdx >= 0) {
     startOrig = origIndices[hitIdx];
-    endOrig = origIndices[hitIdx + normCand.length - 1] + 1;
-  } else if (normCand.length >= 36) {
-    const headAnchor = normCand.slice(0, 18);
-    const tailAnchor = normCand.slice(-18);
+    endOrig = origEndIndices[hitIdx + normCand.length - 1];
+  } else if (normCand.length >= 28) {
+    const anchorLen = Math.min(20, Math.floor(normCand.length / 3));
+    const headAnchor = normCand.slice(0, anchorLen);
+    const tailAnchor = normCand.slice(-anchorLen);
     const hPos = normFull.indexOf(headAnchor);
     if (hPos >= 0) {
       const tPos = normFull.indexOf(tailAnchor, hPos + headAnchor.length - 4);
-      if (tPos >= hPos && tPos + tailAnchor.length - hPos <= normCand.length * 1.35) {
+      if (tPos >= hPos && tPos + tailAnchor.length - hPos <= normCand.length * 1.45) {
         startOrig = origIndices[hPos];
-        endOrig = origIndices[tPos + tailAnchor.length - 1] + 1;
+        endOrig = origEndIndices[tPos + tailAnchor.length - 1];
       }
     }
   }
 
   if (startOrig < 0 || endOrig < 0) return null;
+
+  // Extend endOrig to include immediate closing paren / question / exclamation mark in cleanFull (e.g. `Êtes-vous ainsi ?` or `(Non.)`)
+  while (endOrig < cleanFull.length && /^[\s\u00A0]*[?!)）]/u.test(cleanFull.slice(endOrig, endOrig + 3))) {
+    const mP = /^[\s\u00A0]*[?!)）]/u.exec(cleanFull.slice(endOrig, endOrig + 3));
+    if (!mP) break;
+    endOrig += mP[0].length;
+  }
 
   // Snap back to sentence-initial capitalized conjunction (e.g. "Nếu ", "Hơn nữa, ") if AI started mid-sentence on lowercase
   if (opts?.startsNewSentence !== false && /^\p{Ll}/u.test(cleanFull[startOrig] ?? "")) {
@@ -301,6 +361,7 @@ export async function precomputeAiExcerptsIntoCatalog(
   ];
 
   const pending: PendingExcerptItem[] = [];
+  const silentGroups: SilentOmissionGroup[] = [];
   const seenKeys = new Set<string>();
 
   for (let i = 0; i < quotes.length; i += 1) {
@@ -374,6 +435,53 @@ export async function precomputeAiExcerptsIntoCatalog(
       }
     }
 
+    // Detect silent internal adaptation omission (e.g. hymn adapted from prose omitting "When that day comes, I believe there will be some people who say: “")
+    if (!hasEllipsis) {
+      const silentZh = detectSilentInternalOmission(searchZh, matchedPara.chinese);
+      const silentEn = detectSilentInternalOmission(searchEn, matchedPara.english);
+      if (silentZh || silentEn) {
+        const p1Zh = silentZh?.part1 ?? "";
+        const p2Zh = silentZh?.part2 ?? "";
+        const p1En = silentEn?.part1 ?? "";
+        const p2En = silentEn?.part2 ?? "";
+        const p1KeyZh = normMatchKey(p1Zh);
+        const p1KeyEn = normMatchKey(p1En);
+        const p2KeyZh = normMatchKey(p2Zh);
+        const p2KeyEn = normMatchKey(p2En);
+
+        const enqueuePart = (qZh: string, qEn: string, kZ: string, kE: string) => {
+          const dk = kZ || kE;
+          if (!dk || seenKeys.has(dk)) return;
+          seenKeys.add(dk);
+          pending.push({
+            id: `q_${pending.length + 1}`,
+            keyZh: kZ,
+            keyEn: kE,
+            quotedChinese: qZh,
+            quotedEnglish: qEn,
+            fullChinese: matchedPara!.chinese,
+            fullEnglish: matchedPara!.english,
+            fullTarget: matchedPara!.target,
+            hasEllipsis: false,
+          });
+        };
+
+        enqueuePart(p1Zh, p1En, p1KeyZh, p1KeyEn);
+        enqueuePart(p2Zh, p2En, p2KeyZh, p2KeyEn);
+        silentGroups.push({
+          keyZh,
+          keyEn,
+          part1KeyZh: p1KeyZh,
+          part1KeyEn: p1KeyEn,
+          part2KeyZh: p2KeyZh,
+          part2KeyEn: p2KeyEn,
+          fullTarget: matchedPara.target,
+          omittedSourceHint: silentEn?.omittedSource || silentZh?.omittedSource || "",
+        });
+        continue;
+      }
+    }
+
     pending.push({
       id: `q_${pending.length + 1}`,
       keyZh,
@@ -399,12 +507,14 @@ export async function precomputeAiExcerptsIntoCatalog(
     `- Extract ONLY the exact verbatim substring(s) from fullTargetParagraph that translate quotedChinese / quotedEnglish.`,
     `- NEVER translate on your own, NEVER paraphrase, NEVER alter even a single character or punctuation mark inside fullTargetParagraph.`,
     `- Match BOTH quotedChinese AND quotedEnglish! Preserve sentence-initial conjunctions/connectives (e.g., "Nếu ", "Hơn nữa, ") when quotedEnglish starts at the beginning of that sentence.`,
-    `- Do NOT include any extra sentences before the quote starts or after the quote ends (exclude parenthetical responses like "(Yes.)" unless present in quotedChinese/quotedEnglish).`,
+    `- Do NOT include any extra sentences before the quote starts or after the quote ends.`,
+    `- If parenthetical responses like "(No.)" / "(Yes.)" / "（不是。）" ARE present inside quotedChinese/quotedEnglish, KEEP the corresponding "(Non.)" / "(Oui.)" inside the single contiguous excerpt; exclude them ONLY if they appear after the quote has already ended.`,
     `- If quotedChinese skips an internal narrative clause inside fullChineseParagraph (such as hymn lyrics omitting "When that day comes, some will say: “"), return the verbatim before-clause and after-clause substrings as separate elements in segments[].`,
   ].join("\n");
 
   let verifiedTotal = 0;
-  const BATCH_SIZE = 6;
+  const hasLongPara = pending.some((p) => p.fullTarget.length > 1800);
+  const BATCH_SIZE = hasLongPara ? 3 : 6;
   const totalBatches = Math.ceil(pending.length / BATCH_SIZE);
   let doneBatches = 0;
 
@@ -458,10 +568,11 @@ export async function precomputeAiExcerptsIntoCatalog(
           continue;
         }
 
+        const ell = rule.ellipsis || "…";
         const joiner = item.hasEllipsis
           ? NO_SPACE_LANGS.has(rule.langCode)
-            ? "…"
-            : " … "
+            ? ell
+            : ` ${ell} `
           : NO_SPACE_LANGS.has(rule.langCode)
             ? ""
             : " ";
@@ -484,8 +595,263 @@ export async function precomputeAiExcerptsIntoCatalog(
     opts.onProgress?.(doneBatches, totalBatches);
   }
 
+  // Stitch silent internal adaptation omissions cleanly without ellipsis and record exact removed target phrase for human review
+  for (const grp of silentGroups) {
+    const hit1 =
+      (grp.part1KeyZh ? catalog.aiVerifiedExcerpts.get(grp.part1KeyZh) : undefined) ??
+      (grp.part1KeyEn ? catalog.aiVerifiedExcerpts.get(grp.part1KeyEn) : undefined);
+    const hit2 =
+      (grp.part2KeyZh ? catalog.aiVerifiedExcerpts.get(grp.part2KeyZh) : undefined) ??
+      (grp.part2KeyEn ? catalog.aiVerifiedExcerpts.get(grp.part2KeyEn) : undefined);
+    if (!hit1?.targetText || !hit2?.targetText) continue;
+
+    const joiner = NO_SPACE_LANGS.has(rule.langCode) ? "" : " ";
+    const joinedTarget = `${hit1.targetText.trim()}${joiner}${hit2.targetText.trim()}`.trim();
+
+    // Locate the exact omitted target span between hit1 and hit2 in fullTarget for transparent human review
+    const cleanFull = grp.fullTarget.replace(/\[[a-z]\]/g, "");
+    const end1 = cleanFull.indexOf(hit1.targetText.trim().replace(/\.$/, ""));
+    const start2 = cleanFull.indexOf(hit2.targetText.trim().slice(0, Math.min(28, hit2.targetText.trim().length)));
+    let removedGap = "";
+    if (end1 >= 0 && start2 > end1) {
+      const approxAfter1 = end1 + hit1.targetText.trim().replace(/\.$/, "").length;
+      removedGap = cleanFull
+        .slice(approxAfter1, start2)
+        .replace(/^[.!?。！？\s]+/, "")
+        .trim();
+    }
+    const detail = removedGap
+      ? `AI 已对照中英底稿自动纠正：删去原单篇中英文已省去的过渡语「${removedGap}」及未闭合引号，使外文与英文完全对应，请人工检查确认`
+      : `AI 已对照中英底稿自动纠正：同步删去原单篇中间省去的过渡语（${grp.omittedSourceHint}）及多余引号，请人工检查确认`;
+
+    const stitchedVal = {
+      targetText: joinedTarget,
+      hasEllipsisOrMod: true,
+      correctionDetail: detail,
+    };
+    if (grp.keyZh) catalog.aiVerifiedExcerpts.set(grp.keyZh, stitchedVal);
+    if (grp.keyEn) catalog.aiVerifiedExcerpts.set(grp.keyEn, stitchedVal);
+    verifiedTotal += 1;
+  }
+
   if (verifiedTotal > 0) {
     diagLog.info("Gemini AI 摘取", `已完成 ${verifiedTotal}/${pending.length} 段神的话精准逐字截取并 100% 原文核验通过`);
   }
   return verifiedTotal;
+}
+
+const REPAIR_FLAGGED_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          correctedTarget: {
+            type: "string",
+            description:
+              "Corrected target-language text aligned strictly to english/chinese, preserving existing target wording while removing omitted transitional clauses or fixing unclosed quotes.",
+          },
+          explanationZh: {
+            type: "string",
+            description:
+              "Concise Simplified Chinese explanation naming the exact phrase/quote corrected so a human reviewer can verify easily.",
+          },
+        },
+        required: ["id", "correctedTarget", "explanationZh"],
+      },
+    },
+  },
+  required: ["items"],
+};
+
+interface RepairFlaggedResponse {
+  items: Array<{
+    id: string;
+    correctedTarget: string;
+    explanationZh: string;
+  }>;
+}
+
+function rebuildRunsForRepairedRow(
+  semantic: string,
+  correctedText: string,
+  langName: string,
+): DocxRun[] {
+  const typo = getLanguageTypographySpec(langName);
+  if (semantic === "hymn_lyrics") {
+    const numM = /^([0-9०-९၀-၉០-៩]+[\s\u3000]+)([\s\S]+)$/.exec(correctedText);
+    if (numM) {
+      return [
+        { text: numM[1], color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily },
+        { text: numM[2], color: "0000FF", bold: true, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily },
+      ];
+    }
+    return [{ text: correctedText, color: "0000FF", bold: true, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily }];
+  }
+  if (semantic === "god_words") {
+    const mPrefix = /^([^“"«„「『]{1,50}?[:：]\s*[“"«„「『])([\s\S]+?)([”"»“」』][^\s]*)$/.exec(correctedText);
+    if (mPrefix) {
+      return [
+        { text: mPrefix[1], color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily },
+        { text: mPrefix[2], color: "0000FF", bold: true, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily },
+        { text: mPrefix[3], color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily },
+      ];
+    }
+    return [{ text: correctedText, color: "0000FF", bold: true, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily }];
+  }
+  return [{ text: correctedText, bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily }];
+}
+
+/**
+ * Post-assembly AI self-check repair pass:
+ * Automatically repairs rows flagged for unbalanced quotes (e.g. Left 1 / Right 0 from an adapted
+ * prose-to-hymn transitional clause that English omitted) or quote-boundary mismatches, aligns them
+ * strictly to the English column, and writes a clear Chinese human-review note & Word comment.
+ */
+export async function repairFlaggedRowsWithAi(
+  result: WorkflowRunResult,
+  rule: PunctuationRule,
+  opts: {
+    enabled: boolean;
+    hasKeys: boolean;
+    model: string;
+    rotation?: KeyRotationStrategy;
+    runner?: StructuredGeminiRunner;
+  },
+): Promise<number> {
+  if (!opts.enabled || !opts.hasKeys) return 0;
+
+  const flagged = result.rows.filter(
+    (r) =>
+      r.targetAfter &&
+      !r.targetAfter.includes("[待") &&
+      r.comment &&
+      /左右双引号数量不闭合|引文开头为小写字母/.test(r.comment),
+  );
+  if (flagged.length === 0) return 0;
+
+  const runner: StructuredGeminiRunner = opts.runner ?? ((p) => hostBridge.callGeminiStructured(p));
+  const openQ = rule.doubleOpen.trim();
+  const closeQ = rule.doubleClose.trim();
+
+  const systemInstruction = [
+    `You are a precision multilingual editorial QA corrector for ${rule.langName} (outer quotes: ${openQ} ... ${closeQ}).`,
+    `Each item has chinese, english (authoritative reference), currentTarget, and warningReason.`,
+    `CRITICAL RULES:`,
+    `- Keep 100% of the existing ${rule.langName} vocabulary and sentences intact — NEVER re-translate sentences!`,
+    `- ONLY fix the exact discrepancy between currentTarget and english:`,
+    `  1. If currentTarget contains an extra transitional/speaker clause with an unclosed opening quote (e.g. "Khi ngày đó đến, Ta tin sẽ có một số người nói: “") that was omitted in english/chinese (common when prose is adapted into hymn lyrics), delete ONLY that extra transitional clause and unclosed quote mark while keeping any stanza number prefix (e.g. "2  ") and final period intact.`,
+    `  2. If a quotation mark (${openQ} or ${closeQ}) was accidentally omitted or duplicated compared to english, restore balanced quotes matching english.`,
+    `  3. If a standalone quote starts with a lowercase letter right after ": ${openQ}" while english starts with uppercase, capitalize that first letter if no words are missing.`,
+    `- Set explanationZh in concise Simplified Chinese clearly quoting what was deleted or adjusted so a human editor can verify immediately.`,
+  ].join("\n");
+
+  const batch = flagged.slice(0, 12);
+  const userPrompt = JSON.stringify(
+    batch.map((r) => ({
+      id: `r_${r.rowIndex}`,
+      semantic: r.semantic,
+      chinese: r.chinese,
+      english: r.english,
+      currentTarget: r.targetAfter,
+      warningReason: r.comment,
+    })),
+    null,
+    2,
+  );
+
+  try {
+    diagLog.info("AI 自检纠偏", `检测到 ${batch.length} 处引号/边界异常，正在对照英文执行 AI 自动纠偏...`);
+    const resp = await runner<RepairFlaggedResponse>({
+      model: opts.model,
+      rotation: opts.rotation,
+      systemInstruction,
+      userPrompt,
+      jsonSchema: REPAIR_FLAGGED_SCHEMA,
+    });
+
+    let repairedCount = 0;
+    const countCh = (s: string, ch: string) => [...s].filter((c) => c === ch).length;
+
+    for (const row of batch) {
+      const hit = resp?.items?.find((it) => it.id === `r_${row.rowIndex}`);
+      const candidate = hit?.correctedTarget?.trim() ?? "";
+      const explanation = hit?.explanationZh?.trim() ?? "";
+      if (!candidate || !explanation) continue;
+
+      // Safety guard: ensure candidate preserves existing text (allowing deletion of up to ~140 chars of omitted transitional clause)
+      const normOld = normMatchKey(row.targetAfter);
+      const normNew = normMatchKey(candidate);
+      const minAllowedLen = Math.min(Math.floor(normOld.length * 0.65), Math.max(10, normOld.length - 140));
+      if (!normNew || normNew.length < minAllowedLen || normNew.length > normOld.length * 1.15) {
+        continue;
+      }
+
+      // Ensure quotes are now balanced when distinct open/close quotes are used
+      if (openQ && closeQ && openQ !== closeQ && openQ.length === 1 && closeQ.length === 1) {
+        if (countCh(candidate, openQ) !== countCh(candidate, closeQ)) {
+          continue;
+        }
+      }
+
+      row.targetAfter = candidate;
+      if (row.semantic === "hymn_lyrics" || row.semantic === "dialogue" || row.semantic === "god_words") {
+        row.targetRuns = rebuildRunsForRepairedRow(row.semantic, candidate, result.langName);
+      } else if (row.targetRuns && row.targetRuns.length === 1) {
+        row.targetRuns[0].text = candidate;
+      }
+
+      // Remove the superseded raw self-check error and replace with clear AI correction human-review note & Word comment
+      const stripRawAudit = (s?: string) =>
+        (s || "")
+          .split("；")
+          .filter((part) => !/自检提醒：(?:左右双引号数量不闭合|引文开头为小写字母)/.test(part))
+          .filter(Boolean)
+          .join("；");
+
+      const cleanedNote = stripRawAudit(row.note);
+      const cleanedComment = stripRawAudit(row.comment);
+      const aiNote = `AI 已对照英文自动纠正（需人工检查）：${explanation}`;
+      const aiComment = `AI 自动纠正说明：${explanation}（已对照英文自动修正，请人工检查确认）`;
+
+      row.status = "warning";
+      row.note = cleanedNote ? `${cleanedNote}；${aiNote}` : aiNote;
+      row.comment = cleanedComment ? `${cleanedComment}；${aiComment}` : aiComment;
+      repairedCount += 1;
+    }
+
+    if (repairedCount > 0) {
+      let matchedCount = 0;
+      let warningCount = 0;
+      let missingCount = 0;
+      let skippedCount = 0;
+      let commentCount = 0;
+      for (const r of result.rows) {
+        if (r.status === "matched") matchedCount += 1;
+        else if (r.status === "warning") warningCount += 1;
+        else if (r.status === "missing") missingCount += 1;
+        else if (r.status === "skipped") skippedCount += 1;
+        if (r.comment?.trim()) commentCount += 1;
+      }
+      result.stats = {
+        totalRows: result.rows.length,
+        matchedCount,
+        warningCount,
+        missingCount,
+        skippedCount,
+        commentCount,
+      };
+      diagLog.info("AI 自检纠偏", `已对照英文自动修复 ${repairedCount} 处引号/过渡语差异，并生成人工复核批注`);
+    }
+    return repairedCount;
+  } catch (err) {
+    diagLog.warn(
+      "AI 自检纠偏",
+      `AI 自动纠偏未执行（保留原自检提醒供人工核对）：${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 0;
+  }
 }

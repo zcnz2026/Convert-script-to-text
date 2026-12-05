@@ -139,8 +139,8 @@ function stripLeadingPrefixAndQuotes(text: string): string {
   return s;
 }
 
-const EMBEDDED_BIBLE_REF_IN_QUOTE_RE =
-  /([’'‘»”"]\s*)([（(][^()（）\n]{2,35}?\d+\s*[,:：]\s*\d+[^()（）\n]*[)）])/gu;
+const EMBEDDED_NONBOLD_IN_QUOTE_RE =
+  /([’'‘»”"]\s*)([（(][^()（）\n]{2,35}?\d+\s*[,:：]\s*\d+[^()（）\n]*[)）])|([?？!！]\s*)([（(][^()（）\d\n]{1,24}[)）])/gu;
 
 function buildGodWordsRunsFromParts(
   openingPrefix: string,
@@ -158,13 +158,22 @@ function buildGodWordsRunsFromParts(
   }
   if (bodyText) {
     let pos = 0;
-    for (const m of bodyText.matchAll(EMBEDDED_BIBLE_REF_IN_QUOTE_RE)) {
-      const refStart = (m.index ?? 0) + m[1].length;
-      const refEnd = refStart + m[2].length;
+    for (const m of bodyText.matchAll(EMBEDDED_NONBOLD_IN_QUOTE_RE)) {
+      const isBibRef = Boolean(m[2]);
+      const lead = isBibRef ? m[1] : m[3];
+      const spanTxt = isBibRef ? m[2] : m[4];
+      const refStart = (m.index ?? 0) + lead.length;
+      const refEnd = refStart + spanTxt.length;
       if (refStart > pos) {
         runs.push({ text: bodyText.slice(pos, refStart), color: "0000FF", bold: true, szHalfPt: bodyHalfPt, font });
       }
-      runs.push({ text: m[2], color: "0000FF", bold: false, szHalfPt: citationHalfPt, font });
+      runs.push({
+        text: spanTxt,
+        color: "0000FF",
+        bold: false,
+        szHalfPt: isBibRef ? citationHalfPt : bodyHalfPt,
+        font,
+      });
       pos = refEnd;
     }
     if (pos < bodyText.length) {
@@ -988,6 +997,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
 
             if (hasQuoteBody && !godBodyText.startsWith("[待")) {
               godBodyText = (normalizeBlockInnerQuotes([godBodyText], rule)[0] ?? godBodyText).trim();
+              godBodyText = applyLanguageSpecialCleanup(godBodyText, rule.langCode, { isGodWords: true }).trim();
               // Move declarative trailing period outside closing quote when periodMode is outside (or when citation follows)
               if (
                 (rule.periodMode === "outside" || Boolean(citeText)) &&

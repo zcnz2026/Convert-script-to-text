@@ -1,8 +1,20 @@
+import type { LanguageCatalog } from "../catalog/catalog-types";
+import type { LanguageSpecialRuleProfile } from "../catalog/special-rules";
 import {
   applyLanguageSpecialCleanup,
   collectLanguageSpecialComments,
+  getLanguageTypographySpec,
 } from "../catalog/special-rules";
-import { classifyDocxRow } from "../docx/docx-model";
+import {
+  classifyDocxRow,
+  type DocxRun,
+  type DocxTableRow,
+  extractCellStyledSegments,
+  extractStyledSegmentsFromRow,
+  getRowCommentTexts,
+} from "../docx/docx-model";
+import type { ExtendedScriptRow } from "../docx/script-table-reader";
+import { normalizeBlockInnerQuotes, stripOuterDoubleQuotes } from "../engine/punctuation";
 import { normMatchKey } from "../engine/text-matcher";
 import {
   alignParagraphToScriptRows,
@@ -18,6 +30,7 @@ import {
   lookupBibleInCatalog,
   lookupGodWordsInCatalog,
   lookupHymnLineInCatalog,
+  lookupHymnTitleInCatalog,
   similarityScore,
 } from "./shared-helpers";
 import type {
@@ -68,6 +81,7 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
   const dialogueScriptRows = newScriptDoc
     ? newScriptDoc.rows.filter((r) => !isIgnorableScriptRow(r) && !isScriptureScriptRow(r.chinese, r.english))
     : [];
+  const typo = getLanguageTypographySpec(langName || rule.langCode);
 
   const previewRows: WorkflowRowPreview[] = [];
   let scriptCursor = 0;
@@ -96,7 +110,7 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
       continue;
     }
 
-    // Cross-reference zhEnBaseDocx to detect truncation or subject modification
+    // Cross-reference zhEnBaseDocx to detect truncation or subject modification (and editorial Word comments)
     const baseMatch = findMatchingBaseRow(oldZh, oldEn, zhEnBaseDocx.rows, baseCursor);
     if (baseMatch.rowIdx >= 0 && baseMatch.score >= 0.45) {
       baseCursor = baseMatch.rowIdx + 1;
@@ -104,12 +118,25 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
     const baseRow = baseMatch.rowIdx >= 0 ? zhEnBaseDocx.rows[baseMatch.rowIdx] : undefined;
     const baseZh = baseRow?.cells[0]?.text ?? "";
     const baseEn = baseRow?.cells[1]?.text ?? "";
+    const baseRowComments =
+      baseMatch.rowIdx >= 0 ? getRowCommentTexts(zhEnBaseDocx, baseMatch.rowIdx) : [];
 
-    const baseHasTruncation = /(?:……|\.\.\.|…|\[…\])/.test(`${baseZh} ${baseEn}`);
+    const effectiveZh = baseZh || oldZh;
+    const effectiveEn = baseEn || oldEn;
+    const zhSyncNeeded = Boolean(baseZh) && normMatchKey(baseZh) !== normMatchKey(oldZh);
+    const enSyncNeeded = Boolean(baseEn) && normMatchKey(baseEn) !== normMatchKey(oldEn);
+
+    const baseHasTruncation = /(?:……|\.\.\.|…|\[…\])/.test(`${effectiveZh} ${effectiveEn}`);
     const baseDiffersFromOld =
       Boolean(baseRow) &&
       baseMatch.score >= 0.5 &&
-      (normMatchKey(baseZh) !== normMatchKey(oldZh) || normMatchKey(baseEn) !== normMatchKey(oldEn));
+      (zhSyncNeeded || enSyncNeeded);
+    const baseEditorialHint =
+      baseRowComments.length > 0
+        ? `中英底稿批注：${baseRowComments.join("；")}`
+        : baseDiffersFromOld
+          ? "中英底稿与旧稿存在截取或人称微调差异，请结合中英底稿复核"
+          : "";
 
     const isScriptureLike =
       semantic === "god_words" ||
@@ -132,6 +159,33 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
           targetBefore: oldTarget,
           targetAfter: oldTarget,
           note: hasGreenMarker ? "纯台词/非神话行（已忽略旧稿绿字标记）" : "只更新神话模式：台词保持不变",
+        });
+        continue;
+      }
+
+      // Mode B: for title/author where ZH & EN in zhEnBaseDocx did NOT change from oldTrilingualDocx, preserve oldTarget directly
+      if (
+        (semantic === "title" || semantic === "author") &&
+        oldTarget.trim() &&
+        (!baseRow || (normMatchKey(baseZh) === normMatchKey(oldZh) && normMatchKey(baseEn) === normMatchKey(oldEn)))
+      ) {
+        // Still advance scriptCursor past script title/author row so dialogue alignment starts cleanly
+        const { span, nextCursor } = alignParagraphToScriptRows(
+          (baseZh || oldZh).replace(/^\d{1,4}[\s　.]+/, "").trim(),
+          (baseEn || oldEn).replace(/^\d{1,4}[.\s]+/, "").trim(),
+          dialogueScriptRows,
+          scriptCursor,
+        );
+        if (span.rows.length > 0) scriptCursor = nextCursor;
+        previewRows.push({
+          rowIndex: i,
+          semantic,
+          status: "matched",
+          chinese: oldZh,
+          english: oldEn,
+          targetBefore: oldTarget,
+          targetAfter: oldTarget,
+          note: semantic === "title" ? "标题中英文未改动，保留原三语定稿标题" : "作者行未改动，保留原三语定稿",
         });
         continue;
       }
@@ -162,7 +216,10 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
 
       const newZh = span.rows.map((r) => r.chinese).join("").trim();
       const newEn = span.rows.map((r) => r.english).join(" ").replace(/\s{2,}/g, " ").trim();
-      const newTarget = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      const rawNewTarget = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+      const newTarget = applyLanguageSpecialCleanup(rawNewTarget, rule.langCode, {
+        isTitle: semantic === "title",
+      });
 
       const zhChanged = Boolean(newZh) && normMatchKey(newZh) !== normMatchKey(oldZh);
       const enChanged = Boolean(newEn) && normMatchKey(newEn) !== normMatchKey(oldEn);
@@ -192,11 +249,11 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
       continue;
     }
 
-    // Step 2 (Both Mode A & Mode B): Scripture, hymn, bible & citation update
+    // Step 2 (Both Mode A & Mode B): Update ALL blue parts (神话, 摘自, 诗歌, 经文) cropped by 中英底稿, content from 单篇/云端库
     if (semantic === "citation") {
       const prevSem = i > 0 ? classifyDocxRow(oldTrilingualDocx.rows[i - 1]) : "dialogue";
       const isDash = prevSem === "hymn_lyrics" || prevSem === "ellipsis";
-      const updatedCite = formatArticleCitation(baseZh || oldZh, semantic, catalog, rule, isDash);
+      const updatedCite = formatArticleCitation(effectiveZh, semantic, catalog, rule, isDash);
       const changed = updatedCite && updatedCite !== oldTarget;
       previewRows.push({
         rowIndex: i,
@@ -206,8 +263,8 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
         english: oldEn,
         targetBefore: oldTarget,
         targetAfter: catalog && updatedCite ? updatedCite : oldTarget,
-        ...(baseZh && normMatchKey(baseZh) !== normMatchKey(oldZh) ? { chineseAfter: baseZh } : {}),
-        ...(baseEn && normMatchKey(baseEn) !== normMatchKey(oldEn) ? { englishAfter: baseEn } : {}),
+        ...(zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+        ...(enSyncNeeded ? { englishAfter: baseEn } : {}),
         note: catalog
           ? changed
             ? "已按最新摘自表更新"
@@ -217,49 +274,26 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
       continue;
     }
 
-    if (baseHasTruncation || baseDiffersFromOld) {
-      // Preserve old/base carefully and flag with a comment instead of blindly overwriting!
-      const formattedTarget = applyArticleTypographyRules(oldTarget, rule, {
-        isGodWords: semantic === "god_words" || semantic === "mixed_god_words",
-        isHymnLine: semantic === "hymn_lyrics",
-      });
-      previewRows.push({
-        rowIndex: i,
-        semantic,
-        status: "warning",
-        chinese: oldZh,
-        english: enForDisplay(oldEn, baseEn),
-        targetBefore: oldTarget,
-        targetAfter: formattedTarget || oldTarget,
-        note: baseHasTruncation
-          ? "对照中英底稿发现截取/省略号，为防误改已保留并加批注"
-          : "对照中英底稿发现主语/文本差异（可能改主语），已加批注提醒",
-        comment: baseHasTruncation
-          ? "中英底稿显示此处存在截取，请人工核对三语截取位置后再替换"
-          : "旧稿与中英底稿存在差异（疑为修改主语），更新神话时请勿直接覆盖人称修改",
-      });
-      continue;
-    }
-
     if (catalog) {
-      if (semantic === "bible") {
-        const b = lookupBibleInCatalog(oldZh, oldEn, catalog, specialProfiles);
+      if (semantic === "hymn_title") {
+        const ht = lookupHymnTitleInCatalog(effectiveZh, effectiveEn, catalog, rule);
         previewRows.push({
           rowIndex: i,
           semantic,
-          status: b.found && !b.fromOnlineBible ? "matched" : "warning",
+          status: ht.found ? "matched" : "warning",
           chinese: oldZh,
           english: oldEn,
           targetBefore: oldTarget,
-          targetAfter: b.found ? b.targetText : oldTarget,
-          note: b.found ? b.note : "圣经库未命中，暂保留旧稿经文",
-          ...(b.comment ? { comment: b.comment } : {}),
+          targetAfter: ht.found ? ht.targetText : oldTarget,
+          ...(zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+          ...(enSyncNeeded ? { englishAfter: baseEn } : {}),
+          note: ht.found ? ht.note : "诗歌表未命中该歌名，暂保留旧稿",
         });
         continue;
       }
 
       if (semantic === "hymn_lyrics") {
-        const h = lookupHymnLineInCatalog(oldZh, oldEn, catalog, rule);
+        const h = lookupHymnLineInCatalog(effectiveZh, effectiveEn, catalog, rule);
         previewRows.push({
           rowIndex: i,
           semantic,
@@ -268,55 +302,143 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
           english: oldEn,
           targetBefore: oldTarget,
           targetAfter: h.found ? h.targetText : oldTarget,
+          ...(zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+          ...(enSyncNeeded ? { englishAfter: baseEn } : {}),
           note: h.found ? h.note : "诗歌库未命中，暂保留旧稿",
         });
         continue;
       }
 
-      const g = lookupGodWordsInCatalog(oldZh, oldEn, catalog, rule, specialProfiles);
+      if (semantic === "bible") {
+        const b = lookupBibleInCatalog(effectiveZh, effectiveEn, catalog, specialProfiles);
+        const comments = [b.comment, baseEditorialHint].filter(Boolean).join("；");
+        previewRows.push({
+          rowIndex: i,
+          semantic,
+          status: b.found && !b.fromOnlineBible && !comments ? "matched" : "warning",
+          chinese: oldZh,
+          english: oldEn,
+          targetBefore: oldTarget,
+          targetAfter: b.found && b.targetText ? b.targetText : oldTarget,
+          ...(zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+          ...(enSyncNeeded ? { englishAfter: baseEn } : {}),
+          note: b.found ? b.note : "圣经库未命中，暂保留旧稿经文",
+          ...(comments ? { comment: comments } : {}),
+        });
+        continue;
+      }
+
+      if (semantic === "mixed_god_words") {
+        const mixedUpdated = updateMixedGodWordsRow({
+          oldRow: row,
+          baseRow,
+          mode,
+          dialogueScriptRows,
+          scriptCursor,
+          catalog,
+          rule,
+          bodySz: row.cells[2]?.maxSzHalfPt || typo.bodyHalfPt,
+          citeSz: typo.citationHalfPt,
+          font: typo.fontFamily,
+          specialProfiles,
+          baseEditorialHint,
+        });
+        scriptCursor = mixedUpdated.nextScriptCursor;
+        previewRows.push({
+          rowIndex: i,
+          semantic,
+          status: mixedUpdated.comment ? "warning" : "matched",
+          chinese: oldZh,
+          english: oldEn,
+          targetBefore: oldTarget,
+          targetAfter: mixedUpdated.targetAfter,
+          ...(mixedUpdated.targetRuns ? { targetRuns: mixedUpdated.targetRuns } : {}),
+          ...(mixedUpdated.chineseAfter ? { chineseAfter: mixedUpdated.chineseAfter } : zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+          ...(mixedUpdated.englishAfter ? { englishAfter: mixedUpdated.englishAfter } : enSyncNeeded ? { englishAfter: baseEn } : {}),
+          note: mixedUpdated.note,
+          ...(mixedUpdated.comment ? { comment: mixedUpdated.comment } : {}),
+        });
+        continue;
+      }
+
+      // Standalone god_words: extract from latest 单篇 cropped by 中英底稿 (effectiveZh / effectiveEn)
+      const g = lookupGodWordsInCatalog(effectiveZh, effectiveEn, catalog, rule, specialProfiles);
+      const needsReview = g.isTruncatedOrModified || baseHasTruncation || Boolean(baseEditorialHint);
+      const mergedComment = [g.comment, baseEditorialHint].filter(Boolean).join("；");
       previewRows.push({
         rowIndex: i,
         semantic,
-        status: g.found && !g.isTruncatedOrModified ? "matched" : "warning",
+        status: g.found && !needsReview ? "matched" : "warning",
         chinese: oldZh,
-        english: oldEn,
+        english: enForDisplay(oldEn, baseEn),
         targetBefore: oldTarget,
-        targetAfter: g.found && !g.isTruncatedOrModified ? g.targetText : oldTarget,
+        targetAfter: g.found && g.targetText ? g.targetText : oldTarget,
+        ...(zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+        ...(enSyncNeeded ? { englishAfter: baseEn } : {}),
         note: g.found ? g.note : "单篇库未命中，暂保留旧稿",
-        ...(g.comment ? { comment: g.comment } : {}),
+        ...(mergedComment ? { comment: mergedComment } : {}),
       });
       continue;
     }
 
-    // Offline fallback: normalize typography (e.g., 双改单) and flag for cloud catalog verification
-    const refreshed = applyArticleTypographyRules(oldTarget, rule, {
-      isGodWords: semantic === "god_words" || semantic === "mixed_god_words",
-      isHymnLine: semantic === "hymn_lyrics",
-    });
-    const extraComments = collectLanguageSpecialComments(`${refreshed} ${oldZh} ${oldEn}`, rule.langCode, {
+    // Offline fallback (when cloud catalog is not yet loaded):
+    // In Mode B, still check if black dialogue inside mixed_god_words changed in newScriptDoc; preserve blue parts & runs intact
+    if (mode === "dialogue_and_scripture" && semantic === "mixed_god_words" && dialogueScriptRows.length > 0) {
+      const srcSegs = extractStyledSegmentsFromRow(baseRow || row);
+      for (const seg of srcSegs) {
+        if (seg.kind === "dialogue" && seg.zhText.trim()) {
+          const { span, nextCursor } = alignParagraphToScriptRows(
+            seg.zhText,
+            seg.enText || "",
+            dialogueScriptRows,
+            scriptCursor,
+          );
+          if (span.rows.length > 0) scriptCursor = nextCursor;
+        }
+      }
+    }
+
+    const refreshed =
+      semantic === "mixed_god_words"
+        ? oldTarget
+        : applyArticleTypographyRules(oldTarget, rule, {
+            isGodWords: semantic === "god_words",
+            isHymnLine: semantic === "hymn_lyrics",
+          });
+    const extraComments = collectLanguageSpecialComments(`${refreshed} ${effectiveZh} ${effectiveEn}`, rule.langCode, {
       isBible: semantic === "bible",
       isGodWords: semantic === "god_words" || semantic === "mixed_god_words",
       isTruncated: baseHasTruncation,
       customProfiles: specialProfiles,
     });
-    const commentText = [
-      "待加载云端单篇库后核对此处三语神话是否为最新版本",
+    const offlineReasons = [
+      baseHasTruncation
+        ? "中英底稿含省略号截取，加载云端单篇后将按中英底稿自动截取替换"
+        : "待加载云端单篇库后自动更新最新蓝色神话/摘自/诗歌/经文",
+      baseEditorialHint,
       ...extraComments,
-    ].join("；");
+    ].filter(Boolean);
 
     previewRows.push({
       rowIndex: i,
       semantic,
       status: "warning",
       chinese: oldZh,
-      english: oldEn,
+      english: enForDisplay(oldEn, baseEn),
       targetBefore: oldTarget,
-      targetAfter: applyLanguageSpecialCleanup(refreshed || oldTarget, rule.langCode, {
-        isBible: semantic === "bible",
-        isGodWords: semantic === "god_words" || semantic === "mixed_god_words",
-      }),
-      note: "已识别蓝色神话/诗歌/摘自槽位并刷新标点（加载单篇库后将自动替换最新译文）",
-      comment: commentText,
+      targetAfter:
+        semantic === "mixed_god_words"
+          ? oldTarget
+          : applyLanguageSpecialCleanup(refreshed || oldTarget, rule.langCode, {
+              isBible: semantic === "bible",
+              isGodWords: semantic === "god_words",
+            }),
+      ...(zhSyncNeeded ? { chineseAfter: baseZh } : {}),
+      ...(enSyncNeeded ? { englishAfter: baseEn } : {}),
+      note: baseEditorialHint
+        ? `已识别底稿修改提示（${baseEditorialHint.slice(0, 36)}），加载云端库后自动对齐更新`
+        : "已识别蓝色神话/诗歌/摘自槽位并保留排版（加载单篇库后将自动替换最新译文）",
+      comment: offlineReasons.join("；"),
     });
   }
 
@@ -341,4 +463,261 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
 
 function enForDisplay(oldEn: string, baseEn: string): string {
   return oldEn || baseEn;
+}
+
+interface UpdateMixedGodWordsOpts {
+  oldRow: DocxTableRow;
+  baseRow?: DocxTableRow;
+  mode: TrilingualUpdateInput["mode"];
+  dialogueScriptRows: ExtendedScriptRow[];
+  scriptCursor: number;
+  catalog: LanguageCatalog;
+  rule: TrilingualUpdateInput["rule"];
+  bodySz: number;
+  citeSz: number;
+  font: string;
+  specialProfiles: LanguageSpecialRuleProfile[];
+  baseEditorialHint: string;
+}
+
+function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
+  targetAfter: string;
+  targetRuns?: DocxRun[];
+  chineseAfter?: string;
+  englishAfter?: string;
+  nextScriptCursor: number;
+  note: string;
+  comment?: string;
+} {
+  const {
+    oldRow,
+    baseRow,
+    mode,
+    dialogueScriptRows,
+    catalog,
+    rule,
+    bodySz,
+    citeSz,
+    font,
+    specialProfiles,
+    baseEditorialHint,
+  } = opts;
+  let cursor = opts.scriptCursor;
+  const oldTarget = oldRow.cells[2]?.text ?? "";
+  const srcSegs = extractStyledSegmentsFromRow(baseRow || oldRow);
+  const oldTgtSegs = extractCellStyledSegments(oldRow.cells[2]);
+
+  // Group old target dialogue/idiom segments between god_words_blocks so Mode A keeps human dialogue 100% verbatim
+  const oldNarrationChunks: string[] = [];
+  const oldGodBlocks = oldTgtSegs.filter((s) => s.kind === "god_words_block");
+  let curOldNar = "";
+  for (const s of oldTgtSegs) {
+    if (s.kind === "god_words_block") {
+      oldNarrationChunks.push(curOldNar);
+      curOldNar = "";
+    } else if (s.kind === "dialogue" || s.kind === "blue_idiom") {
+      curOldNar += s.zhText;
+    }
+  }
+  oldNarrationChunks.push(curOldNar);
+
+  const runs: DocxRun[] = [];
+  const notes: string[] = [];
+  const comments: string[] = [];
+  if (baseEditorialHint) comments.push(baseEditorialHint);
+
+  const zhOutParts: string[] = [];
+  const enOutParts: string[] = [];
+  let dialogueChangedAny = false;
+  let godIdx = 0;
+  let emittedNarGroup = -1;
+
+  for (let si = 0; si < srcSegs.length; si += 1) {
+    const seg = srcSegs[si];
+
+    if (seg.kind === "dialogue" || seg.kind === "blue_idiom") {
+      zhOutParts.push(seg.zhText);
+      if (seg.enText) enOutParts.push(seg.enText);
+
+      if (emittedNarGroup === godIdx) continue;
+      emittedNarGroup = godIdx;
+      const oldNar = oldNarrationChunks[godIdx] ?? "";
+
+      if (mode === "dialogue_and_scripture" && dialogueScriptRows.length > 0 && seg.zhText.trim()) {
+        const { span, nextCursor } = alignParagraphToScriptRows(
+          seg.zhText,
+          seg.enText || "",
+          dialogueScriptRows,
+          cursor,
+        );
+        if (span.rows.length > 0) {
+          cursor = nextCursor;
+          const newDlgZh = span.rows.map((r) => r.chinese).join("").trim();
+          const newDlgEn = span.rows.map((r) => r.english).join(" ").replace(/\s{2,}/g, " ").trim();
+          const newDlgTgt = applyLanguageSpecialCleanup(
+            joinTargetParts(span.rows.map((r) => r.targetLanguage), rule),
+            rule.langCode,
+          );
+          if (newDlgTgt && normMatchKey(newDlgTgt) !== normMatchKey(oldNar)) {
+            dialogueChangedAny = true;
+            const leadWs = /^\s+/.exec(oldNar)?.[0] ?? (runs.length > 0 ? " " : "");
+            const trailWs = /\s+$/.exec(oldNar)?.[0] ?? " ";
+            runs.push({ text: `${leadWs}${newDlgTgt.trim()}${trailWs}`, bold: false, szHalfPt: bodySz, font });
+            notes.push("台词已按新剧本更新");
+            if (newDlgZh) zhOutParts[zhOutParts.length - 1] = newDlgZh;
+            if (newDlgEn && seg.enText !== undefined) enOutParts[enOutParts.length - 1] = newDlgEn;
+            continue;
+          }
+        }
+      }
+
+      if (oldNar) {
+        runs.push({ text: oldNar, bold: false, szHalfPt: bodySz, font });
+      }
+      continue;
+    }
+
+    if (seg.kind === "god_words_block") {
+      zhOutParts.push(seg.zhText);
+      if (seg.enText) enOutParts.push(seg.enText);
+
+      const oldGod = oldGodBlocks[godIdx];
+      godIdx += 1;
+
+      const citeRaw = (seg.citationZh || seg.citationEn || "").trim();
+      const isBibleBlock =
+        Boolean(citeRaw) &&
+        !/《话|The Word,\s*Vol/i.test(citeRaw) &&
+        /\d+\s*[:：]\s*\d+/.test(citeRaw);
+
+      let updatedBody = "";
+      let updatedInlineCite = "";
+
+      if (isBibleBlock) {
+        const bRes = lookupBibleInCatalog(
+          `${seg.bodyZh || ""} ${citeRaw}`,
+          `${seg.bodyEn || ""} ${seg.citationEn || ""}`,
+          catalog,
+          specialProfiles,
+        );
+        if (bRes.found && bRes.targetText) {
+          updatedBody = stripOuterDoubleQuotes(bRes.targetText).trim();
+          if (bRes.targetCitationRef) updatedInlineCite = bRes.targetCitationRef;
+          notes.push(bRes.note);
+          if (bRes.comment) comments.push(bRes.comment);
+        }
+      } else {
+        const gRes = lookupGodWordsInCatalog(
+          seg.bodyZh || "",
+          seg.bodyEn || "",
+          catalog,
+          rule,
+          specialProfiles,
+        );
+        if (gRes.found && gRes.targetText) {
+          updatedBody = stripOuterDoubleQuotes(gRes.targetText).trim();
+          notes.push(gRes.note);
+          if (gRes.comment) comments.push(gRes.comment);
+        }
+      }
+
+      if (!updatedBody) {
+        updatedBody = (oldGod?.bodyZh || "").trim();
+      } else {
+        updatedBody = normalizeBlockInnerQuotes([updatedBody], rule)[0] ?? updatedBody;
+      }
+
+      if (!updatedInlineCite && citeRaw) {
+        const fmtCite = formatArticleCitation(citeRaw, "citation", catalog, rule, false);
+        updatedInlineCite = fmtCite && !fmtCite.includes("[待") ? fmtCite : (oldGod?.citationZh || "").trim();
+      }
+
+      const prefixText =
+        oldGod?.prefixZh ??
+        (seg.prefixZh?.trim() ? `${rule.doubleOpen}` : rule.doubleOpen);
+      const closeQ = rule.doubleClose || "”";
+      const pChar = rule.sentencePeriodChar ?? ".";
+      const endsQuestionOrBang = /[!?！？…]$/.test(updatedBody);
+
+      let bodyFinal = updatedBody;
+      let closingText = closeQ;
+      let trailingAfterCite = "";
+
+      if (updatedInlineCite) {
+        const keepInsideWithCite = Boolean(rule.periodInsideQuoteNotAfterCitation);
+        if (!endsQuestionOrBang) {
+          if (keepInsideWithCite) {
+            if (!bodyFinal.endsWith(pChar)) bodyFinal = `${bodyFinal}${pChar}`;
+          } else {
+            bodyFinal = bodyFinal.replace(new RegExp(`\\${pChar}\\s*$`), "");
+            trailingAfterCite = pChar;
+          }
+        }
+        closingText = `${closeQ} `;
+      } else if (!endsQuestionOrBang) {
+        if (rule.periodMode === "outside") {
+          bodyFinal = bodyFinal.replace(new RegExp(`\\${pChar}\\s*$`), "");
+          closingText = `${closeQ}${pChar}`;
+        } else if (!bodyFinal.endsWith(pChar)) {
+          bodyFinal = `${bodyFinal}${pChar}`;
+        }
+      }
+
+      // Add space after closing/trailing before next human narration when language uses spaces
+      const nextNar = oldNarrationChunks[godIdx] ?? "";
+      const needTrailSpace = Boolean(nextNar && !/^\s/.test(nextNar) && !/^(?:zh|ja|th|km|lo|my)/i.test(rule.langCode));
+
+      if (prefixText) {
+        runs.push({ text: prefixText, color: "0000FF", bold: false, szHalfPt: bodySz, font });
+      }
+      if (bodyFinal) {
+        runs.push({ text: bodyFinal, color: "0000FF", bold: true, szHalfPt: bodySz, font });
+      }
+      runs.push({
+        text: updatedInlineCite ? closingText : `${closingText}${needTrailSpace ? " " : ""}`,
+        color: "0000FF",
+        bold: false,
+        szHalfPt: bodySz,
+        font,
+      });
+      if (updatedInlineCite) {
+        runs.push({ text: updatedInlineCite, color: "0000FF", bold: false, szHalfPt: citeSz, font });
+        const afterCiteText = `${trailingAfterCite}${needTrailSpace ? " " : ""}`;
+        if (afterCiteText) {
+          runs.push({ text: afterCiteText, color: "0000FF", bold: false, szHalfPt: bodySz, font });
+        }
+      }
+      continue;
+    }
+
+    if (seg.kind === "citation" && seg.citationZh) {
+      const fmtCite = formatArticleCitation(seg.citationZh, "citation", catalog, rule, false);
+      runs.push({
+        text: fmtCite || seg.citationZh,
+        color: "0000FF",
+        bold: false,
+        szHalfPt: citeSz,
+        font,
+      });
+    }
+  }
+
+  const targetAfter = applyLanguageSpecialCleanup(
+    runs.map((r) => r.text).join("").trim(),
+    rule.langCode,
+  );
+  const unchanged = targetAfter === oldTarget.trim();
+
+  const newZhJoined = zhOutParts.join("").trim();
+  const newEnJoined = enOutParts.join(" ").replace(/\s{2,}/g, " ").trim();
+
+  return {
+    targetAfter: targetAfter || oldTarget,
+    ...(unchanged ? {} : { targetRuns: runs }),
+    ...(dialogueChangedAny && newZhJoined ? { chineseAfter: newZhJoined } : {}),
+    ...(dialogueChangedAny && newEnJoined ? { englishAfter: newEnJoined } : {}),
+    nextScriptCursor: cursor,
+    note: notes.length > 0 ? [...new Set(notes)].join(" · ") : unchanged ? "经核对与最新单篇及摘自一致" : "已更新段内蓝色神话与摘自",
+    ...(comments.length > 0 ? { comment: [...new Set(comments)].join("；") } : {}),
+  };
 }

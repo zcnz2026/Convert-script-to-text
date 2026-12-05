@@ -8,10 +8,15 @@ export interface SpeakerLabelPreset {
   langCode: string;
   hostFemale: string;
   hostMale: string;
+  persecutionHostFemale?: string;
+  persecutionHostMale?: string;
   noteTag: string;
   narrationTag?: string;
+  highlightsHeading?: string;
   introHeading?: string;
+  prayerHeading?: string;
   closingHeading?: string;
+  dancePrefix?: string;
   perpetratorHeading?: string;
   proxyStatementFemale?: string;
   proxyStatementMale?: string;
@@ -25,8 +30,11 @@ export const BUILTIN_SPEAKER_LABEL_PRESETS: SpeakerLabelPreset[] = [
     hostMale: "Host:",
     noteTag: "[NOTE]",
     narrationTag: "Narration:",
+    highlightsHeading: "Highlights",
     introHeading: "Introduction",
+    prayerHeading: "Prayer",
     closingHeading: "Closing Remarks",
+    dancePrefix: "Dance:",
     proxyStatementFemale:
       "To protect the safety of the interviewees, this testimony is recounted by an overseas sister.",
     proxyStatementMale:
@@ -38,8 +46,15 @@ export const BUILTIN_SPEAKER_LABEL_PRESETS: SpeakerLabelPreset[] = [
     langCode: "ar",
     hostFemale: "المضيفة:",
     hostMale: "المضيف:",
+    persecutionHostFemale: "المُذيعة:",
+    persecutionHostMale: "المُذيع:",
     noteTag: "[ملاحظة]",
     narrationTag: "التعليق الصوتي:",
+    highlightsHeading: "أبرز الأحداث",
+    introHeading: "مقدمة",
+    prayerHeading: "صلاة",
+    closingHeading: "كلمات ختامية",
+    dancePrefix: "الرقصات:",
   },
   {
     langCode: "vi",

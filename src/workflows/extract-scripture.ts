@@ -27,7 +27,7 @@ const PURE_HUMAN_HEADING_RE =
   /^(?:【(?:标题字幕|主播|主播\+字幕|主持人|短片旁白|说明)】|重点提要|主播导语|主播结语|祷告|主祷文|大家齐读全能神的话语|基督徒分享认识|合唱神话语诗歌)/;
 
 interface InlineScriptureSegment {
-  kind: "quote_with_cite" | "book_mention" | "bible";
+  kind: "quote_with_cite" | "daily_words" | "book_mention" | "bible";
   zh: string;
   en: string;
   citeZh?: string;
@@ -38,22 +38,37 @@ function extractInlineScriptureSegments(zh: string, en: string): InlineScripture
   const textZh = (zh || "").trim();
   const textEn = (en || "").trim();
 
-  // Pattern 1: 全能神说：“...”(可选摘自) or 全能神的话：“...”《话...》
+  // Pattern 1: 全能神说：“...”(可选摘自) or 全能神的话：“...”《话...》 (preserve speaker prefix so lookup prepends localized GodSays!)
   const quoteRegex =
-    /(?:全能神的话|全能神说|神的话|神说|主耶稣说)[：:]\s*“([^”]+)”\s*(《话[^》]+》)?/g;
+    /((?:全能神的话说|全能神的话|全能神说|神话语说|神的话说|神的话|神说|主耶稣说)[：:])\s*“([^”]+)”\s*(《话[^》]+》)?/g;
   for (const m of textZh.matchAll(quoteRegex)) {
-    const qZh = m[1]?.trim() ?? "";
-    const cZh = m[2]?.trim() ?? "";
+    const spkZh = m[1]?.trim() ?? "";
+    const qZh = m[2]?.trim() ?? "";
+    const cZh = m[3]?.trim() ?? "";
     if (!qZh) continue;
-    const enQuoteM = /(?:words of Almighty God|Almighty God says|God says|Lord Jesus says):\s*[“"]([^”"]+)[”"]/i.exec(
-      textEn,
-    );
+    const enQuoteM =
+      /((?:Almighty God says|God says|The Lord Jesus says):\s*)?[“"]([^”"]+)[”"]/i.exec(textEn);
+    const spkEn = enQuoteM?.[1]?.trim() || (/全能神/.test(spkZh) ? "Almighty God says:" : "God says:");
+    const qEn = enQuoteM?.[2]?.trim() ?? "";
     segs.push({
       kind: "quote_with_cite",
-      zh: qZh,
-      en: enQuoteM?.[1]?.trim() ?? "",
+      zh: `${spkZh}“${qZh}”`,
+      en: qEn ? `${spkEn} “${qEn}”` : "",
       ...(cZh ? { citeZh: cZh } : {}),
     });
+  }
+
+  // Pattern 1b: 《每日神话》：“...” / God's Daily Words: “...”
+  if (segs.length === 0) {
+    const dailyM = /《每日神话》[：:]\s*“([^”]+)”/.exec(textZh);
+    if (dailyM?.[1]) {
+      const enDailyM = /God[’']s Daily Words[：:]\s*[“"]([^”"]+)[”"]/i.exec(textEn);
+      segs.push({
+        kind: "daily_words",
+        zh: `“${dailyM[1].trim()}”`,
+        en: enDailyM?.[1] ? `“${enDailyM[1].trim()}”` : "",
+      });
+    }
   }
 
   // Pattern 2: Mention of 《话在肉身显现》卷X《篇名》 without direct quote
@@ -261,8 +276,22 @@ export function runExtractScriptureDoc(input: ExtractScriptureDocInput): Workflo
           for (const seg of inlineSegs) {
             if (seg.kind === "book_mention") {
               const cat = findArticleInCatalog(catalog.articles, seg.zh, seg.zh, seg.en);
-              if (cat?.targetTitle) extractedParts.push(`"${cat.targetTitle}"`);
-              else missingAny = true;
+              if (cat?.targetTitle) {
+                extractedParts.push(`${rule.doubleOpen}${cat.targetTitle}${rule.doubleClose}`);
+              } else {
+                missingAny = true;
+              }
+            } else if (seg.kind === "daily_words") {
+              const g = lookupGodWordsInCatalog(seg.zh, seg.en, catalog, rule, specialProfiles);
+              const dailyHeader =
+                catalog.commonFixedTerms.get("每日神话") ||
+                catalog.commonFixedTerms.get("《每日神话》") ||
+                "";
+              if (g.found && g.targetText) {
+                extractedParts.push(dailyHeader ? `${dailyHeader}\n${g.targetText}` : g.targetText);
+              } else {
+                missingAny = true;
+              }
             } else {
               const g = lookupGodWordsInCatalog(seg.zh, seg.en, catalog, rule, specialProfiles);
               if (g.found && g.targetText) {

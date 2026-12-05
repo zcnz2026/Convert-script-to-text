@@ -20,6 +20,7 @@ export interface ArticleCatalogEntry {
   enTitle: string;
   targetTitle: string;
   docUrl: string;
+  childDocUrls?: string[];
   zhSubtitleCite: string;
   zhBracketCite: string;
   targetCite: string;
@@ -83,7 +84,10 @@ export interface LanguageCatalog {
   articles: ArticleCatalogEntry[];
   articleDocsCache: Map<string, ArticleParagraph[]>;
   fellowshipDocsCache?: Map<string, ArticleParagraph[]>;
-  aiVerifiedExcerpts?: Map<string, { targetText: string; hasEllipsisOrMod: boolean }>;
+  aiVerifiedExcerpts?: Map<
+    string,
+    { targetText: string; hasEllipsisOrMod: boolean; correctionDetail?: string }
+  >;
   bibleEntries: BibleEntry[];
   onlineBibleEntries?: BibleEntry[];
   catholicBibleEntries?: BibleEntry[];

@@ -82,191 +82,211 @@ export function parseArticleCatalogSheet(
     return /^(无|空|none|-|—)$/i.test(t);
   };
 
+  const hasExplicitCatalogCols = Boolean(
+    cfg &&
+      (cfg.catalogZhBracketCol !== undefined ||
+        cfg.catalogZhLineCol !== undefined ||
+        cfg.catalogDocLinkCol !== undefined ||
+        cfg.catalogTargetCiteCol !== undefined ||
+        cfg.catalogTargetBracketCiteCol !== undefined),
+  );
+
   let headerIdx = Math.max(0, ((cfg?.catalogHeaderRow ?? DEFAULT_LANG_SHEET_COLS.catalogHeaderRow) || 1) - 1);
-  // Auto-detect header row in first 3 rows
-  let bestHdrScore = -1;
-  for (let r = 0; r < Math.min(grid.length, 3); r += 1) {
-    const score = (grid[r] || []).filter((c) =>
-      /中文|英文|英语|摘自|标题|网页版|链接|破折号|括号|from|揭示敌基督/i.test(c.text.trim()),
-    ).length;
-    if (score > bestHdrScore) {
-      bestHdrScore = score;
-      headerIdx = r;
-    }
-  }
-
-  const hdr = grid[headerIdx] || [];
-  const findHdr = (re: RegExp, excludeRe?: RegExp) =>
-    hdr.findIndex((c) => {
-      const t = c.text.trim();
-      return t && re.test(t) && (!excludeRe || !excludeRe.test(t));
-    });
-
-  // Scan URL counts across top 50 data rows to reliably find the single-article link column
-  const colUrlCounts = new Map<number, number>();
-  for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 51); r += 1) {
-    const row = grid[r] || [];
-    for (let c = 0; c < row.length; c += 1) {
-      const u = urlOf(grid, r, c);
-      if (u && /docs\.google\.com|drive\.google\.com|\.docx/i.test(u)) {
-        colUrlCounts.set(c, (colUrlCounts.get(c) ?? 0) + 1);
-      }
-    }
-  }
-  let bestUrlCol = -1;
-  let bestUrlCount = 0;
-  for (const [c, cnt] of colUrlCounts.entries()) {
-    if (cnt > bestUrlCount) {
-      bestUrlCount = cnt;
-      bestUrlCol = c;
-    }
-  }
-
-  // Start with auto-detected columns (falling back to DEFAULT_LANG_SHEET_COLS when headers are non-standard)
-  let colBracket = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogZhBracketCol, 1);
-  let colLine = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogZhLineCol, 2);
-  let colZh = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogZhTitleCol, 3);
-  let colEn = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogEnTitleCol, 4);
-  let colTarget = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogTargetTitleCol, 5);
-  let colLink = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogDocLinkCol, 6);
-  let colTargetCite = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogTargetCiteCol, 7);
-  let colTargetBracketCite = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogTargetBracketCiteCol, 8);
+  let colBracket = -1;
+  let colLine = -1;
+  let colZh = -1;
+  let colEn = -1;
+  let colTarget = -1;
+  let colLink = -1;
+  let colTargetCite = -1;
+  let colTargetBracketCite = -1;
   let colTargetSubtitleBand = -1;
   let colTargetVol4Dash = -1;
   let colTargetVol4Bracket = -1;
   let colTargetHymnCite = -1;
 
-  const fZhBracket = findHdr(/中文.*括号|括号版摘自/i);
-  const fZhLine = findHdr(/中文.*单独一行|单独一行的摘自|^单独一行摘自$/i);
-  const fZhTitle = findHdr(/中文简体|中文标题|篇名|^中文$/i, /括号|单独/);
-  const fEnTitle = findHdr(/^英语$|^英文$|英文标题|^english$/i, /摘自|括号|单独|from/i);
-  const fTargetTitle = findHdr(/完整.*标题|标题（完整）|目标.*标题|^\S+标题/i, /中文|英文|英语|断行|完整剧/i);
-  const fLinkHdr = findHdr(/网页版|单篇.*链接|文档链接|^链接$|link|docx/i);
-
-  if (fZhBracket >= 0) colBracket = fZhBracket;
-  if (fZhLine >= 0) colLine = fZhLine;
-  if (fZhTitle >= 0) colZh = fZhTitle;
-  if (fEnTitle >= 0) colEn = fEnTitle;
-  if (fTargetTitle >= 0) colTarget = fTargetTitle;
-
-  if (bestUrlCol >= 0 && bestUrlCount >= 2) {
-    colLink = bestUrlCol;
-  } else if (fLinkHdr >= 0) {
-    colLink = fLinkHdr;
-  }
-
-  const fDashCite =
-    findHdr(/破折号版/i, /中文|揭示敌基督/) >= 0
-      ? findHdr(/破折号版/i, /中文|揭示敌基督/)
-      : findHdr(/单独一行/i, /中文|^单独一行摘自$|揭示敌基督/i);
-  const fFromCite = findHdr(/from\s*版|字幕带|诗歌lrc|lrc摘自/i, /中文/);
-  const fBracketCite = findHdr(/括号版/i, /中文|揭示敌基督/);
-  const fVol4Dash = findHdr(/揭示敌基督.*破折号|卷四.*破折号|(?:缩短|精简).*破折号/i, /中文|公式/);
-  const fVol4Bracket = findHdr(/揭示敌基督.*括号|卷四.*括号|(?:缩短|精简).*括号/i, /中文|公式/);
-  const fHymnCite = findHdr(/诗歌摘自/i, /精简|特殊/);
-
-  if (fDashCite >= 0) colTargetCite = fDashCite;
-  else if (colLink >= 0 && colLink + 1 < hdr.length && fBracketCite !== colLink + 1) colTargetCite = colLink + 1;
-
-  if (fFromCite >= 0) colTargetSubtitleBand = fFromCite;
-  if (fBracketCite >= 0) colTargetBracketCite = fBracketCite;
-  else if (colLink >= 0 && colLink + 2 < hdr.length) colTargetBracketCite = colLink + 2;
-
-  if (fVol4Dash >= 0) colTargetVol4Dash = fVol4Dash;
-  if (fVol4Bracket >= 0) colTargetVol4Bracket = fVol4Bracket;
-  if (fHymnCite >= 0) colTargetHymnCite = fHymnCite;
-
-  let detectedZhBracket = fZhBracket >= 0;
-  let detectedZhLine = fZhLine >= 0;
-  const detectedZhTitle = fZhTitle >= 0;
-  const detectedEnTitle = fEnTitle >= 0;
-  const detectedTargetTitle = fTargetTitle >= 0;
-  const detectedLink = (bestUrlCol >= 0 && bestUrlCount >= 2) || fLinkHdr >= 0;
-  const detectedDashCite = fDashCite >= 0;
-  const detectedBracketCite = fBracketCite >= 0;
-
-  if (fZhBracket < 0 && fZhLine < 0) {
-    for (let c = 0; c < Math.min(hdr.length, 6); c += 1) {
-      let dashCnt = 0;
-      let bracketCnt = 0;
-      for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 15); r += 1) {
-        const v = txt(grid, r, c);
-        if (v.startsWith("——《")) dashCnt += 1;
-        else if (/^[《（(]话/.test(v)) bracketCnt += 1;
-      }
-      if (dashCnt >= 2 && fZhLine < 0) {
-        colLine = c;
-        detectedZhLine = true;
-      }
-      if (bracketCnt >= 2 && fZhBracket < 0) {
-        colBracket = c;
-        detectedZhBracket = true;
+  if (hasExplicitCatalogCols && cfg) {
+    // STRICT MODE: User explicitly specified columns for 摘自汇总 -> read ONLY the exact columns specified, NO auto-detect!
+    headerIdx = Math.max(0, (cfg.catalogHeaderRow || 1) - 1);
+    colBracket = isExplicitCol(cfg.catalogZhBracketCol) ? colLetterToIndex(cfg.catalogZhBracketCol!, -1) : -1;
+    colLine = isExplicitCol(cfg.catalogZhLineCol) ? colLetterToIndex(cfg.catalogZhLineCol!, -1) : -1;
+    colZh =
+      isDisabledCol(cfg.catalogZhTitleCol) || !isExplicitCol(cfg.catalogZhTitleCol)
+        ? -1
+        : colLetterToIndex(cfg.catalogZhTitleCol!, -1);
+    colEn =
+      isDisabledCol(cfg.catalogEnTitleCol) || !isExplicitCol(cfg.catalogEnTitleCol)
+        ? -1
+        : colLetterToIndex(cfg.catalogEnTitleCol!, -1);
+    colTarget =
+      isDisabledCol(cfg.catalogTargetTitleCol) || !isExplicitCol(cfg.catalogTargetTitleCol)
+        ? -1
+        : colLetterToIndex(cfg.catalogTargetTitleCol!, -1);
+    colLink = isExplicitCol(cfg.catalogDocLinkCol) ? colLetterToIndex(cfg.catalogDocLinkCol!, -1) : -1;
+    colTargetCite = isExplicitCol(cfg.catalogTargetCiteCol) ? colLetterToIndex(cfg.catalogTargetCiteCol!, -1) : -1;
+    colTargetBracketCite = isExplicitCol(cfg.catalogTargetBracketCiteCol)
+      ? colLetterToIndex(cfg.catalogTargetBracketCiteCol!, -1)
+      : -1;
+    colTargetSubtitleBand = isExplicitCol(cfg.catalogTargetSubtitleBandCiteCol)
+      ? colLetterToIndex(cfg.catalogTargetSubtitleBandCiteCol!, -1)
+      : -1;
+    colTargetVol4Dash = isExplicitCol(cfg.catalogTargetVol4ShortCiteCol)
+      ? colLetterToIndex(cfg.catalogTargetVol4ShortCiteCol!, -1)
+      : -1;
+    colTargetVol4Bracket = isExplicitCol(cfg.catalogTargetVol4ShortBracketCiteCol)
+      ? colLetterToIndex(cfg.catalogTargetVol4ShortBracketCiteCol!, -1)
+      : -1;
+    colTargetHymnCite = isExplicitCol(cfg.catalogTargetHymnCiteCol)
+      ? colLetterToIndex(cfg.catalogTargetHymnCiteCol!, -1)
+      : -1;
+  } else {
+    // FALLBACK MODE: User did NOT configure columns for this language -> auto-detect by header names
+    let bestHdrScore = -1;
+    for (let r = 0; r < Math.min(grid.length, 3); r += 1) {
+      const score = (grid[r] || []).filter((c) =>
+        /中文|英文|英语|摘自|标题|网页版|链接|破折号|括号|from|揭示敌基督/i.test(c.text.trim()),
+      ).length;
+      if (score > bestHdrScore) {
+        bestHdrScore = score;
+        headerIdx = r;
       }
     }
-  }
 
-  // If no中文篇目 header was found (e.g. Vietnamese A=单行摘自, B=括号摘自 with no dedicated Chinese title col),
-  // disable colZh (-1) so extractTitleFromZhCite(zhBracketCite) is used instead of reading the wrong column D!
-  if (!detectedZhTitle && (detectedZhBracket || detectedZhLine)) {
-    colZh = -1;
-  }
+    const hdr = grid[headerIdx] || [];
+    const findHdr = (re: RegExp, excludeRe?: RegExp) =>
+      hdr.findIndex((c) => {
+        const t = c.text.trim();
+        return t && re.test(t) && (!excludeRe || !excludeRe.test(t));
+      });
 
-  // Apply explicit cfg overrides ONLY when customized away from DEFAULT_LANG_SHEET_COLS (or when auto-detect missed)
-  if (cfg) {
-    const canApply = (val: string | undefined, defVal: string, wasDetected: boolean) => {
-      if (!isExplicitCol(val)) return false;
-      if (!wasDetected) return true;
-      return val!.trim().toUpperCase() !== defVal.trim().toUpperCase();
+    const colUrlCounts = new Map<number, number>();
+    for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 51); r += 1) {
+      const row = grid[r] || [];
+      for (let c = 0; c < row.length; c += 1) {
+        const u = urlOf(grid, r, c);
+        if (u && /docs\.google\.com|drive\.google\.com|\.docx/i.test(u)) {
+          colUrlCounts.set(c, (colUrlCounts.get(c) ?? 0) + 1);
+        }
+      }
+    }
+    let bestUrlCol = -1;
+    let bestUrlCount = 0;
+    for (const [c, cnt] of colUrlCounts.entries()) {
+      if (cnt > bestUrlCount) {
+        bestUrlCount = cnt;
+        bestUrlCol = c;
+      }
+    }
+
+    colBracket = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogZhBracketCol, 1);
+    colLine = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogZhLineCol, 2);
+    colZh = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogZhTitleCol, 3);
+    colEn = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogEnTitleCol, 4);
+    colTarget = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogTargetTitleCol, 5);
+    colLink = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogDocLinkCol, 6);
+    colTargetCite = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogTargetCiteCol, 7);
+    colTargetBracketCite = optColIdx(DEFAULT_LANG_SHEET_COLS.catalogTargetBracketCiteCol, 8);
+
+    const fZhBracket = findHdr(/中文.*括号|括号版摘自/i);
+    const fZhLine = findHdr(/中文.*单独一行|单独一行的摘自|^单独一行摘自$/i);
+    const fZhTitle = findHdr(/中文简体|中文标题|篇名|^中文$/i, /括号|单独/);
+    const fEnTitle = findHdr(/^英语$|^英文$|英文标题|^english$/i, /摘自|括号|单独|from/i);
+    const fTargetTitle = findHdr(/完整.*标题|标题（完整）|目标.*标题|目录|^\S+标题/i, /中文|英文|英语|断行|完整剧|摘自/i);
+    const fLinkHdr = findHdr(/网页版|单篇.*链接|文档链接|三语定稿|^链接$|link|docx/i);
+
+    if (fZhBracket >= 0) colBracket = fZhBracket;
+    if (fZhLine >= 0) colLine = fZhLine;
+    if (fZhTitle >= 0) colZh = fZhTitle;
+    if (fEnTitle >= 0) colEn = fEnTitle;
+    if (fTargetTitle >= 0) colTarget = fTargetTitle;
+
+    if (bestUrlCol >= 0 && bestUrlCount >= 2) {
+      colLink = bestUrlCol;
+    } else if (fLinkHdr >= 0) {
+      colLink = fLinkHdr;
+    }
+
+    const colLooksChineseCite = (c: number): boolean => {
+      if (c < 0) return false;
+      if (c === colBracket || c === colLine || c === colZh || c === colLink) return true;
+      let nonEmpty = 0;
+      let cjkHits = 0;
+      for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 25); r += 1) {
+        const v = txt(grid, r, c);
+        if (!v) continue;
+        nonEmpty += 1;
+        if (/[\u4e00-\u9fa5《》]/.test(v)) cjkHits += 1;
+        if (nonEmpty >= 8) break;
+      }
+      return nonEmpty > 0 && cjkHits >= Math.ceil(nonEmpty * 0.5);
     };
 
-    if (canApply(cfg.catalogZhBracketCol, DEFAULT_LANG_SHEET_COLS.catalogZhBracketCol, detectedZhBracket)) {
-      colBracket = colLetterToIndex(cfg.catalogZhBracketCol!, colBracket);
-    } else if (isDisabledCol(cfg.catalogZhBracketCol)) colBracket = -1;
+    const findTargetCiteHdr = (re: RegExp, excludeRe?: RegExp): number => {
+      for (let c = 0; c < hdr.length; c += 1) {
+        if (c === colBracket || c === colLine || c === colZh || c === colEn || c === colLink) continue;
+        const t = (hdr[c]?.text ?? "").trim();
+        if (!t || !re.test(t) || (excludeRe && excludeRe.test(t))) continue;
+        if (colLooksChineseCite(c)) continue;
+        return c;
+      }
+      return -1;
+    };
 
-    if (canApply(cfg.catalogZhLineCol, DEFAULT_LANG_SHEET_COLS.catalogZhLineCol, detectedZhLine)) {
-      colLine = colLetterToIndex(cfg.catalogZhLineCol!, colLine);
-    } else if (isDisabledCol(cfg.catalogZhLineCol)) colLine = -1;
+    const fDashCite =
+      findTargetCiteHdr(/破折号版/i, /中文|揭示敌基督/) >= 0
+        ? findTargetCiteHdr(/破折号版/i, /中文|揭示敌基督/)
+        : findTargetCiteHdr(/单?独一行/i, /中文|^单独一行摘自$|^单独一行的摘自$|揭示敌基督/i);
+    const fFromCite = findTargetCiteHdr(/from\s*版|字幕带|诗歌lrc|lrc摘自/i, /中文/);
+    const fBracketCite = findTargetCiteHdr(/括号版/i, /中文|揭示敌基督/);
+    const fVol4Dash = findTargetCiteHdr(/揭示敌基督.*破折号|卷四.*破折号|(?:缩短|精简).*破折号/i, /中文|公式/);
+    const fVol4Bracket = findTargetCiteHdr(/揭示敌基督.*括号|卷四.*括号|(?:缩短|精简).*括号/i, /中文|公式/);
+    const fHymnCite = findTargetCiteHdr(/诗歌摘自/i, /精简|特殊/);
 
-    if (canApply(cfg.catalogZhTitleCol, DEFAULT_LANG_SHEET_COLS.catalogZhTitleCol, detectedZhTitle || colZh < 0)) {
-      colZh = colLetterToIndex(cfg.catalogZhTitleCol!, colZh);
-    } else if (isDisabledCol(cfg.catalogZhTitleCol)) colZh = -1;
+    if (fDashCite >= 0) colTargetCite = fDashCite;
+    else if (colLink >= 0 && colLink + 1 < hdr.length && fBracketCite !== colLink + 1 && !colLooksChineseCite(colLink + 1)) {
+      colTargetCite = colLink + 1;
+    }
 
-    if (canApply(cfg.catalogEnTitleCol, DEFAULT_LANG_SHEET_COLS.catalogEnTitleCol, detectedEnTitle)) {
-      colEn = colLetterToIndex(cfg.catalogEnTitleCol!, colEn);
-    } else if (isDisabledCol(cfg.catalogEnTitleCol)) colEn = -1;
+    if (fFromCite >= 0) colTargetSubtitleBand = fFromCite;
+    if (fBracketCite >= 0) colTargetBracketCite = fBracketCite;
+    else if (colLink >= 0 && colLink + 2 < hdr.length && !colLooksChineseCite(colLink + 2)) {
+      colTargetBracketCite = colLink + 2;
+    }
 
-    if (canApply(cfg.catalogTargetTitleCol, DEFAULT_LANG_SHEET_COLS.catalogTargetTitleCol, detectedTargetTitle)) {
-      colTarget = colLetterToIndex(cfg.catalogTargetTitleCol!, colTarget);
-    } else if (isDisabledCol(cfg.catalogTargetTitleCol)) colTarget = -1;
+    if (fVol4Dash >= 0) colTargetVol4Dash = fVol4Dash;
+    if (fVol4Bracket >= 0) colTargetVol4Bracket = fVol4Bracket;
+    if (fHymnCite >= 0) colTargetHymnCite = fHymnCite;
 
-    if (canApply(cfg.catalogDocLinkCol, DEFAULT_LANG_SHEET_COLS.catalogDocLinkCol, detectedLink)) {
-      colLink = colLetterToIndex(cfg.catalogDocLinkCol!, colLink);
+    let detectedZhBracket = fZhBracket >= 0;
+    let detectedZhLine = fZhLine >= 0;
+    const detectedZhTitle = fZhTitle >= 0;
+
+    if (fZhBracket < 0 && fZhLine < 0) {
+      for (let c = 0; c < Math.min(hdr.length, 6); c += 1) {
+        let dashCnt = 0;
+        let bracketCnt = 0;
+        for (let r = headerIdx + 1; r < Math.min(grid.length, headerIdx + 15); r += 1) {
+          const v = txt(grid, r, c);
+          if (v.startsWith("——《")) dashCnt += 1;
+          else if (/^[《（(]话/.test(v)) bracketCnt += 1;
+        }
+        if (dashCnt >= 2 && fZhLine < 0) {
+          colLine = c;
+          detectedZhLine = true;
+        }
+        if (bracketCnt >= 2 && fZhBracket < 0) {
+          colBracket = c;
+          detectedZhBracket = true;
+        }
+      }
     }
-    if (canApply(cfg.catalogTargetCiteCol, DEFAULT_LANG_SHEET_COLS.catalogTargetCiteCol, detectedDashCite)) {
-      colTargetCite = colLetterToIndex(cfg.catalogTargetCiteCol!, colTargetCite);
-    }
-    if (
-      canApply(
-        cfg.catalogTargetBracketCiteCol,
-        DEFAULT_LANG_SHEET_COLS.catalogTargetBracketCiteCol,
-        detectedBracketCite,
-      )
-    ) {
-      colTargetBracketCite = colLetterToIndex(cfg.catalogTargetBracketCiteCol!, colTargetBracketCite);
-    }
-    if (isExplicitCol(cfg.catalogTargetSubtitleBandCiteCol)) {
-      colTargetSubtitleBand = colLetterToIndex(cfg.catalogTargetSubtitleBandCiteCol!, colTargetSubtitleBand);
-    }
-    if (isExplicitCol(cfg.catalogTargetVol4ShortCiteCol)) {
-      colTargetVol4Dash = colLetterToIndex(cfg.catalogTargetVol4ShortCiteCol!, colTargetVol4Dash);
-    }
-    if (isExplicitCol(cfg.catalogTargetVol4ShortBracketCiteCol)) {
-      colTargetVol4Bracket = colLetterToIndex(cfg.catalogTargetVol4ShortBracketCiteCol!, colTargetVol4Bracket);
-    }
-    if (isExplicitCol(cfg.catalogTargetHymnCiteCol)) {
-      colTargetHymnCite = colLetterToIndex(cfg.catalogTargetHymnCiteCol!, colTargetHymnCite);
+
+    if (!detectedZhTitle && (detectedZhBracket || detectedZhLine)) {
+      colZh = -1;
     }
   }
+
+  let activeSectionParent: ArticleCatalogEntry | null = null;
 
   for (let r = headerIdx + 1; r < grid.length; r += 1) {
     const zhBracketCite = txt(grid, r, colBracket);
@@ -281,8 +301,15 @@ export function parseArticleCatalogSheet(
     const targetVol4ShortCite = txt(grid, r, colTargetVol4Dash);
     const targetVol4ShortBracketCite = txt(grid, r, colTargetVol4Bracket);
     const targetHymnCite = txt(grid, r, colTargetHymnCite);
-    if (!zhTitle && !enTitle && !targetTitle) continue;
-    entries.push({
+    if (!zhTitle && !enTitle && !targetTitle) {
+      activeSectionParent = null;
+      continue;
+    }
+
+    const hasOwnBookCite = zhBracketCite.includes("《") || zhSubtitleCite.includes("《");
+    const hasOwnTargetCite = Boolean(targetCite || targetBracketCite);
+
+    const entry: ArticleCatalogEntry = {
       zhTitle,
       enTitle,
       targetTitle,
@@ -295,7 +322,29 @@ export function parseArticleCatalogSheet(
       ...(targetVol4ShortCite ? { targetVol4ShortCite } : {}),
       ...(targetVol4ShortBracketCite ? { targetVol4ShortBracketCite } : {}),
       ...(targetHymnCite ? { targetHymnCite } : {}),
-    });
+    };
+
+    // Group excerpt sub-documents (e.g. 选段1-9 .. 选段79-95 with docUrl & empty citation cols)
+    // under their unified parent section row (e.g. 《话・卷三　末世基督座谈纪要・第三部分》 where docUrl is empty)
+    if (!docUrl && hasOwnBookCite && hasOwnTargetCite) {
+      entry.childDocUrls = [];
+      activeSectionParent = entry;
+    } else if (activeSectionParent && docUrl && (!hasOwnBookCite || !hasOwnTargetCite)) {
+      activeSectionParent.childDocUrls = activeSectionParent.childDocUrls ?? [];
+      if (!activeSectionParent.childDocUrls.includes(docUrl)) {
+        activeSectionParent.childDocUrls.push(docUrl);
+      }
+      if (!entry.targetCite && activeSectionParent.targetCite) {
+        entry.targetCite = activeSectionParent.targetCite;
+      }
+      if (!entry.targetBracketCite && activeSectionParent.targetBracketCite) {
+        entry.targetBracketCite = activeSectionParent.targetBracketCite;
+      }
+    } else {
+      activeSectionParent = null;
+    }
+
+    entries.push(entry);
   }
   return entries;
 }
@@ -307,6 +356,14 @@ export function parseBibleLibrarySheet(
   const entries: BibleEntry[] = [];
   if (grid.length === 0) return entries;
 
+  const hasExplicitBibleCols = Boolean(
+    cfg &&
+      (cfg.bibleChapterCol !== undefined ||
+        cfg.bibleZhCol !== undefined ||
+        cfg.bibleEnCol !== undefined ||
+        cfg.bibleTargetCol !== undefined),
+  );
+
   const m = { ...DEFAULT_LANG_SHEET_COLS, ...cfg };
   let startRow = Math.max(1, m.bibleHeaderRow || 2);
   let colRef = colLetterToIndex(m.bibleChapterCol, 1);
@@ -315,71 +372,48 @@ export function parseBibleLibrarySheet(
   let colTarget = colLetterToIndex(m.bibleTargetCol, 4);
   let colSource = optColIdx(m.bibleSourceCol, -1);
 
-  // 1. Always auto-detect header row & columns first (excluding "目录" so "中文目录/英文目录" in A/B never shadow D/E)
-  let detectedHeader = false;
-  for (let r = 0; r < Math.min(grid.length, 5); r += 1) {
-    const row = grid[r] || [];
-    const fRef = row.findIndex((c) => {
-      const t = (c?.text ?? "").trim();
-      return /章节|chapter|verse/i.test(t) && !/目录/i.test(t);
-    });
-    const fZh = row.findIndex((c) => {
-      const t = (c?.text ?? "").trim();
-      return /中文经文|中文内容|^chinese$|^中文$|中文/i.test(t) && !/目录|备注|说明/i.test(t);
-    });
-    const fEn = row.findIndex((c) => {
-      const t = (c?.text ?? "").trim();
-      return /英文经文|英文内容|^english$|^英文$|英文/i.test(t) && !/目录|备注|说明/i.test(t);
-    });
-
-    if (fRef >= 0 || (fZh >= 0 && fEn >= 0)) {
-      detectedHeader = true;
-      startRow = r + 1;
-      if (fRef >= 0) colRef = fRef;
-      if (fZh >= 0) colZh = fZh;
-      if (fEn >= 0) {
-        colEn = fEn;
-        const fTarget = row.findIndex((c, idx) => {
-          if (idx <= fEn) return false;
-          const t = (c?.text ?? "").trim();
-          return t.length > 0 && !/目录|版本备注|圣经来源|版本来源|版本说明|^备注$|^说明$|修改原因/i.test(t);
-        });
-        colTarget = fTarget >= 0 ? fTarget : fEn + 1;
-      }
-      const fSrc = row.findIndex((c, idx) => {
-        if (idx === colRef || idx === colZh || idx === colEn || idx === colTarget) return false;
+  if (!hasExplicitBibleCols) {
+    // Only auto-detect header row & columns when user did NOT specify 基督教圣经 columns
+    let detectedHeader = false;
+    for (let r = 0; r < Math.min(grid.length, 5); r += 1) {
+      const row = grid[r] || [];
+      const fRef = row.findIndex((c) => {
         const t = (c?.text ?? "").trim();
-        return /版本备注|圣经网或译者|译者翻译|圣经来源|版本来源|版本说明|^备注$/i.test(t);
+        return /章节|chapter|verse/i.test(t) && !/目录/i.test(t);
       });
-      if (fSrc >= 0) colSource = fSrc;
-      break;
-    }
-  }
+      const fZh = row.findIndex((c) => {
+        const t = (c?.text ?? "").trim();
+        return /中文经文|中文内容|^chinese$|^中文$|中文/i.test(t) && !/目录|备注|说明/i.test(t);
+      });
+      const fEn = row.findIndex((c) => {
+        const t = (c?.text ?? "").trim();
+        return /英文经文|英文内容|^english$|^英文$|英文/i.test(t) && !/目录|备注|说明/i.test(t);
+      });
 
-  // 2. Apply explicit cfg overrides ONLY when customized away from DEFAULT_LANG_SHEET_COLS (or when headerless)
-  if (cfg && detectedHeader) {
-    const isCustom = (val: string | undefined, defVal: string) =>
-      Boolean(val && /^[A-Z]{1,2}$/i.test(val.trim()) && val.trim().toUpperCase() !== defVal.toUpperCase());
-    if (cfg.bibleHeaderRow && cfg.bibleHeaderRow !== DEFAULT_LANG_SHEET_COLS.bibleHeaderRow) {
-      startRow = Math.max(1, cfg.bibleHeaderRow);
+      if (fRef >= 0 || (fZh >= 0 && fEn >= 0)) {
+        detectedHeader = true;
+        startRow = r + 1;
+        if (fRef >= 0) colRef = fRef;
+        if (fZh >= 0) colZh = fZh;
+        if (fEn >= 0) {
+          colEn = fEn;
+          const fTarget = row.findIndex((c, idx) => {
+            if (idx <= fEn) return false;
+            const t = (c?.text ?? "").trim();
+            return t.length > 0 && !/目录|版本备注|圣经来源|版本来源|版本说明|^备注$|^说明$|修改原因/i.test(t);
+          });
+          colTarget = fTarget >= 0 ? fTarget : fEn + 1;
+        }
+        const fSrc = row.findIndex((c, idx) => {
+          if (idx === colRef || idx === colZh || idx === colEn || idx === colTarget) return false;
+          const t = (c?.text ?? "").trim();
+          return /版本备注|圣经网或译者|译者翻译|圣经来源|版本来源|版本说明|^备注$/i.test(t);
+        });
+        if (fSrc >= 0) colSource = fSrc;
+        break;
+      }
     }
-    if (isCustom(cfg.bibleChapterCol, DEFAULT_LANG_SHEET_COLS.bibleChapterCol)) {
-      colRef = colLetterToIndex(cfg.bibleChapterCol!, colRef);
-    }
-    if (isCustom(cfg.bibleZhCol, DEFAULT_LANG_SHEET_COLS.bibleZhCol)) {
-      colZh = colLetterToIndex(cfg.bibleZhCol!, colZh);
-    }
-    if (isCustom(cfg.bibleEnCol, DEFAULT_LANG_SHEET_COLS.bibleEnCol)) {
-      colEn = colLetterToIndex(cfg.bibleEnCol!, colEn);
-    }
-    if (isCustom(cfg.bibleTargetCol, DEFAULT_LANG_SHEET_COLS.bibleTargetCol)) {
-      colTarget = colLetterToIndex(cfg.bibleTargetCol!, colTarget);
-    }
-    if (cfg.bibleSourceCol && /^[A-Z]{1,2}$/i.test(cfg.bibleSourceCol.trim())) {
-      colSource = colLetterToIndex(cfg.bibleSourceCol, colSource);
-    }
-  } else if (!cfg && !detectedHeader) {
-    startRow = 1;
+    if (!detectedHeader) startRow = 1;
   }
 
   for (let r = startRow; r < grid.length; r += 1) {
@@ -408,29 +442,29 @@ export function parseIdiomGlossarySheet(
   let colEnB = colLetterToIndex(m.idiomEn2Col, 8);
   let colTarget = colLetterToIndex(m.idiomTargetCol, 9);
 
-  const hasCustomIdiomCols = Boolean(
-    cfg?.idiomZhCol &&
-      /^[A-Z]{1,2}$/i.test(cfg.idiomZhCol.trim()) &&
-      cfg.idiomZhCol.trim().toUpperCase() !== DEFAULT_LANG_SHEET_COLS.idiomZhCol.toUpperCase(),
+  const hasExplicitIdiomCols = Boolean(
+    cfg && (cfg.idiomZhCol !== undefined || cfg.idiomTargetCol !== undefined),
   );
-  const headerCheckText = txt(grid, Math.max(0, startRow - 1), colZh);
-  if (!hasCustomIdiomCols && (!/中文|chinese/i.test(headerCheckText) || !cfg)) {
-    for (let r = 0; r < Math.min(grid.length, 5); r += 1) {
-      const row = grid[r] || [];
-      const fZh = row.findIndex((c) => /中文|chinese/i.test(c.text));
-      if (fZh >= 0) {
-        startRow = r + 1;
-        colZh = fZh;
-        colEnA = fZh + 1;
-        const fTarget = row.findIndex(
-          (c, idx) =>
-            idx > fZh + 1 && !/英文|english|一致|来源|日期|状态|备注/i.test(c.text) && c.text.trim().length > 0,
-        );
-        if (fTarget >= 0) {
-          colTarget = fTarget;
-          colEnB = Math.max(colEnA, fTarget - 1);
+  if (!hasExplicitIdiomCols) {
+    const headerCheckText = txt(grid, Math.max(0, startRow - 1), colZh);
+    if (!/中文|chinese/i.test(headerCheckText)) {
+      for (let r = 0; r < Math.min(grid.length, 5); r += 1) {
+        const row = grid[r] || [];
+        const fZh = row.findIndex((c) => /中文|chinese/i.test(c.text));
+        if (fZh >= 0) {
+          startRow = r + 1;
+          colZh = fZh;
+          colEnA = fZh + 1;
+          const fTarget = row.findIndex(
+            (c, idx) =>
+              idx > fZh + 1 && !/英文|english|一致|来源|日期|状态|备注/i.test(c.text) && c.text.trim().length > 0,
+          );
+          if (fTarget >= 0) {
+            colTarget = fTarget;
+            colEnB = Math.max(colEnA, fTarget - 1);
+          }
+          break;
         }
-        break;
       }
     }
   }
