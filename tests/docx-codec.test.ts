@@ -6,7 +6,9 @@ import { buildUpdatedDocx } from "../src/docx/docx-writer";
 
 const SAMPLES_ROOT = path.resolve(__dirname, "..", "..");
 
-describe("Rich DOCX parser & writer with comments", () => {
+const HAS_DOCX_SAMPLES = fs.existsSync(path.join(SAMPLES_ROOT, "1剧转文"));
+
+describe.runIf(HAS_DOCX_SAMPLES)("Rich DOCX parser & writer with comments", () => {
   it("parses a real 2-column docx with colors, font sizes, and existing comments, then expands to 3 columns and injects new comments", async () => {
     const samplePath = path.join(
       SAMPLES_ROOT,

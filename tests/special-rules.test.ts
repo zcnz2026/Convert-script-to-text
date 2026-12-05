@@ -43,11 +43,24 @@ import {
 import type { WorkflowRunResult } from "../src/workflows/types";
 
 const WORKSPACE_ROOT = path.resolve(__dirname, "..", "..");
+const SPECIAL_XLSX_PATH = path.join(WORKSPACE_ROOT, "★各语种特殊点.xlsx");
+const SAMPLE_95_PATH = path.join(
+  WORKSPACE_ROOT,
+  "1剧转文",
+  "中英X_台前九_95_追求婚姻美满就能得到幸福吗_20260424_20260312.docx",
+);
+const SAMPLE_PERS_PATH = path.join(
+  WORKSPACE_ROOT,
+  "3报道转文",
+  "3迫害报道",
+  "中英稿-中英X_30_基督徒夫妇惨遭中共残酷迫害_20261003.docx",
+);
 
 describe("★各语种特殊点, 34-language typography & master tables", () => {
-  it("parses the real ★各语种特殊点.xlsx and extracts language-specific flags accurately", async () => {
-    const xlsxPath = path.join(WORKSPACE_ROOT, "★各语种特殊点.xlsx");
-    const bytes = new Uint8Array(fs.readFileSync(xlsxPath));
+  it.runIf(fs.existsSync(SPECIAL_XLSX_PATH))(
+    "parses the real ★各语种特殊点.xlsx and extracts language-specific flags accurately",
+    async () => {
+      const bytes = new Uint8Array(fs.readFileSync(SPECIAL_XLSX_PATH));
     const profiles = await parseSpecialPointsXlsx(bytes);
 
     expect(profiles.length).toBeGreaterThanOrEqual(35);
@@ -110,17 +123,8 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     expect(getLanguageTypographySpec("乌克兰语").fontFamily).toBe("Arial");
     expect(getLanguageTypographySpec("缅甸语").fontFamily).toBe("Myanmar Text");
 
-    const sampleDocx = await parseRichDocx(
-      new Uint8Array(
-        fs.readFileSync(
-          path.join(
-            WORKSPACE_ROOT,
-            "1剧转文",
-            "中英X_台前九_95_追求婚姻美满就能得到幸福吗_20260424_20260312.docx",
-          ),
-        ),
-      ),
-    );
+    if (!fs.existsSync(SAMPLE_95_PATH)) return;
+    const sampleDocx = await parseRichDocx(new Uint8Array(fs.readFileSync(SAMPLE_95_PATH)));
 
     const mockResult: WorkflowRunResult = {
       workflowId: "script-to-article",
@@ -341,11 +345,8 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     expect(presets[0].hostFemale).toBe("Presentadora:");
     expect(presets[0].proxyStatementMale).toContain("un cristiano en el extranjero");
 
-    const persDocxBytes = new Uint8Array(
-      fs.readFileSync(
-        path.join(WORKSPACE_ROOT, "3报道转文", "3迫害报道", "中英稿-中英X_30_基督徒夫妇惨遭中共残酷迫害_20261003.docx"),
-      ),
-    );
+    if (!fs.existsSync(SAMPLE_PERS_PATH)) return;
+    const persDocxBytes = new Uint8Array(fs.readFileSync(SAMPLE_PERS_PATH));
     return parseRichDocx(persDocxBytes).then((doc) => {
       const csvDoc = gridToScriptDocument(
         "s.csv",
@@ -370,19 +371,10 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
   });
 
   it("auto-detects per-language article catalog columns including Vietnamese I/L/M/N layout", async () => {
-    // Include parseRichDocx usage above; keep import tidy
-    const dummy = await parseRichDocx(
-      new Uint8Array(
-        fs.readFileSync(
-          path.join(
-            WORKSPACE_ROOT,
-            "1剧转文",
-            "中英X_台前九_95_追求婚姻美满就能得到幸福吗_20260424_20260312.docx",
-          ),
-        ),
-      ),
-    );
-    expect(dummy.rows.length).toBeGreaterThan(0);
+    if (fs.existsSync(SAMPLE_95_PATH)) {
+      const dummy = await parseRichDocx(new Uint8Array(fs.readFileSync(SAMPLE_95_PATH)));
+      expect(dummy.rows.length).toBeGreaterThan(0);
+    }
 
     // Simulate Vietnamese 《话在肉身显现》 tab layout (A: dash ZH, B: bracket ZH, E: VI full title, I: 网页版 URL, L: 破折号版, M: from 版, N: 括号版)
     const makeRow = (vals: Record<number, { text: string; url?: string }>) =>
