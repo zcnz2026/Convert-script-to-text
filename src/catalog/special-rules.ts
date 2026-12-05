@@ -461,7 +461,8 @@ export function applyLanguageSpecialCleanup(
       .replace(/\b(boeuf)(s)?\b/gi, (_m, w: string, s: string | undefined) => `${matchCaseLigature(w, "bœuf")}${s ?? ""}`)
       .replace(/\bTout Puissant\b/g, "Tout-Puissant")
       .replace(/([\p{L}])'([\p{L}])/gu, "$1’$2")
-      .replace(/"\s+([^"\n]+?)\s+"/g, '"$1"');
+      .replace(/"\s+([^"\n]+?)\s+"/g, '"$1"')
+      .replace(/“\s+([^“”\n]+?)\s+”/g, "“$1”");
   } else if (code === "ar") {
     // Ensure standard space after colon before opening quote in Arabic prose
     out = out.replace(/:\s*"(?=\S)/g, ': "');

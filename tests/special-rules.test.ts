@@ -1236,6 +1236,7 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     expect(updater.compareSemver("v0.0.10", "0.0.2")).toBe(1);
     expect(updater.compareSemver("0.0.2", "v0.0.2")).toBe(0);
     expect(updater.compareSemver("0.0.1", "0.1.0")).toBe(-1);
-    expect(updater.getAppCurrentVersion()).toBe("0.0.2");
+    const { APP_VERSION } = await import("../src/platform/version");
+    expect(updater.getAppCurrentVersion()).toBe(APP_VERSION);
   });
 });

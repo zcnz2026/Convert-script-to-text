@@ -33,7 +33,9 @@ export interface WorkflowRowPreview {
   targetAfter: string;
   targetRuns?: DocxRun[];
   chineseAfter?: string;
+  chineseRuns?: DocxRun[];
   englishAfter?: string;
+  englishRuns?: DocxRun[];
   matchedScriptLines?: string[];
   note: string;
   comment?: string;

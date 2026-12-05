@@ -120,6 +120,18 @@ export function isGreenColor(hex?: string): boolean {
   return g >= 120 && g > r + 40 && g > b + 30;
 }
 
+export function isRedColor(hex?: string): boolean {
+  const c = (hex || "").trim().replace(/^#/, "").toUpperCase();
+  if (!/^[0-9A-F]{6}$/.test(c)) return false;
+  if (["FF0000", "EE0000", "CC0000", "C00000", "E06666"].includes(c)) {
+    return true;
+  }
+  const r = parseInt(c.slice(0, 2), 16);
+  const g = parseInt(c.slice(2, 4), 16);
+  const b = parseInt(c.slice(4, 6), 16);
+  return r >= 170 && r > g + 70 && r > b + 70;
+}
+
 function parseRun(rXml: string, defaultSzHalfPt?: number): DocxRun | null {
   const rPrMatch = /<w:rPr\b[\s\S]*?<\/w:rPr>/.exec(rXml);
   const rPr = rPrMatch ? rPrMatch[0] : "";
@@ -373,23 +385,15 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
   if (
     row.rowIndex === 1 &&
     c0 &&
+    !c0.hasBold &&
+    trimmed.length <= 60 &&
+    !/[。！？!?“”《》【】]/.test(trimmed) &&
     (c0.minSzHalfPt <= 22 ||
       /^(?:中国|By\s)/i.test(trimmed) ||
       /^By\s/i.test(en.trim()) ||
-      (!c0.hasBold && trimmed.length <= 32 && !/[。！？!?“”《》【】]/.test(trimmed)))
+      trimmed.length <= 32)
   ) {
     return "author";
-  }
-
-  if (CITATION_RE.test(trimmed) || /^(?:——|[（(])/.test(trimmed) && trimmed.includes("《话")) {
-    return "citation";
-  }
-  if (/^(?:（[^）]+：\d+|\([^)]+:\d+)/.test(trimmed) || (BIBLE_REF_RE.test(trimmed) && trimmed.length < 120 && !trimmed.includes("说："))) {
-    return "bible";
-  }
-
-  if (/^(?:伴唱：|\d+[　\s]+\S)/.test(trimmed) || /^(?:Chorus:|1\s|2\s|3\s)/i.test(en)) {
-    return "hymn_lyrics";
   }
 
   const c0Runs = c0 ? c0.paragraphs.flatMap((p) => p.runs) : [];
@@ -405,7 +409,6 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
     if (!isBlueColor(r.color) && !isGreenColor(r.color)) {
       hasBlackNarration = true;
     } else if (isBlueColor(r.color) && Boolean(r.bold) && charOffset > speakerPrefixLen) {
-      // Only count portion after leading 【Speaker】 tag
       const afterPrefix = rStart < speakerPrefixLen ? r.text.slice(speakerPrefixLen - rStart) : r.text;
       if (/[\p{L}\p{N}]/u.test(afterPrefix)) {
         hasBlueBoldText = true;
@@ -416,6 +419,17 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
   // Golden invariant: any cell containing BOTH black human narration words AND blue+bold scripture words is ALWAYS mixed_god_words
   if (hasBlackNarration && hasBlueBoldText) {
     return "mixed_god_words";
+  }
+
+  if (CITATION_RE.test(trimmed) || (/^(?:——|[（(])/.test(trimmed) && trimmed.includes("《话"))) {
+    return "citation";
+  }
+  if (/^(?:（[^）]+：\d+|\([^)]+:\d+)/.test(trimmed) || (BIBLE_REF_RE.test(trimmed) && trimmed.length < 120 && !trimmed.includes("说："))) {
+    return "bible";
+  }
+
+  if (/^(?:伴唱：|\d+[　\s]+\S)/.test(trimmed) || /^(?:Chorus:|1\s|2\s|3\s)/i.test(en)) {
+    return "hymn_lyrics";
   }
 
   const SCRIPTURE_SPEAKER_OPEN_RE =
@@ -481,8 +495,13 @@ function mergeCellRunsByStyle(cell: DocxCell | undefined): MergedStyleSpan[] {
       raw[raw.length - 1].text += "\n";
     }
     for (const run of cell.paragraphs[pi].runs) {
-      const blue = isBlueColor(run.color);
+      const red = isRedColor(run.color);
       const bold = Boolean(run.bold);
+      // Editorial red+bold cropped initials ("V", "S", "L", "Et") & legacy red small citations belong to scripture spans
+      const blue =
+        isBlueColor(run.color) ||
+        (red && bold) ||
+        (red && !bold && run.szHalfPt !== undefined && run.szHalfPt <= 22);
       const isSmallCite = blue && !bold && run.szHalfPt !== undefined && run.szHalfPt <= 22;
       const prev = raw[raw.length - 1];
       if (prev && prev.blue === blue && prev.bold === bold && prev.isSmallCite === isSmallCite) {
@@ -518,9 +537,11 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
       // Keep consuming embedded mid-quote citations (e.g. "…离开我去吧！”’（太7:22-23）为什么主耶稣说这话？…")
       // when the outer quote has NOT closed yet and more blue+bold body text immediately follows.
       while (
-        spans[nextIdx]?.blue &&
-        !spans[nextIdx]?.bold &&
-        (spans[nextIdx].isSmallCite || !/[”"»“❞」』]/u.test(spans[nextIdx].text))
+        spans[nextIdx] &&
+        !spans[nextIdx].bold &&
+        (spans[nextIdx].isSmallCite ||
+          (spans[nextIdx].blue && !/[”"»“❞」』]/u.test(spans[nextIdx].text)) ||
+          /^\s*[（(][^()（）\n]{1,18}[)）]\s*$/u.test(spans[nextIdx].text))
       ) {
         if (spans[nextIdx + 1]?.blue && spans[nextIdx + 1]?.bold && spans[nextIdx + 1].text.trim().length > 0) {
           body += spans[nextIdx].text + spans[nextIdx + 1].text;
@@ -552,16 +573,29 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
           nextIdx += 1;
         }
       }
+      // Skip pure-whitespace black span between closing quote and small citation (e.g. Sample 18 R7 EN `[BLK, " "]`)
+      if (
+        !spans[nextIdx]?.isSmallCite &&
+        spans[nextIdx] &&
+        !spans[nextIdx].blue &&
+        !spans[nextIdx].bold &&
+        /^[\s\u00A0]+$/.test(spans[nextIdx].text) &&
+        spans[nextIdx + 1]?.isSmallCite
+      ) {
+        closing += spans[nextIdx].text;
+        nextIdx += 1;
+      }
       if (spans[nextIdx]?.isSmallCite) {
         cite = spans[nextIdx].text;
         nextIdx += 1;
       }
-      // Consume tiny blue non-bold punctuation after citation (e.g., ". ")
+      // Consume tiny non-bold punctuation after citation (e.g., ". ") even if colored blue or black
       if (
         cite &&
-        spans[nextIdx]?.blue &&
+        spans[nextIdx] &&
         !spans[nextIdx]?.bold &&
         !spans[nextIdx]?.isSmallCite &&
+        (spans[nextIdx].blue || /^\s*\.\s*$/.test(spans[nextIdx].text)) &&
         /^[\s.,;!?]+$/.test(spans[nextIdx].text)
       ) {
         trailing = spans[nextIdx].text;
@@ -587,9 +621,11 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
       let nextIdx = idx + 1;
 
       while (
-        spans[nextIdx]?.blue &&
-        !spans[nextIdx]?.bold &&
-        (spans[nextIdx].isSmallCite || !/[”"»“❞」』]/u.test(spans[nextIdx].text))
+        spans[nextIdx] &&
+        !spans[nextIdx].bold &&
+        (spans[nextIdx].isSmallCite ||
+          (spans[nextIdx].blue && !/[”"»“❞」』]/u.test(spans[nextIdx].text)) ||
+          /^\s*[（(][^()（）\n]{1,18}[)）]\s*$/u.test(spans[nextIdx].text))
       ) {
         if (spans[nextIdx + 1]?.blue && spans[nextIdx + 1]?.bold && spans[nextIdx + 1].text.trim().length > 0) {
           body += spans[nextIdx].text + spans[nextIdx + 1].text;
@@ -620,15 +656,27 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
           nextIdx += 1;
         }
       }
+      if (
+        !spans[nextIdx]?.isSmallCite &&
+        spans[nextIdx] &&
+        !spans[nextIdx].blue &&
+        !spans[nextIdx].bold &&
+        /^[\s\u00A0]+$/.test(spans[nextIdx].text) &&
+        spans[nextIdx + 1]?.isSmallCite
+      ) {
+        closing += spans[nextIdx].text;
+        nextIdx += 1;
+      }
       if (spans[nextIdx]?.isSmallCite) {
         cite = spans[nextIdx].text;
         nextIdx += 1;
       }
       if (
         cite &&
-        spans[nextIdx]?.blue &&
+        spans[nextIdx] &&
         !spans[nextIdx]?.bold &&
         !spans[nextIdx]?.isSmallCite &&
+        (spans[nextIdx].blue || /^\s*\.\s*$/.test(spans[nextIdx].text)) &&
         /^[\s.,;!?]+$/.test(spans[nextIdx].text)
       ) {
         trailing = spans[nextIdx].text;

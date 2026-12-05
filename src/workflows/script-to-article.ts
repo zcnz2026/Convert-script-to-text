@@ -134,7 +134,12 @@ function resolveGodSaysOpeningPrefix(
 
 function stripLeadingPrefixAndQuotes(text: string): string {
   let s = (text || "").trim();
-  s = s.replace(/^[^“"«„「『]{1,50}[:：]\s*/, "").trim();
+  s = s
+    .replace(
+      /^(?:(?:全能神说|神说|主耶稣说|耶和华说|Almighty God says|God says|The Lord Jesus says|Jehovah says)\s*[:：]\s*|[^“"«„「『:：]{1,45}[:：]\s*(?=[“"«„「『]))/iu,
+      "",
+    )
+    .trim();
   s = stripOuterDoubleQuotes(s).trim();
   return s;
 }

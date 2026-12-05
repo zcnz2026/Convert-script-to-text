@@ -211,12 +211,12 @@ function findContainingParagraph(
 export function snapSegmentToVerbatimSource(
   candidate: string,
   fullTarget: string,
-  opts?: { startsNewSentence?: boolean },
+  opts?: { startsNewSentence?: boolean; isHeadCropped?: boolean; quotedEnglish?: string },
 ): string | null {
   const cleanCand = (candidate || "")
     .replace(/\[[a-z]\]/g, "")
     .trim()
-    .replace(/^(?:…|\.\.\.|\[\.\.\.\]|\(\.\.\.\)|\(…\)|\[…\])\s*|\s*(?:…|\.\.\.|\[\.\.\.\]|\(\.\.\.\)|\(…\)|\[…\])$/g, "")
+    .replace(/^(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)\s*|\s*(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)$/g, "")
     .trim();
   const cleanFull = (fullTarget || "").replace(/\[[a-z]\]/g, "");
   if (!cleanCand || !cleanFull) return null;
@@ -278,8 +278,8 @@ export function snapSegmentToVerbatimSource(
     endOrig += mP[0].length;
   }
 
-  // Snap back to sentence-initial capitalized conjunction (e.g. "Nếu ", "Hơn nữa, ") if AI started mid-sentence on lowercase
-  if (opts?.startsNewSentence !== false && /^\p{Ll}/u.test(cleanFull[startOrig] ?? "")) {
+  // Snap back to sentence-initial capitalized conjunction (e.g. "Nếu ", "Hơn nữa, ") ONLY when source was NOT head-cropped!
+  if (opts?.startsNewSentence !== false && !opts?.isHeadCropped && /^\p{Ll}/u.test(cleanFull[startOrig] ?? "")) {
     const lookbackStart = Math.max(0, startOrig - 28);
     const prefixWindow = cleanFull.slice(lookbackStart, startOrig);
     const mSentHead = /(?:^|[.!?。！？][”"»“')）]?\s+)(\p{Lu}[^.!?。！？\n]{0,22})$/u.exec(prefixWindow);
@@ -289,7 +289,12 @@ export function snapSegmentToVerbatimSource(
   }
 
   // Include sentence-final punctuation if immediately present in cleanFull (either `.` directly or `.` right after closing quote `”.`)
-  const sliced = cleanFull.slice(startOrig, endOrig).trim();
+  let sliced = cleanFull.slice(startOrig, endOrig).trim();
+  // When source quote cropped a leading conjunction/clause (e.g. "En outre, dans..." -> "Dans..."), capitalize the new leading letter if English starts uppercase
+  const cleanQEn = stripOuterDoubleQuotes(opts?.quotedEnglish || "").trim();
+  if (opts?.isHeadCropped && (!cleanQEn || /^\p{Lu}/u.test(cleanQEn))) {
+    sliced = sliced.replace(/^(\s*)(\p{Ll})/u, (_m, ws: string, ch: string) => `${ws}${ch.toUpperCase()}`);
+  }
   if (!/[.!?。！？]$/.test(sliced)) {
     if (cleanFull[endOrig] === ".") {
       return `${sliced}.`;
@@ -365,8 +370,12 @@ export async function precomputeAiExcerptsIntoCatalog(
   const seenKeys = new Set<string>();
 
   for (let i = 0; i < quotes.length; i += 1) {
-    const cleanZh = (quotes[i].zh || "").replace(/^[^“"«„「『]{1,40}[:：]\s*/, "").trim();
-    const cleanEn = (quotes[i].en || "").replace(/^[^“"«„"']{1,50}[:：,]\s*/, "").trim();
+    const cleanZh = (quotes[i].zh || "")
+      .replace(/^(?:(?:全能神说|神说|主耶稣说|耶和华说)[：:]\s*|[^“"«„「『:：]{1,36}[：:]\s*(?=[“"«„「『]))/u, "")
+      .trim();
+    const cleanEn = (quotes[i].en || "")
+      .replace(/^(?:(?:Almighty God says|God says|The Lord Jesus says|Jehovah says)\s*[:：,]\s*|[^“"«„"':]{1,42}:\s*(?=[“"«„"']))/iu, "")
+      .trim();
     const searchZh = stripOuterDoubleQuotes(cleanZh).trim();
     const searchEn = stripOuterDoubleQuotes(cleanEn).trim();
     const keyZh = normMatchKey(searchZh);
@@ -385,23 +394,25 @@ export async function precomputeAiExcerptsIntoCatalog(
 
     const fullKeyZh = normMatchKey(matchedPara.chinese);
     const fullKeyEn = normMatchKey(matchedPara.english);
-    const hasEllipsis = /(?:……|\.\.\.|…|\[\.\.\.\]|\(\.\.\.\))/.test(`${searchZh} ${searchEn}`);
+    const hasEllipsis = /(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)/.test(`${searchZh} ${searchEn}`);
 
-    // Skip AI if the quote already matches 100% of the entire paragraph cell from start to end
+    // Skip AI ONLY if the quote matches 100% of the entire paragraph cell from first char to last char (zero head/tail crop!)
     const isFullCellVerbatim =
       !hasEllipsis &&
-      ((keyZh && fullKeyZh && Math.abs(keyZh.length - fullKeyZh.length) <= 4 && fullKeyZh.includes(keyZh.slice(0, 20))) ||
-        (keyEn && fullKeyEn && Math.abs(keyEn.length - fullKeyEn.length) <= 8 && fullKeyEn.includes(keyEn.slice(0, 30))));
+      Boolean(
+        (keyZh && fullKeyZh && keyZh === fullKeyZh) &&
+          (!keyEn || !fullKeyEn || keyEn === fullKeyEn),
+      );
     if (isFullCellVerbatim) continue;
 
     // If explicit mid-quote ellipsis (…… / ...) is present, ALSO queue each sub-part independently for 100% boundary precision!
-    if (hasEllipsis && !/^(?:……|\.\.\.|…)/.test(searchZh.trim())) {
+    if (hasEllipsis && !/^(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)/.test(searchZh.trim())) {
       const zhParts = searchZh
-        .split(/\s*(?:……|\.\.\.|…|\[\.\.\.\]|\(\.\.\.\)|\(…\))\s*/u)
+        .split(/\s*(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)\s*/u)
         .map((s) => s.trim())
         .filter(Boolean);
       const enParts = searchEn
-        .split(/\s*(?:……|\.\.\.|…|\[\.\.\.\]|\(\.\.\.\)|\(…\))\s*/u)
+        .split(/\s*(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)\s*/u)
         .map((s) => s.trim())
         .filter(Boolean);
       if (zhParts.length >= 2) {
@@ -554,8 +565,40 @@ export async function precomputeAiExcerptsIntoCatalog(
         let allValid = true;
         for (let si = 0; si < aiHit.segments.length; si += 1) {
           const rawSeg = aiHit.segments[si];
-          const startsNew = si === 0 ? !/^(?:……|\.\.\.|…)/.test(item.quotedChinese) : true;
-          const snapped = snapSegmentToVerbatimSource(rawSeg, item.fullTarget, { startsNewSentence: startsNew });
+          const startsNew = si === 0 ? !/^(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)/.test(item.quotedChinese) : true;
+          const detectMidSentenceHeadCrop = (): boolean => {
+            if (si > 0) return false;
+            const qEnClean = stripOuterDoubleQuotes(item.quotedEnglish || "").trim();
+            const fEnLow = (item.fullEnglish || "").toLowerCase();
+            for (const plen of [24, 16, 10]) {
+              if (qEnClean.length >= plen) {
+                const pos = fEnLow.indexOf(qEnClean.slice(0, plen).toLowerCase());
+                if (pos === 0) return false;
+                if (pos > 0) {
+                  const before = (item.fullEnglish || "").slice(Math.max(0, pos - 6), pos).trimEnd();
+                  return !/[.!?][”"»“'’)]?$/.test(before);
+                }
+              }
+            }
+            const qZhClean = stripOuterDoubleQuotes(item.quotedChinese || "").trim();
+            for (const zlen of [8, 5, 3]) {
+              if (qZhClean.length >= zlen) {
+                const zpos = (item.fullChinese || "").indexOf(qZhClean.slice(0, zlen));
+                if (zpos === 0) return false;
+                if (zpos > 0) {
+                  const beforeZh = (item.fullChinese || "").slice(Math.max(0, zpos - 4), zpos).trimEnd();
+                  return !/[。！？!?][”"»“'’）)]?$/.test(beforeZh);
+                }
+              }
+            }
+            return false;
+          };
+          const isHeadCropped = detectMidSentenceHeadCrop();
+          const snapped = snapSegmentToVerbatimSource(rawSeg, item.fullTarget, {
+            startsNewSentence: startsNew,
+            isHeadCropped,
+            quotedEnglish: item.quotedEnglish,
+          });
           if (!snapped) {
             allValid = false;
             break;
@@ -797,11 +840,58 @@ export async function repairFlaggedRowsWithAi(
         }
       }
 
+      const oldText = row.targetAfter;
       row.targetAfter = candidate;
       if (row.semantic === "hymn_lyrics" || row.semantic === "dialogue" || row.semantic === "god_words") {
         row.targetRuns = rebuildRunsForRepairedRow(row.semantic, candidate, result.langName);
       } else if (row.targetRuns && row.targetRuns.length === 1) {
         row.targetRuns[0].text = candidate;
+      } else if (row.targetRuns && row.targetRuns.length > 1) {
+        // Splice single-span edit directly into existing styled targetRuns so mixed_god_words never loses blue/bold formatting
+        const joinedOld = row.targetRuns.map((r) => r.text).join("");
+        let pre = 0;
+        while (pre < joinedOld.length && pre < candidate.length && joinedOld[pre] === candidate[pre]) pre += 1;
+        let suf = 0;
+        while (
+          suf < joinedOld.length - pre &&
+          suf < candidate.length - pre &&
+          joinedOld[joinedOld.length - 1 - suf] === candidate[candidate.length - 1 - suf]
+        ) {
+          suf += 1;
+        }
+        const delStart = pre;
+        const delEnd = joinedOld.length - suf;
+        const replacementMid = candidate.slice(pre, candidate.length - suf);
+        const nextRuns: DocxRun[] = [];
+        let offset = 0;
+        let inserted = false;
+        for (const r of row.targetRuns) {
+          const rStart = offset;
+          const rEnd = offset + r.text.length;
+          offset = rEnd;
+          if (rEnd <= delStart || rStart >= delEnd) {
+            if (!inserted && rStart >= delStart) {
+              if (replacementMid) nextRuns.push({ ...r, text: replacementMid });
+              inserted = true;
+            }
+            nextRuns.push({ ...r });
+          } else {
+            const keepLeft = delStart > rStart ? r.text.slice(0, delStart - rStart) : "";
+            const keepRight = delEnd < rEnd ? r.text.slice(delEnd - rStart) : "";
+            const mergedText = `${keepLeft}${!inserted ? replacementMid : ""}${keepRight}`;
+            inserted = true;
+            if (mergedText) nextRuns.push({ ...r, text: mergedText });
+          }
+        }
+        if (!inserted && replacementMid && nextRuns.length > 0) {
+          nextRuns[nextRuns.length - 1].text += replacementMid;
+        }
+        if (nextRuns.map((r) => r.text).join("").trim() === candidate.trim()) {
+          row.targetRuns = nextRuns;
+        } else {
+          row.targetAfter = oldText;
+          continue;
+        }
       }
 
       // Remove the superseded raw self-check error and replace with clear AI correction human-review note & Word comment

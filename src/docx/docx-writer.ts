@@ -100,6 +100,7 @@ function buildCellXml(
   spec: DocxCellStyleSpec,
   widthDxa: number,
   commentIds: number[] = [],
+  existingTcPrXml?: string,
 ): string {
   const rtl = Boolean(spec.rtl);
   const defaultFont = spec.font || (rtl ? "Simplified Arabic" : "Times New Roman");
@@ -129,12 +130,8 @@ function buildCellXml(
     );
   }
 
-  return (
-    `<w:tc>` +
-    `<w:tcPr><w:tcW w:w="${widthDxa}" w:type="dxa"/></w:tcPr>` +
-    `${paragraphBlocks.join("")}` +
-    `</w:tc>`
-  );
+  const tcPrXml = existingTcPrXml || `<w:tcPr><w:tcW w:w="${widthDxa}" w:type="dxa"/></w:tcPr>`;
+  return `<w:tc>${tcPrXml}${paragraphBlocks.join("")}</w:tc>`;
 }
 
 function injectCommentIntoExistingCell(tcXml: string, commentIds: number[]): string {
@@ -196,10 +193,20 @@ function ensureCommentsSupportFiles(
   const existingCommentsBytes = entries.get("word/comments.xml");
   if (existingCommentsBytes) {
     const existingXml = dec.decode(existingCommentsBytes);
-    const updatedXml = existingXml.replace(
-      /<\/w:comments>\s*$/,
-      `${newCommentsXmlNodes.join("")}</w:comments>`,
-    );
+    let updatedXml: string;
+    if (/<\/w:comments>\s*$/.test(existingXml)) {
+      updatedXml = existingXml.replace(
+        /<\/w:comments>\s*$/,
+        `${newCommentsXmlNodes.join("")}</w:comments>`,
+      );
+    } else if (/<w:comments\b[^>]*\/>\s*$/.test(existingXml)) {
+      updatedXml = existingXml.replace(
+        /<w:comments\b([^>]*)\/>\s*$/,
+        `<w:comments$1>${newCommentsXmlNodes.join("")}</w:comments>`,
+      );
+    } else {
+      updatedXml = existingXml;
+    }
     entries.set("word/comments.xml", enc.encode(updatedXml));
   } else {
     const freshCommentsXml =
@@ -341,7 +348,12 @@ export async function buildUpdatedDocx(
       const spec = ci === 0 ? upd?.col0 : ci === 1 ? upd?.col1 : ci === 2 ? upd?.col2 : undefined;
 
       if (spec) {
-        outCells.push(buildCellXml(spec, widthDxa, cids));
+        const origCellXml = ci < tcMatches.length ? tcMatches[ci] : "";
+        const origTcPr =
+          !expandTo3 && !dropEnglish && origCellXml
+            ? /<w:tcPr\b[\s\S]*?<\/w:tcPr>/.exec(origCellXml)?.[0]
+            : undefined;
+        outCells.push(buildCellXml(spec, widthDxa, cids, origTcPr));
       } else if (ci < tcMatches.length) {
         let cellXml = expandTo3 || dropEnglish ? updateCellWidth(tcMatches[ci], widthDxa) : tcMatches[ci];
         if (cids.length > 0) {

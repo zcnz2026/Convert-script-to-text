@@ -135,27 +135,40 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
   }
 
   const hdr = (grid[headerRowIdx] || []).map((c) => c.trim().toLowerCase());
-  const findCol = (patterns: RegExp[], fallback: number): number => {
+  const findCol = (patterns: RegExp[], fallback: number, rejectPat?: RegExp): number => {
     for (const pat of patterns) {
-      const idx = hdr.findIndex((h) => pat.test(h));
+      const idx = hdr.findIndex((h) => pat.test(h) && (!rejectPat || !rejectPat.test(h)));
       if (idx >= 0) return idx;
     }
     return fallback;
   };
+
+  const filterCategoryCol = findCol([/筛选/], 10);
+  const needExtractFallback = filterCategoryCol === 11 ? -1 : 11;
+  const NOT_OLD_DRAFT_RE = /改前|修改前|初稿|原稿|old|before/i;
 
   const columnMap: ScriptColumnMap = {
     line: findCol([/^line$/i, /^行/], 0),
     inTime: findCol([/in\s*time/i, /入点/], 1),
     outTime: findCol([/out\s*time/i, /出点/], 2),
     character: findCol([/character/i, /角色|人物|说话人/], 3),
-    chinese: findCol([/^chinese$/i, /^中文/], 4),
-    english: findCol([/^english/i, /^英文/], 5),
-    targetLanguage: findCol([/target\s*language/i, /外文|译文|目标语/], 6),
+    chinese: findCol([/^chinese$/i, /^中文/], 4, NOT_OLD_DRAFT_RE),
+    english: findCol([/^english/i, /^英文/], 5, NOT_OLD_DRAFT_RE),
+    targetLanguage: findCol(
+      [
+        /target\s*language/i,
+        /最终稿|定稿|译文定稿/,
+        /外文|译文|目标语/,
+        /^(?:法语|西语|西班牙语|葡语|葡萄牙语|德语|俄语|韩语|日语|越语|越南语|印尼语|泰语|意语|意大利语|阿语|阿拉伯语|波兰语|乌语|乌克兰语|菲语|菲律宾语|荷语|荷兰语|罗语|罗马尼亚语|保语|保加利亚语|希语|希腊语|土语|土耳其语|缅语|缅甸语|柬语|高棉语|老挝语|尼泊尔语|印地语)/,
+      ],
+      6,
+      NOT_OLD_DRAFT_RE,
+    ),
     note: findCol([/^note$/i, /^说明$/], -1),
     remark: findCol([/^备注$/], 8),
     sendRemark: findCol([/送翻备注|给录制/], -1),
-    filterCategory: findCol([/筛选/], 10),
-    needExtract: findCol([/需要摘/], 11),
+    filterCategory: filterCategoryCol,
+    needExtract: findCol([/需要摘/], needExtractFallback),
   };
 
   const compoundCol = findCol([/复合声/], -1);

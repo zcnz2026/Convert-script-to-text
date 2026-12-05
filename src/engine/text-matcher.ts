@@ -191,6 +191,8 @@ export function locateParagraphInManuscript(
   fullParagraphTarget: string;
   contextWindowTarget: string;
   fullParagraphEn: string;
+  rawFullParagraphEn: string;
+  fullParagraphZh: string;
   isPartial: boolean;
   truncatedStart: boolean;
 } | null {
@@ -222,7 +224,12 @@ export function locateParagraphInManuscript(
   let bestScore = -1;
 
   for (let i = 0; i < paragraphs.length; i += 1) {
-    if (!matchesProbe(paragraphs[i], firstZhProbe, firstEnProbe)) continue;
+    const startHit = matchesProbe(paragraphs[i], firstZhProbe, firstEnProbe);
+    const singleRowTailHit =
+      !startHit &&
+      sourceRows.length === 1 &&
+      matchesProbe(paragraphs[i], lastZhProbe.slice(-8), lastEnProbe.slice(-16));
+    if (!startHit && !singleRowTailHit) continue;
     let score = 2;
     let candEnd = i;
     const windowMax = Math.min(paragraphs.length, i + 10);
@@ -328,6 +335,8 @@ export function locateParagraphInManuscript(
           combinedEn.length > 4000
             ? sliceByClauseRatio(combinedEn, Math.max(0, startRatio - margin), Math.min(1, endRatio + margin))
             : combinedEn,
+        rawFullParagraphEn: combinedEn,
+        fullParagraphZh: combinedZh,
         isPartial: true,
         truncatedStart: Boolean(truncMatch),
       };
@@ -338,6 +347,8 @@ export function locateParagraphInManuscript(
     fullParagraphTarget: combinedTarget,
     contextWindowTarget: combinedTarget,
     fullParagraphEn: combinedEn,
+    rawFullParagraphEn: combinedEn,
+    fullParagraphZh: combinedZh,
     isPartial: false,
     truncatedStart: Boolean(truncMatch),
   };

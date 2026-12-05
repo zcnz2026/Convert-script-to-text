@@ -86,14 +86,24 @@ async function fetchGoogleSheetTabs(rawUrl: string): Promise<{ title: string; sh
   }
   if (store.auth.authorized) {
     const meta = await sheetsClient.getSpreadsheetMeta(parsed.id);
-    const targetTab =
-      parsed.gid !== null
-        ? meta.sheets.find((s) => s.sheetId === parsed.gid) ?? meta.sheets[0]
-        : meta.sheets[0];
-    if (!targetTab) throw new Error("表格内未找到工作表");
-    const { grid } = await sheetsClient.fetchRichGrid(parsed.id, targetTab.sheetId);
-    const rows = grid.map((row) => row.map((c) => c.text ?? ""));
-    return { title: meta.title || targetTab.title, sheets: [{ name: targetTab.title, rows }] };
+    if (meta.sheets.length === 0) throw new Error("表格内未找到工作表");
+    if (parsed.gid !== null) {
+      const only = meta.sheets.find((s) => s.sheetId === parsed.gid) ?? meta.sheets[0];
+      const { grid } = await sheetsClient.fetchRichGrid(parsed.id, only.sheetId);
+      return {
+        title: meta.title || only.title,
+        sheets: [{ name: only.title, rows: grid.map((row) => row.map((c) => c.text ?? "")) }],
+      };
+    }
+    const fetchedTabs: ParsedSheetTab[] = [];
+    for (const tab of meta.sheets) {
+      const { grid } = await sheetsClient.fetchRichGrid(parsed.id, tab.sheetId);
+      fetchedTabs.push({
+        name: tab.title,
+        rows: grid.map((row) => row.map((c) => c.text ?? "")),
+      });
+    }
+    return { title: meta.title || fetchedTabs[0].name, sheets: fetchedTabs };
   }
   const xlsxBytes = await hostBridge.fetchPublicSheetXlsxBytes(parsed.id);
   const sheets = await readXlsxAllSheets(xlsxBytes);
@@ -106,7 +116,9 @@ function setScriptSource(
   sheets: ParsedSheetTab[],
   selectedSheetName?: string,
 ): void {
-  const sel = selectedSheetName || sheets[0]?.name || "";
+  const preferredDefault =
+    sheets.find((s) => /书稿分行稿|分行稿|定稿|final/i.test(s.name))?.name || sheets[0]?.name || "";
+  const sel = selectedSheetName || preferredDefault;
   const activeSheet = sheets.find((s) => s.name === sel) ?? sheets[0];
   if (!activeSheet) return;
 
@@ -166,10 +178,10 @@ async function preloadMatchingArticlesIntoCatalog(
     const bracketMatches = [...hint.matchAll(/《[^》]+》/g)].map((m) => m[0]);
     const probes = bracketMatches.length > 0 ? bracketMatches : hint.includes("《") ? [hint] : [];
     for (const p of probes) {
-      if (!/话[・·]|神的交通/u.test(p)) continue;
+      const isExplicitWordCite = /话[・·]|神的交通/u.test(p);
       const entry = findArticleInCatalog(catalog.articles, p, p, p);
       if (!entry) {
-        unmatchedProbes.add(p);
+        if (isExplicitWordCite) unmatchedProbes.add(p);
       } else {
         const candidateUrls = [
           ...(entry.docUrl ? [entry.docUrl] : []),
