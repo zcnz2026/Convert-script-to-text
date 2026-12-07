@@ -164,12 +164,29 @@ export class GoogleDocsClient {
     cols: ManuscriptColumnOrder,
   ): ArticleParagraph[] {
     const paragraphs: ArticleParagraph[] = [];
+    const isDefaultOrder =
+      cols.zhCol1Based === 1 && cols.enCol1Based === 2 && cols.targetCol1Based === 3;
     for (const block of bodyContent) {
       if (block.table?.tableRows) {
         for (const tr of block.table.tableRows) {
           const cells = (tr.tableCells ?? []).map((tc) =>
             extractElementsText(tc.content),
           );
+          if (
+            isDefaultOrder &&
+            cells.length >= 4 &&
+            /^(?:\d{1,4}[.、)）]?|序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim()) &&
+            /[\u4e00-\u9fff]/.test(cells[1] ?? "") &&
+            (cells[3] ?? "").trim()
+          ) {
+            if (/^(?:序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim())) continue;
+            paragraphs.push({
+              chinese: cells[1] ?? "",
+              english: cells[2] ?? "",
+              target: cells[3] ?? "",
+            });
+            continue;
+          }
           const target = cells[cols.targetCol1Based - 1] ?? "";
           if (target) {
             paragraphs.push({

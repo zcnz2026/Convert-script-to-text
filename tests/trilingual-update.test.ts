@@ -1,13 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  collectQuotedPassagesFromDocxRows,
+  precomputeAiExcerptsIntoCatalog,
+} from "../src/ai/excerpt-extractor";
 import type { ArticleParagraph, LanguageCatalog } from "../src/catalog/catalog-types";
+import { CONFIG_TEMPLATE_SHEET_NAMES, parseCloudConfigSheets } from "../src/catalog/config-template";
 import { resolvePunctuationRule } from "../src/catalog/lang-presets";
 import { extractStyledSegmentsFromRow, parseRichDocx, type DocxRun, type RichDocxDocument } from "../src/docx/docx-model";
 import { buildUpdatedDocx } from "../src/docx/docx-writer";
 import { packZipEntries } from "../src/docx/zip-codec";
 import { gridToScriptDocument, readXlsxAllSheets } from "../src/docx/script-table-reader";
-import { exportWorkflowResultToDocx } from "../src/workflows/shared-helpers";
+import { parseDocxDocumentXml } from "../src/google/docx-drive-client";
+import { exportWorkflowResultToDocx, lookupGodWordsInCatalog } from "../src/workflows/shared-helpers";
 import { runTrilingualUpdate } from "../src/workflows/trilingual-update";
 
 const SAMPLES_ROOT = path.resolve(__dirname, "..", "..");
@@ -316,6 +322,223 @@ describe("Workflow 2: synthetic CI unit & regression coverage", () => {
     expect(roundDoc.rows[2].cells[0].hasBlue).toBe(true);
     expect(roundDoc.rows[2].cells[1].hasBlue).toBe(true);
     expect(roundDoc.rows[2].cells[2].hasBlue).toBe(true);
+  });
+
+  it("rejects decoy paragraphs sharing tail phrases when draft head wording was revised and crops head/tail accurately", () => {
+    const rule = resolvePunctuationRule("法语");
+    const decoyPara: ArticleParagraph = {
+      chinese:
+        "也有一些人离开的原因和多数被淘汰的人一样，他们不追求真理，不能顺服神的主宰安排，因着神的权柄、因着神的公义性情，也因着神的主宰安排而改变、而决定。你们说是不是这样？（是。）",
+      english:
+        "There are also some people who leave for the same reason as the majority of those who are eliminated; they do not submit to God’s sovereignty and arrangements, changing and being decided because of God’s authority, God’s righteous disposition, and God’s sovereignty and arrangements. Is this not true? (Yes.)",
+      target:
+        "Il y a aussi des gens qui partent pour la même raison que la majorité de ceux qui sont éliminés ; ils ne se soumettent pas à la souveraineté et aux arrangements de Dieu, changeant et étant décidés en raison de l’autorité de Dieu, du tempérament juste de Dieu, ainsi que de la souveraineté et des arrangements de Dieu. N’est-ce pas vrai ? (Si.) " +
+        "Texte non cité très long. ".repeat(80),
+    };
+    const realPara: ArticleParagraph = {
+      chinese:
+        "前面交通了怎样对待病痛。人临到疾病时应当顺服神的摆布。还有一点要补充，就是死亡这个事与人生中其他任何一件大事在性质上是一样的，都不由得人选择，更不是以人的意志为转移的，都是在造物主的命定、主宰之下的。如果一个人求死，那不一定死，求生，也不一定活，这一切都在神的主宰、命定之下，因着神的权柄、因着神的公义性情，也因着神的主宰安排而改变、而决定。所以人应当顺服造物主的安排。",
+      english:
+        "Earlier we fellowshipped on illness. People ought to submit when facing sickness. There is something else to note, and that is that the matter of death is the same in nature as any other major event in life; none of them are up to people to choose, much less are they subject to human will—all are under the Creator’s ordination and sovereignty. If a person seeks death, they may not die; if they seek to live, they may not live. All of this is under God’s sovereignty and ordination, and it changes and is decided because of God’s authority, because of God’s righteous disposition, and because of God’s sovereignty and arrangements. Therefore, people ought to submit to the Creator’s arrangements.",
+      target:
+        "Plus tôt, nous avons échangé sur la maladie. Les gens doivent se soumettre face à la maladie. Il y a un autre point à ajouter : la question de la mort est de la même nature que tout autre événement majeur de la vie ; aucun d’entre eux ne dépend du choix de l’homme, et encore moins de sa volonté, tout est sous la prédestination et la souveraineté du Créateur. Si une personne cherche la mort, elle ne mourra pas nécessairement ; si elle cherche à vivre, elle ne vivra pas nécessairement. Tout cela est sous la souveraineté et la prédestination de Dieu, et cela change et se décide en raison de l’autorité de Dieu, du tempérament juste de Dieu, ainsi que de la souveraineté et des arrangements de Dieu. Par conséquent, les gens doivent se soumettre aux arrangements du Créateur.",
+    };
+
+    const catalog: LanguageCatalog = {
+      langName: "法语",
+      rule,
+      godSaysText: "Dieu Tout-Puissant dit :",
+      commonFixedTerms: new Map(),
+      citations: [],
+      hymns: [],
+      bibleEntries: [],
+      idioms: [],
+      lordsPrayer: [],
+      rosterEntries: [],
+      articles: [
+        {
+          zhTitle: "怎样追求真理（四）",
+          enTitle: "How to Pursue the Truth (4)",
+          targetTitle: "Comment poursuivre la vérité (4)",
+          docUrl: "u_v6_4",
+          zhSubtitleCite: "——《话・卷六　关于追求真理・怎样追求真理（四）》",
+          zhBracketCite: "《话・卷六　关于追求真理・怎样追求真理（四）》",
+          targetCite: "– La Parole, vol. 6 : Sur la poursuite de la vérité, Comment poursuivre la vérité (4)",
+          targetBracketCite: "(La Parole, vol. 6 : Sur la poursuite de la vérité, Comment poursuivre la vérité (4)).",
+        },
+      ],
+      articleDocsCache: new Map([["u_v6_4", [decoyPara, realPara]]]),
+    };
+
+    // Old draft wording: "死这个事与其他的事情在性质上应该是一样的..." / "The matter of death has the same nature as other matters..."
+    const res = lookupGodWordsInCatalog(
+      "死这个事与其他的事情在性质上应该是一样的，都不由得人选择，更不是以人的意志为转移的，它与人生当中其他的任何一件大事都是一样的，都是在造物主的命定、主宰之下的。如果一个人求死，那不一定死，求生，也不一定活，这一切都在神的主宰、命定之下，因着神的权柄、因着神的公义性情，也因着神的主宰安排而改变、而决定。",
+      "The matter of death has the same nature as other matters; none of them are up to people to choose, much less are they subject to human will. Like any other major event in life, it is under the Creator’s ordination and sovereignty. If a person seeks death, they may not die; if they seek to live, they may not live. All of this is under God’s sovereignty and ordination, and it changes and is decided because of God’s authority, because of God’s righteous disposition, and because of God’s sovereignty and arrangements.",
+      catalog,
+      rule,
+      [],
+      "《话・卷六　关于追求真理・怎样追求真理（四）》",
+    );
+
+    expect(res.found).toBe(true);
+    expect(res.targetText).not.toContain("Il y a aussi des gens qui partent");
+    expect(res.targetText).not.toContain("Plus tôt, nous avons échangé");
+    expect(res.targetText).not.toContain("Il y a un autre point à ajouter");
+    expect(res.targetText).not.toContain("Par conséquent, les gens doivent");
+    expect(res.targetText.startsWith("La question de la mort est de la même nature")).toBe(true);
+    expect(res.targetText.endsWith("la souveraineté et des arrangements de Dieu.")).toBe(true);
+  });
+
+  it("recovers multi-paragraph …… quotes when AI returns a truncated 1-sentence fragment and skips inline book titles", async () => {
+    const rule = resolvePunctuationRule("法语");
+    const row = (
+      await makeSynthetic3ColDocx([
+        {
+          c0: [{ text: "测试标题", bold: true, szHalfPt: 28 }],
+          c1: [{ text: "Test Title", bold: true, szHalfPt: 28 }],
+          c2: [{ text: "Titre test", bold: true, szHalfPt: 28 }],
+        },
+        {
+          c0: [
+            { text: "我想到", szHalfPt: 24 },
+            { text: "《你到底是忠于谁的人呢？》", color: "0000FF", bold: true, szHalfPt: 24 },
+            { text: "里神的话：", szHalfPt: 24 },
+            {
+              text: "“现在在你们每个人面前放一些钱财，让你们自由选择，那你们多数人都会选择钱财而放弃真理。家庭与神、富足与贫穷的斗争中你们选择了什么，想必你们不会不知道吧！多年的心血换来的竟会是你们对我的放弃，而我对你们的期望却是与日俱增。若是让你们重新选择一次，你们又会是怎样的态度呢？此时，你们正在选择什么呢？……我也希望将你们的过去都一一忘掉，更希望看到你们今天的选择。因此，我还是劳驾你们再选择一次，看看你们到底是忠于谁的人呢？”",
+              color: "0000FF",
+              bold: true,
+              szHalfPt: 24,
+            },
+            { text: "《话・卷一　神的显现与作工・你到底是忠于谁的人呢？》", color: "0000FF", szHalfPt: 21 },
+          ],
+          c1: [
+            { text: "I recalled ", szHalfPt: 24 },
+            { text: "“To Whom Exactly Are You Loyal?”", color: "0000FF", bold: true, szHalfPt: 24 },
+            { text: " where God says: ", szHalfPt: 24 },
+            {
+              text: "“Were some money placed before each of you right now for you to choose freely, most of you would choose money and forsake the truth. Between family and God, riches and poverty, surely you are not ignorant of what you chose! Years of painstaking effort have been met with your abandonment of Me, whereas My expectations for you grow with each passing day. If you were allowed to choose once again, what would your attitude be? Right now, what are you choosing? … I, too, hope to forget everything in your past, and hope even more to see your choice today. Therefore, I must trouble you to choose once more: Let us see who it really is that you are loyal to.”",
+              color: "0000FF",
+              bold: true,
+              szHalfPt: 24,
+            },
+            { text: " (The Word, Vol. 1. The Appearance and Work of God. To Whom Exactly Are You Loyal?)", color: "0000FF", szHalfPt: 21 },
+          ],
+          c2: [{ text: "Ancien texte", szHalfPt: 24 }],
+        },
+      ])
+    ).rows;
+
+    const collected = collectQuotedPassagesFromDocxRows(row);
+    expect(collected).toHaveLength(1);
+    expect(collected[0].citationHint).toContain("你到底是忠于谁的人呢？");
+
+    // Split Part 1 across 2 paragraphs (80% in Para A, 20% + unquoted trailing sentence in Para B) + Part 2 in Para D with "I also hope" wording
+    const paras: ArticleParagraph[] = [
+      {
+        chinese:
+          "现在在你们每个人面前放一些钱财，让你们自由选择，那你们多数人都会选择钱财而放弃真理。家庭与神、富足与贫穷的斗争中你们选择了什么，想必你们不会不知道吧！多年的心血换来的竟会是你们对我的放弃，而我对你们的期望却是与日俱增。",
+        english:
+          "Were some money placed before each of you right now for you to choose freely, most of you would choose money and forsake the truth. Between family and God, riches and poverty, surely you are not ignorant of what you chose! Years of painstaking effort have been met with your abandonment of Me, whereas My expectations for you grow with each passing day.",
+        target:
+          "Si on plaçait maintenant de l’argent devant chacun de vous pour choisir librement, la plupart d’entre vous choisiraient l’argent et abandonneraient la vérité. Entre la famille et Dieu, la richesse et la pauvreté, vous n’ignorez sûrement pas ce que vous avez choisi ! Des années d’efforts minutieux ont été récompensées par votre abandon de Moi, tandis que Mes attentes envers vous grandissent chaque jour.",
+      },
+      {
+        chinese: "若是让你们重新选择一次，你们又会是怎样的态度呢？此时，你们正在选择什么呢？这是紧跟在后面但未引用的一句神的话。",
+        english: "If you were allowed to choose once again, what would your attitude be? Right now, what are you choosing? This is an unquoted trailing sentence.",
+        target: "Si on vous permettait de choisir à nouveau, quelle serait votre attitude ? En ce moment, que choisissez-vous ? Ceci est une phrase finale non citée.",
+      },
+      {
+        chinese: "中间完全未引用的过渡段。",
+        english: "Completely unquoted middle paragraph.",
+        target: "Paragraphe intermédiaire entièrement non cité.",
+      },
+      {
+        chinese: "前面未引用的句子。我也希望将你们的过去都一一忘掉，更希望看到你们今天的选择。因此，我还是劳驾你们再选择一次，看看你们到底是忠于谁的人呢？后面未引用的句子。",
+        english:
+          "Preceding unquoted sentence. I also hope to forget every part of your past, and hope even more to see your choice today. Therefore, I must trouble you to choose once more: Let us see who it really is that you are loyal to. Trailing unquoted sentence.",
+        target:
+          "Phrase précédente non citée. J’espère également oublier chaque partie de votre passé et j’espère encore plus voir votre choix aujourd’hui. Par conséquent, Je dois vous demander de prendre la peine de choisir une nouvelle fois : envers qui, exactement, êtes-vous loyaux ? Phrase finale non citée.",
+      },
+    ];
+
+    const catalog: LanguageCatalog = {
+      langName: "法语",
+      rule,
+      godSaysText: "Dieu Tout-Puissant dit :",
+      commonFixedTerms: new Map(),
+      citations: [],
+      hymns: [],
+      bibleEntries: [],
+      idioms: [],
+      lordsPrayer: [],
+      rosterEntries: [],
+      articles: [
+        {
+          zhTitle: "你到底是忠于谁的人呢？",
+          enTitle: "To Whom Exactly Are You Loyal?",
+          targetTitle: "À qui es-tu loyal, exactement ?",
+          docUrl: "u_loyal",
+          zhSubtitleCite: "——《话・卷一　神的显现与作工・你到底是忠于谁的人呢？》",
+          zhBracketCite: "《话・卷一　神的显现与作工・你到底是忠于谁的人呢？》",
+          targetCite: "– La Parole, vol. 1 : L’apparition et l’œuvre de Dieu, À qui es-tu loyal, exactement ?",
+          targetBracketCite: "(La Parole, vol. 1 : L’apparition et l’œuvre de Dieu, À qui es-tu loyal, exactement ?).",
+        },
+      ],
+      articleDocsCache: new Map([["u_loyal", paras]]),
+    };
+
+    // Simulate bad Gemini flash-lite response returning only a 60-char fragment for a 430-char part
+    await precomputeAiExcerptsIntoCatalog(collected, catalog, rule, {
+      enabled: true,
+      hasKeys: true,
+      model: "gemini-3.5-flash-lite",
+      runner: async <T>() =>
+        ({
+          items: [
+            { id: "q_1", segments: ["En ce moment, que choisissez-vous ?"] },
+            { id: "q_2", segments: ["envers qui, exactement, êtes-vous loyaux ?"] },
+          ],
+        }) as unknown as T,
+    });
+
+    const hit = lookupGodWordsInCatalog(collected[0].zh, collected[0].en, catalog, rule, [], collected[0].citationHint);
+    expect(hit.found).toBe(true);
+    expect(hit.targetText).toContain("Si on plaçait maintenant de l’argent");
+    expect(hit.targetText).toContain("En ce moment, que choisissez-vous ? […] J’espère également oublier");
+    expect(hit.targetText).not.toContain("non citée");
+  });
+
+  it("auto-upgrades legacy v0.0.1 French cloud punctuation config, preserves spaces around straight inner quotes, and parses 4-col indexed manuscripts", () => {
+    const legacyRuleRows = [
+      [
+        "语系", "识别别名", "左双引号", "右双引号", "内层左单引号", "内层右单引号",
+        "三级引号左", "三级引号右", "撇号", "剧本省略号", "逗号在引号内", "句号位置",
+        "句号+引号位置", "问号、感叹号+引号句号位置", "圣经摘自句点", "仅单排通用摘自", "句末句号(无填无)",
+      ],
+      [
+        "法语", "法语、法文", "« ", " »", '"', '"',
+        "‘", "’", "'", "[…]", "否", "引号外",
+        "", "", "同英文", "否", ".",
+      ],
+    ];
+    const parsedCloud = parseCloudConfigSheets(
+      new Map([[CONFIG_TEMPLATE_SHEET_NAMES.rules, legacyRuleRows.map((r) => r.map((text) => ({ text })))]]),
+    );
+    const frRule = resolvePunctuationRule("法语", parsedCloud.rules);
+    expect(frRule.singleOpen).toBe("“");
+    expect(frRule.singleClose).toBe("”");
+    expect(frRule.apostrophe).toBe("’");
+    expect(frRule.periodMode).toBe("sentence_inside_phrase_outside");
+
+    const xml4Col =
+      `<w:document><w:body><w:tbl>` +
+      `<w:tr><w:tc><w:p><w:r><w:t>序号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>中文</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>英文</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>法文</w:t></w:r></w:p></w:tc></w:tr>` +
+      `<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>在人看，“真可怜！”但在神看你的“去”是好事。</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>To people, “How pitiful!” Yet to God your “departure” is good.</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>L'homme dit : "Comme c'est pitoyable !" Mais pour Dieu ton "départ" est bon.</w:t></w:r></w:p></w:tc></w:tr>` +
+      `</w:tbl></w:body></w:document>`;
+    const paras = parseDocxDocumentXml(xml4Col, 1, 2, 3);
+    expect(paras).toHaveLength(1);
+    expect(paras[0].chinese).toContain("在人看");
+    expect(paras[0].target).toContain("pitoyable");
   });
 });
 

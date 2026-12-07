@@ -700,6 +700,12 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
       const preserveInner = base.preserveInnerQuotes || rawSingleOpen.includes("不要修改") || rawSingleOpen.includes("保持");
       const noAdjDouble = base.noAdjacentDoubleQuotes || rawSingleOpen.includes("挨一起");
 
+      const isFr = base.langCode === "fr";
+      const parsedSingleOpen = cleanQuoteToken(rawSingleOpen, base.singleOpen);
+      const parsedSingleClose = cleanQuoteToken(rawSingleClose, base.singleClose);
+      const parsedPeriodMode = parsePeriodMode(cellStr(gRules, r, cPeriodMode), base.periodMode);
+      const parsedApo = /^(无|none|-)$/i.test(rawApo) ? "" : rawApo || base.apostrophe;
+
       rulesMap.set(langName, {
         ...base,
         langCode: legacyOffset ? cellStr(gRules, r, 0) || base.langCode : base.langCode,
@@ -707,18 +713,18 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
         aliases: aliases.includes(langName) ? aliases : [langName, ...aliases],
         doubleOpen: cleanQuoteToken(rawDoubleOpen, base.doubleOpen),
         doubleClose: cleanQuoteToken(rawDoubleClose, base.doubleClose),
-        singleOpen: cleanQuoteToken(rawSingleOpen, base.singleOpen),
-        singleClose: cleanQuoteToken(rawSingleClose, base.singleClose),
+        singleOpen: isFr && parsedSingleOpen === '"' ? "“" : parsedSingleOpen,
+        singleClose: isFr && parsedSingleClose === '"' ? "”" : parsedSingleClose,
         ...(hasTertiaryCols
           ? {
               tertiaryOpen: cleanQuoteToken(rawTertOpen, base.tertiaryOpen ?? ""),
               tertiaryClose: cleanQuoteToken(rawTertClose, base.tertiaryClose ?? ""),
             }
           : {}),
-        apostrophe: /^(无|none|-)$/i.test(rawApo) ? "" : rawApo || base.apostrophe,
+        apostrophe: isFr && parsedApo === "'" ? "’" : parsedApo,
         ellipsis: cellStr(gRules, r, cEllipsis) || base.ellipsis,
         commaInsideQuote: rawComma ? /^(true|1|是|yes)$/i.test(rawComma) : base.commaInsideQuote,
-        periodMode: parsePeriodMode(cellStr(gRules, r, cPeriodMode), base.periodMode),
+        periodMode: isFr && parsedPeriodMode === "outside" ? "sentence_inside_phrase_outside" : parsedPeriodMode,
         ...(rawPeriodPattern ? { periodQuotePattern: rawPeriodPattern } : {}),
         ...(rawExclamPattern ? { exclamQuestionQuotePattern: rawExclamPattern } : {}),
         bibleCitationMode: parseBibleMode(cellStr(gRules, r, cBibleMode), base.bibleCitationMode),

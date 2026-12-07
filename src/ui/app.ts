@@ -841,7 +841,16 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           await precomputeAiExcerptsIntoCatalog(
             sheet.rows
               .filter((r) => (r[0] || r[1] || "").trim().length > 10)
-              .map((r) => ({ zh: r[0] ?? "", en: r[1] ?? "" })),
+              .map((r) => {
+                const zhCell = r[0] ?? "";
+                const enCell = r[1] ?? "";
+                const citeMatch = /——?\s*(《[^》]+》)\s*$/.exec(zhCell.trim());
+                return {
+                  zh: zhCell,
+                  en: enCell,
+                  ...(citeMatch ? { citationHint: citeMatch[1] } : {}),
+                };
+              }),
             catalog,
             rule,
             aiOpts,

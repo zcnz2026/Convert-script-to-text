@@ -455,13 +455,30 @@ export function applyLanguageSpecialCleanup(
   if (code === "ro") {
     out = out.replace(/ş/g, "ș").replace(/ţ/g, "ț").replace(/Ş/g, "Ș").replace(/Ţ/g, "Ț");
   } else if (code === "fr") {
-    out = out
+    let inStraightQuote = false;
+    let cleanedStraight = "";
+    for (let i = 0; i < out.length; i += 1) {
+      const ch = out[i];
+      if (ch === '"') {
+        if (!inStraightQuote) {
+          inStraightQuote = true;
+          cleanedStraight += '"';
+          while (i + 1 < out.length && out[i + 1] === " ") i += 1;
+        } else {
+          cleanedStraight = cleanedStraight.replace(/ +$/, "");
+          inStraightQuote = false;
+          cleanedStraight += '"';
+        }
+      } else {
+        cleanedStraight += ch;
+      }
+    }
+    out = (inStraightQuote ? out : cleanedStraight)
       .replace(/\b(coeur)(s)?\b/gi, (_m, w: string, s: string | undefined) => `${matchCaseLigature(w, "cœur")}${s ?? ""}`)
       .replace(/\b(soeur)(s)?\b/gi, (_m, w: string, s: string | undefined) => `${matchCaseLigature(w, "sœur")}${s ?? ""}`)
       .replace(/\b(boeuf)(s)?\b/gi, (_m, w: string, s: string | undefined) => `${matchCaseLigature(w, "bœuf")}${s ?? ""}`)
       .replace(/\bTout Puissant\b/g, "Tout-Puissant")
       .replace(/([\p{L}])'([\p{L}])/gu, "$1’$2")
-      .replace(/"\s+([^"\n]+?)\s+"/g, '"$1"')
       .replace(/“\s+([^“”\n]+?)\s+”/g, "“$1”");
   } else if (code === "ar") {
     // Ensure standard space after colon before opening quote in Arabic prose

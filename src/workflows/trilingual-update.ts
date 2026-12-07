@@ -1754,7 +1754,9 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
         Boolean(citeRaw) &&
         !/《话|The Word,\s*Vol/i.test(citeRaw) &&
         /\d+\s*[:：]\s*\d+/.test(citeRaw);
-      const isInlineBookTitle = Boolean(seg.prefixZh?.includes("《") && !citeRaw);
+      const isInlineBookTitle = Boolean(
+        (seg.prefixZh?.includes("《") || /^《[^》]+》$/.test((seg.bodyZh || seg.zhText || "").trim())) && !citeRaw,
+      );
 
       let updatedBody = "";
       let updatedInlineCite = "";

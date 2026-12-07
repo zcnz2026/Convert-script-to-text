@@ -934,6 +934,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 catalog,
                 rule,
                 specialProfiles,
+                rawCiteCandidate || undefined,
               );
               if (libRes.found) {
                 godBodyText = stripLeadingPrefixAndQuotes(libRes.targetText);
@@ -1101,7 +1102,11 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
       let comment: string | undefined;
 
       if (catalog) {
-        const libRes = lookupGodWordsInCatalog(zh, en, catalog, rule, specialProfiles);
+        const nextCiteHint =
+          nextRow && classifyDocxRow(nextRow) === "citation"
+            ? `${nextRow.cells[0]?.text ?? ""} ${nextRow.cells[1]?.text ?? ""}`.trim() || undefined
+            : undefined;
+        const libRes = lookupGodWordsInCatalog(zh, en, catalog, rule, specialProfiles, nextCiteHint);
         if (libRes.found && !libRes.isTruncatedOrModified) {
           finalTarget = libRes.targetText;
           note = libRes.note;

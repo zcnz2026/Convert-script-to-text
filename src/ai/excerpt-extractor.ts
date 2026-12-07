@@ -9,13 +9,14 @@ import {
 import { stripOuterDoubleQuotes } from "../engine/punctuation";
 import {
   detectSilentInternalOmission,
-  locateParagraphInManuscript,
+  findArticleInCatalog,
+  matchBestParagraphSpan,
   normMatchKey,
 } from "../engine/text-matcher";
 import { hostBridge } from "../platform/bridge";
 import { diagLog } from "../platform/diag-log";
 import type { GeminiModelId, KeyRotationStrategy } from "../types/config";
-import type { PunctuationRule, ScriptRow } from "../types/domain";
+import type { PunctuationRule } from "../types/domain";
 import type { WorkflowRunResult } from "../workflows/types";
 
 export const SUPPORTED_GEMINI_MODELS: Array<{
@@ -110,97 +111,6 @@ interface SilentOmissionGroup {
   part2KeyEn: string;
   fullTarget: string;
   omittedSourceHint: string;
-}
-
-function makeDummyRow(chinese: string, english: string): ScriptRow {
-  return {
-    rowIndex: 0,
-    rawCells: [],
-    line: "1",
-    inTime: "",
-    outTime: "",
-    character: "",
-    chinese,
-    english,
-    targetLanguage: "",
-    note: "",
-    remark: "",
-    sendRemark: "",
-    filterCategory: "",
-    needExtract: "",
-  };
-}
-
-function findContainingParagraph(
-  paras: ArticleParagraph[],
-  searchZh: string,
-  searchEn: string,
-): ArticleParagraph | null {
-  const kZh = normMatchKey(searchZh);
-  const kEn = normMatchKey(searchEn);
-  const probesZh = [
-    kZh.slice(0, 16),
-    kZh.length > 32 ? kZh.slice(Math.floor(kZh.length / 2) - 8, Math.floor(kZh.length / 2) + 8) : "",
-    kZh.length > 20 ? kZh.slice(-16) : "",
-  ].filter((p) => p.length >= 5);
-  const probesEn = [
-    kEn.slice(0, 24),
-    kEn.length > 48 ? kEn.slice(Math.floor(kEn.length / 2) - 12, Math.floor(kEn.length / 2) + 12) : "",
-    kEn.length > 30 ? kEn.slice(-24) : "",
-  ].filter((p) => p.length >= 10);
-
-  // Prefer single paragraph containing BOTH head and tail probes
-  for (const p of paras) {
-    const pZh = normMatchKey(p.chinese);
-    const pEn = normMatchKey(p.english);
-    if (probesZh.length >= 2 && probesZh.every((pr) => pZh.includes(pr))) return p;
-    if (probesEn.length >= 2 && probesEn.every((pr) => pEn.includes(pr))) return p;
-  }
-
-  // Handle quotes spanning 2–3 consecutive paragraphs in the single-article manuscript (e.g. split around "(No.)" or speaker pause)
-  if (probesZh.length >= 2 || probesEn.length >= 2) {
-    const headZh = probesZh[0] ?? "";
-    const tailZh = probesZh[probesZh.length - 1] ?? "";
-    const headEn = probesEn[0] ?? "";
-    const tailEn = probesEn[probesEn.length - 1] ?? "";
-    for (let k = 0; k < paras.length - 1; k += 1) {
-      const pZh = normMatchKey(paras[k].chinese);
-      const pEn = normMatchKey(paras[k].english);
-      const headHit = (headZh.length >= 5 && pZh.includes(headZh)) || (headEn.length >= 10 && pEn.includes(headEn));
-      if (!headHit) continue;
-      for (let endK = k + 1; endK <= Math.min(paras.length - 1, k + 2); endK += 1) {
-        const endZh = normMatchKey(paras[endK].chinese);
-        const endEn = normMatchKey(paras[endK].english);
-        const tailHit = (tailZh.length >= 5 && endZh.includes(tailZh)) || (tailEn.length >= 10 && endEn.includes(tailEn));
-        if (tailHit) {
-          const slice = paras.slice(k, endK + 1);
-          return {
-            chinese: slice.map((x) => x.chinese.trim()).filter(Boolean).join(""),
-            english: slice.map((x) => x.english.trim()).filter(Boolean).join(" "),
-            target: slice.map((x) => x.target.trim()).filter(Boolean).join(" "),
-          };
-        }
-      }
-    }
-  }
-
-  const loc = locateParagraphInManuscript(paras, [makeDummyRow(searchZh, searchEn)]);
-  if (loc?.fullParagraphTarget) {
-    return {
-      chinese: "",
-      english: loc.fullParagraphEn,
-      target: loc.fullParagraphTarget,
-    };
-  }
-
-  for (const p of paras) {
-    const pZh = normMatchKey(p.chinese);
-    const pEn = normMatchKey(p.english);
-    if (probesZh.some((pr) => pZh.includes(pr)) || probesEn.some((pr) => pEn.includes(pr))) {
-      return p;
-    }
-  }
-  return null;
 }
 
 /**
@@ -307,21 +217,37 @@ export function snapSegmentToVerbatimSource(
   return sliced;
 }
 
-export function collectQuotedPassagesFromDocxRows(rows: DocxTableRow[]): Array<{ zh: string; en: string }> {
-  const out: Array<{ zh: string; en: string }> = [];
-  for (const row of rows) {
+export function collectQuotedPassagesFromDocxRows(
+  rows: DocxTableRow[],
+): Array<{ zh: string; en: string; citationHint?: string }> {
+  const out: Array<{ zh: string; en: string; citationHint?: string }> = [];
+  for (let ri = 0; ri < rows.length; ri += 1) {
+    const row = rows[ri];
     const sem = classifyDocxRow(row);
     if (sem === "mixed_god_words") {
       const segs = extractStyledSegmentsFromRow(row);
       for (const s of segs) {
         if (s.kind === "god_words_block" && (s.bodyZh || s.bodyEn)) {
-          out.push({ zh: s.bodyZh || "", en: s.bodyEn || "" });
+          // Skip inline book/article titles like `《你到底是忠于谁的人呢？》` (no inline citation) — they are title lookups, not body excerpts!
+          const isInlineBookTitle =
+            (s.prefixZh?.includes("《") || /^《[^》]+》$/.test((s.bodyZh || s.zhText || "").trim())) &&
+            !s.citationZh &&
+            !s.citationEn;
+          if (isInlineBookTitle) continue;
+          const citeHint = (s.citationZh || s.citationEn || "").trim() || undefined;
+          out.push({ zh: s.bodyZh || "", en: s.bodyEn || "", ...(citeHint ? { citationHint: citeHint } : {}) });
         }
       }
     } else if (sem === "god_words") {
       const zh = row.cells[0]?.text ?? "";
       const en = row.cells[1]?.text ?? "";
-      if (zh || en) out.push({ zh, en });
+      const nextRow = ri + 1 < rows.length ? rows[ri + 1] : undefined;
+      const nextSem = nextRow ? classifyDocxRow(nextRow) : "dialogue";
+      const citeHint =
+        nextSem === "citation"
+          ? `${nextRow?.cells[0]?.text ?? ""} ${nextRow?.cells[1]?.text ?? ""}`.trim() || undefined
+          : undefined;
+      if (zh || en) out.push({ zh, en, ...(citeHint ? { citationHint: citeHint } : {}) });
     } else if (sem === "hymn_lyrics") {
       const zh = (row.cells[0]?.text ?? "").trim().replace(/^(?:\d+[\s\u3000]+|伴唱[：:]\s*)/, "");
       const en = (row.cells[1]?.text ?? "").trim().replace(/^(?:\d+\s+|Chorus:\s*)/i, "");
@@ -331,8 +257,36 @@ export function collectQuotedPassagesFromDocxRows(rows: DocxTableRow[]): Array<{
   return out;
 }
 
+export function isPlausibleExcerptLength(
+  targetText: string,
+  quotedZh: string,
+  quotedEn: string,
+  langCode: string,
+): boolean {
+  const tgtLen = (targetText || "").trim().length;
+  if (tgtLen < 4) return false;
+  const qEnLen = stripOuterDoubleQuotes(quotedEn || "").trim().length;
+  const qZhLen = normMatchKey(stripOuterDoubleQuotes(quotedZh || ""));
+  const isCompactScript = /^(?:zh|ja|ko|th|my|km|lo)/i.test(langCode);
+
+  if (qEnLen >= 40 && !isCompactScript) {
+    const minEnRatio = qEnLen >= 80 ? 0.68 : 0.5;
+    if (tgtLen < qEnLen * minEnRatio || tgtLen > qEnLen * 2.45) {
+      return false;
+    }
+  }
+  if (qZhLen.length >= 16) {
+    const minFactor = isCompactScript ? 0.5 : 1.05;
+    const maxFactor = isCompactScript ? 3.2 : 9.0;
+    if (tgtLen < qZhLen.length * minFactor || tgtLen > qZhLen.length * maxFactor) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function precomputeAiExcerptsIntoCatalog(
-  quotes: Array<{ zh: string; en: string }>,
+  quotes: Array<{ zh: string; en: string; citationHint?: string }>,
   catalog: LanguageCatalog | undefined,
   rule: PunctuationRule,
   opts: {
@@ -359,11 +313,6 @@ export async function precomputeAiExcerptsIntoCatalog(
     english: b.english,
     target: b.targetText,
   }));
-  const allDocSets: ArticleParagraph[][] = [
-    ...catalog.articleDocsCache.values(),
-    ...(catalog.fellowshipDocsCache ? [...catalog.fellowshipDocsCache.values()] : []),
-    ...(bibleAsParas.length > 0 ? [bibleAsParas] : []),
-  ];
 
   const pending: PendingExcerptItem[] = [];
   const silentGroups: SilentOmissionGroup[] = [];
@@ -385,11 +334,38 @@ export async function precomputeAiExcerptsIntoCatalog(
     if (catalog.aiVerifiedExcerpts.has(keyZh) || (keyEn && catalog.aiVerifiedExcerpts.has(keyEn))) continue;
     seenKeys.add(dedupeKey);
 
-    let matchedPara: ArticleParagraph | null = null;
-    for (const paras of allDocSets) {
-      matchedPara = findContainingParagraph(paras, searchZh, searchEn);
-      if (matchedPara) break;
-    }
+    const findBestParaForQuote = (qZh: string, qEn: string, citeHint?: string): ArticleParagraph | null => {
+      const hintedEntry = citeHint ? findArticleInCatalog(catalog.articles, citeHint) : null;
+      const hintedUrls = new Set<string>(
+        hintedEntry ? [hintedEntry.docUrl, ...(hintedEntry.childDocUrls ?? [])].filter(Boolean) : [],
+      );
+      const hintedSets: ArticleParagraph[][] = [];
+      const restSets: ArticleParagraph[][] = [];
+      for (const [u, paras] of catalog.articleDocsCache.entries()) {
+        if (hintedUrls.has(u)) hintedSets.push(paras);
+        else restSets.push(paras);
+      }
+      if (catalog.fellowshipDocsCache) restSets.push(...catalog.fellowshipDocsCache.values());
+      if (bibleAsParas.length > 0) restSets.push(bibleAsParas);
+
+      const pickTop = (sets: ArticleParagraph[][]): ArticleParagraph | null => {
+        let bestCov = -1;
+        let bestP: ArticleParagraph | null = null;
+        for (const paras of sets) {
+          const hit = matchBestParagraphSpan(paras, qZh, qEn);
+          if (hit && hit.paragraph.target.trim() && hit.coverage > bestCov) {
+            bestCov = hit.coverage;
+            bestP = hit.paragraph;
+            if (bestCov >= 0.999) break;
+          }
+        }
+        return bestP;
+      };
+
+      return pickTop(hintedSets) ?? pickTop(restSets);
+    };
+
+    const matchedPara = findBestParaForQuote(searchZh, searchEn, quotes[i].citationHint);
     if (!matchedPara || !matchedPara.target.trim()) continue;
 
     const fullKeyZh = normMatchKey(matchedPara.chinese);
@@ -423,12 +399,11 @@ export async function precomputeAiExcerptsIntoCatalog(
           const pkEn = normMatchKey(pEn);
           if (!pkZh || seenKeys.has(pkZh)) continue;
           seenKeys.add(pkZh);
-          let subPara: ArticleParagraph | null = null;
-          for (const paras of allDocSets) {
-            subPara = findContainingParagraph(paras, pZh, pEn);
-            if (subPara) break;
-          }
+          const subPara = findBestParaForQuote(pZh, pEn, quotes[i].citationHint);
           if (subPara && subPara.target.trim()) {
+            const subFullKeyZh = normMatchKey(subPara.chinese);
+            // If this sub-part already equals 100% of its matched paragraph(s) in Chinese, skip AI so a 3,000-char part is never truncated by LLM output limits!
+            if (pkZh && subFullKeyZh && pkZh === subFullKeyZh) continue;
             pending.push({
               id: `q_${pending.length + 1}`,
               keyZh: pkZh,
@@ -620,6 +595,13 @@ export async function precomputeAiExcerptsIntoCatalog(
             ? ""
             : " ";
         const joinedTarget = snappedSegs.join(joiner).trim();
+        if (!isPlausibleExcerptLength(joinedTarget, item.quotedChinese, item.quotedEnglish, rule.langCode)) {
+          diagLog.warn(
+            "Gemini AI 校验",
+            `片段 ${item.id} 长度比例异常 (译文 ${joinedTarget.length} 字符 vs 英文 ${item.quotedEnglish.length} 字符)，已自动回退本地精准截取`,
+          );
+          continue;
+        }
         const entryVal = {
           targetText: joinedTarget,
           hasEllipsisOrMod: Boolean(item.hasEllipsis || aiHit.hasSubjectModification || snappedSegs.length > 1),

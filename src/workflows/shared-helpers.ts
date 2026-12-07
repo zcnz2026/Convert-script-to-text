@@ -32,6 +32,7 @@ import {
   findBibleVerse,
   findHymnMatch,
   locateParagraphInManuscript,
+  matchBestParagraphSpan,
   normMatchKey,
 } from "../engine/text-matcher";
 import type { PunctuationRule, ScriptRow } from "../types/domain";
@@ -543,65 +544,8 @@ function threePointProbeParagraphs(
   searchZh: string,
   searchEn: string,
 ): ArticleParagraph | null {
-  const kZh = normMatchKey(searchZh);
-  const kEn = normMatchKey(searchEn);
-
-  const probesZh = [
-    kZh.slice(0, 16),
-    kZh.length > 32 ? kZh.slice(Math.floor(kZh.length / 2) - 8, Math.floor(kZh.length / 2) + 8) : "",
-    kZh.length > 20 ? kZh.slice(-16) : "",
-  ].filter((p) => p.length >= 6);
-
-  const probesEn = [
-    kEn.slice(0, 24),
-    kEn.length > 48 ? kEn.slice(Math.floor(kEn.length / 2) - 12, Math.floor(kEn.length / 2) + 12) : "",
-    kEn.length > 30 ? kEn.slice(-24) : "",
-  ].filter((p) => p.length >= 10);
-
-  // 1. Prefer single paragraph containing BOTH head and tail probes
-  for (const p of paragraphs) {
-    const pZh = normMatchKey(p.chinese);
-    const pEn = normMatchKey(p.english);
-    if (probesZh.length >= 2 && probesZh.every((pr) => pZh.includes(pr))) return p;
-    if (probesEn.length >= 2 && probesEn.every((pr) => pEn.includes(pr))) return p;
-  }
-
-  // 2. Multi-paragraph span (2–3 consecutive rows in single-article .docx, e.g. split around "(Oui.)")
-  if (probesZh.length >= 2 || probesEn.length >= 2) {
-    const headZh = probesZh[0] ?? "";
-    const tailZh = probesZh[probesZh.length - 1] ?? "";
-    const headEn = probesEn[0] ?? "";
-    const tailEn = probesEn[probesEn.length - 1] ?? "";
-    for (let k = 0; k < paragraphs.length - 1; k += 1) {
-      const pZh = normMatchKey(paragraphs[k].chinese);
-      const pEn = normMatchKey(paragraphs[k].english);
-      const headHit = (headZh.length >= 6 && pZh.includes(headZh)) || (headEn.length >= 10 && pEn.includes(headEn));
-      if (!headHit) continue;
-      for (let endK = k + 1; endK <= Math.min(paragraphs.length - 1, k + 2); endK += 1) {
-        const endZh = normMatchKey(paragraphs[endK].chinese);
-        const endEn = normMatchKey(paragraphs[endK].english);
-        const tailHit = (tailZh.length >= 6 && endZh.includes(tailZh)) || (tailEn.length >= 10 && endEn.includes(tailEn));
-        if (tailHit) {
-          const slice = paragraphs.slice(k, endK + 1);
-          return {
-            chinese: slice.map((x) => x.chinese.trim()).filter(Boolean).join(""),
-            english: slice.map((x) => x.english.trim()).filter(Boolean).join(" "),
-            target: slice.map((x) => x.target.trim()).filter(Boolean).join(" "),
-          };
-        }
-      }
-    }
-  }
-
-  // 3. Any single probe fallback
-  for (const p of paragraphs) {
-    const pZh = normMatchKey(p.chinese);
-    const pEn = normMatchKey(p.english);
-    if (probesZh.some((pr) => pZh.includes(pr)) || probesEn.some((pr) => pEn.includes(pr))) {
-      return p;
-    }
-  }
-  return null;
+  const hit = matchBestParagraphSpan(paragraphs, searchZh, searchEn);
+  return hit ? hit.paragraph : null;
 }
 
 function cropTargetToQuoteBoundaries(
@@ -616,20 +560,88 @@ function cropTargetToQuoteBoundaries(
   const normDocZh = normMatchKey(searchZh);
   const normLibZh = normMatchKey(fullZh);
 
+  let workingZh = fullZh.replace(/\[[a-z]\]/g, "").replace(/\s+/g, " ").trim();
   let workingEn = fullEn.replace(/\[[a-z]\]/g, "").replace(/\s+/g, " ").trim();
   let workingTgt = fullTarget.replace(/\[[a-z]\]/g, "").replace(/\s+/g, " ").trim();
 
-  // Step A: Sentence-window slicing when paragraph contains multiple sentences and quote only cites a contiguous subset
+  // Fast Path 0: If Chinese already spans the entire matched paragraph from opening clause to closing clause
+  // (zero head/tail sentences omitted in Chinese!), do NOT crop — avoids false cropping when old draft English length differs slightly from revised English!
+  if (
+    normDocZh.length >= 12 &&
+    normLibZh.length > 0 &&
+    (normDocZh === normLibZh ||
+      (normLibZh.startsWith(normDocZh.slice(0, Math.min(10, normDocZh.length))) &&
+        normLibZh.endsWith(normDocZh.slice(-Math.min(10, normDocZh.length))) &&
+        Math.abs(normLibZh.length - normDocZh.length) <= Math.max(6, Math.round(normDocZh.length * 0.08))))
+  ) {
+    return workingTgt;
+  }
+
+  // Step A: Bilingual sentence-window slicing (supports 3-column ZH+EN+Target AND 2-column ZH+Target, plus revised draft wording!)
   const splitSents = (s: string) =>
     s
       .split(/(?<=[.!?。！？][”"»“'’）)]?)\s+(?=[“"«„(（\p{Lu}\u4e00-\u9fa5])/u)
       .map((x) => x.trim())
       .filter(Boolean);
+  const splitZhSents = (s: string) =>
+    s
+      .split(/(?<=[。！？!?][”"»“'’）)]?)\s*/u)
+      .map((x) => x.trim())
+      .filter(Boolean);
 
-  if (normDocEn.length >= 16 && normLibEn.length > normDocEn.length) {
-    const enSents = splitSents(workingEn);
-    const tgtSents = splitSents(workingTgt);
-    if (enSents.length >= 2 && tgtSents.length >= 2) {
+  const tgtSents = splitSents(workingTgt);
+  const enSents = workingEn ? splitSents(workingEn) : [];
+  const zhSents = workingZh ? splitZhSents(workingZh) : [];
+  const qEnSents = searchEn ? splitSents(stripOuterDoubleQuotes(searchEn)) : [];
+  const qZhSents = searchZh ? splitZhSents(stripOuterDoubleQuotes(searchZh)) : [];
+
+  const mapRefWindowToTarget = (
+    refSents: string[],
+    rStart: number,
+    rEnd: number,
+  ): { tStart: number; tEnd: number } => {
+    const mapOne = (rIdx: number, isEnd: boolean): number => {
+      if (rIdx === 0 && !isEnd) return 0;
+      if (rIdx >= refSents.length - 1 && isEnd) return tgtSents.length - 1;
+      if (refSents.length === tgtSents.length) return rIdx;
+      const totalRef = Math.max(1, refSents.reduce((acc, s) => acc + s.length, 0));
+      const totalTgt = Math.max(1, tgtSents.reduce((acc, s) => acc + s.length, 0));
+      const refChars = refSents.slice(0, isEnd ? rIdx + 1 : rIdx).reduce((acc, s) => acc + s.length, 0);
+      const targetRatio = refChars / totalRef;
+      const refPunct = /[?？][”"»“'’）)]?$/.test(refSents[rIdx] ?? "")
+        ? "?"
+        : /[!！][”"»“'’）)]?$/.test(refSents[rIdx] ?? "")
+          ? "!"
+          : ".";
+      let bestT = 0;
+      let bestDist = Infinity;
+      let cumTgt = 0;
+      for (let ti = 0; ti < tgtSents.length; ti += 1) {
+        if (isEnd) cumTgt += tgtSents[ti].length;
+        const r = cumTgt / totalTgt;
+        const tgtPunct = /[?？][”"»“'’）)]?$/.test(tgtSents[ti])
+          ? "?"
+          : /[!！][”"»“'’）)]?$/.test(tgtSents[ti])
+            ? "!"
+            : ".";
+        const punctBonus = isEnd && tgtPunct === refPunct ? -0.018 : 0;
+        const dist = Math.abs(r - targetRatio) + punctBonus;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestT = ti;
+        }
+        if (!isEnd) cumTgt += tgtSents[ti].length;
+      }
+      return bestT;
+    };
+    const tS = mapOne(rStart, false);
+    const tE = Math.max(tS, mapOne(rEnd, true));
+    return { tStart: tS, tEnd: tE };
+  };
+
+  if (tgtSents.length >= 2) {
+    let slicedByEn = false;
+    if (enSents.length >= 2 && normDocEn.length >= 14 && normLibEn.length > normDocEn.length) {
       const headProbes = [
         normDocEn.slice(0, Math.min(24, normDocEn.length)),
         normDocEn.length >= 42 ? normDocEn.slice(18, 42) : "",
@@ -642,6 +654,7 @@ function cropTargetToQuoteBoundaries(
       ].filter((p) => p.length >= 8);
 
       let sStart = -1;
+      let sStartLiteral = false;
       for (const hp of headProbes) {
         for (let idx = 0; idx < enSents.length; idx += 1) {
           const curNormLen = normMatchKey(enSents[idx]).length;
@@ -649,12 +662,35 @@ function cropTargetToQuoteBoundaries(
           const pos = winHere.indexOf(hp);
           if (pos >= 0 && pos < Math.max(1, curNormLen)) {
             sStart = idx;
+            sStartLiteral = true;
             break;
           }
         }
         if (sStart >= 0) break;
       }
+
+      // Fuzzy sentence-similarity fallback for sStart when draft opening sentence was revised (e.g. "I, too, hope to forget..." vs "I also hope to forget...")
+      if (sStart < 0 && qEnSents.length > 0) {
+        const qHead1 = qEnSents[0];
+        const qHead2 = qEnSents.slice(0, 2).join(" ");
+        let bestIdx = -1;
+        let bestSim = 0;
+        for (let idx = 0; idx < enSents.length; idx += 1) {
+          const cand1 = enSents[idx];
+          const candPostColon = cand1.includes(":") ? cand1.slice(cand1.indexOf(":") + 1).trim() : cand1;
+          const cand2 = enSents.slice(idx, idx + 2).join(" ");
+          const s1 = Math.max(similarityScore(qHead1, cand1), similarityScore(qHead1, candPostColon));
+          const sim = qEnSents.length >= 2 ? Math.max(s1, s1 * 0.65 + similarityScore(qHead2, cand2) * 0.35) : s1;
+          if (sim > bestSim) {
+            bestSim = sim;
+            bestIdx = idx;
+          }
+        }
+        if (bestSim >= 0.36) sStart = bestIdx;
+      }
+
       let sEnd = -1;
+      let sEndLiteral = false;
       for (const tp of tailProbes) {
         for (let idx = enSents.length - 1; idx >= Math.max(0, sStart); idx -= 1) {
           const prevSentsNormLen = normMatchKey(enSents.slice(Math.max(0, idx - 2), idx).join(" ")).length;
@@ -662,89 +698,139 @@ function cropTargetToQuoteBoundaries(
           const lastPos = winHere.lastIndexOf(tp);
           if (lastPos >= 0 && lastPos + tp.length > prevSentsNormLen) {
             sEnd = idx;
+            sEndLiteral = true;
             break;
           }
         }
         if (sEnd >= 0) break;
       }
 
-      if (sStart < 0 && normDocZh.length >= 6 && normLibZh) {
-        const zhPos = normLibZh.indexOf(normDocZh.slice(0, 8));
-        if (zhPos >= 0 && zhPos <= 6) {
-          sStart = 0;
-        } else if (zhPos > 6) {
-          sStart = Math.min(enSents.length - 1, Math.max(0, Math.round((zhPos / normLibZh.length) * enSents.length)));
-        }
-      }
-      if (sEnd < 0 && normDocZh.length >= 6 && normLibZh) {
-        const tailZh6 = normDocZh.slice(-6);
-        const zhEndPos = normLibZh.lastIndexOf(tailZh6);
-        if (zhEndPos >= 0 && zhEndPos + tailZh6.length >= normLibZh.length - 6) {
-          sEnd = enSents.length - 1;
-        } else if (zhEndPos >= 0) {
-          const approxEndRatio = (zhEndPos + tailZh6.length) / normLibZh.length;
-          sEnd = Math.max(Math.max(0, sStart), Math.min(enSents.length - 1, Math.round(approxEndRatio * enSents.length) - 1));
-        }
-      }
-      if (sEnd < 0 && sStart >= 0 && normDocEn.length >= 30) {
-        const tailChunk = searchEn.slice(-Math.min(80, searchEn.length));
-        let bestIdx = enSents.length - 1;
+      // Fuzzy sentence-similarity fallback for sEnd when draft closing sentence was revised
+      if (sEnd < 0 && qEnSents.length > 0) {
+        const qTail1 = qEnSents[qEnSents.length - 1];
+        const qTail2 = qEnSents.slice(-2).join(" ");
+        let bestIdx = -1;
         let bestSim = 0;
-        for (let idx = sStart; idx < enSents.length; idx += 1) {
-          const sim = similarityScore(tailChunk, enSents[idx].slice(-Math.min(90, enSents[idx].length)));
+        for (let idx = Math.max(0, sStart); idx < enSents.length; idx += 1) {
+          const cand1 = enSents[idx];
+          const cand2 = enSents.slice(Math.max(0, idx - 1), idx + 1).join(" ");
+          const s1 = similarityScore(qTail1, cand1);
+          const sim = qEnSents.length >= 2 ? Math.max(s1, s1 * 0.65 + similarityScore(qTail2, cand2) * 0.35) : s1;
           if (sim > bestSim) {
             bestSim = sim;
             bestIdx = idx;
           }
         }
-        if (bestSim >= 0.45) sEnd = bestIdx;
+        if (bestSim >= 0.36) sEnd = bestIdx;
       }
 
       if (sStart >= 0 && sEnd >= sStart && (sStart > 0 || sEnd < enSents.length - 1)) {
-        const mapEnIdxToTgtIdx = (enIdx: number, isEnd: boolean): number => {
-          if (enIdx === 0 && !isEnd) return 0;
-          if (enIdx === enSents.length - 1 && isEnd) return tgtSents.length - 1;
-          if (enSents.length === tgtSents.length) return enIdx;
-          const totalEn = Math.max(1, enSents.reduce((acc, s) => acc + s.length, 0));
-          const totalTgt = Math.max(1, tgtSents.reduce((acc, s) => acc + s.length, 0));
-          const targetEnChars = enSents
-            .slice(0, isEnd ? enIdx + 1 : enIdx)
-            .reduce((acc, s) => acc + s.length, 0);
-          const targetRatio = targetEnChars / totalEn;
-          const enPunct = /[?？][”"»“'’)]?$/.test(enSents[enIdx])
-            ? "?"
-            : /[!！][”"»“'’)]?$/.test(enSents[enIdx])
-              ? "!"
-              : ".";
-          let bestT = 0;
-          let bestDist = Infinity;
-          let cumTgt = 0;
-          for (let ti = 0; ti < tgtSents.length; ti += 1) {
-            if (isEnd) cumTgt += tgtSents[ti].length;
-            const r = cumTgt / totalTgt;
-            const tgtPunct = /[?？][”"»“'’)]?$/.test(tgtSents[ti])
-              ? "?"
-              : /[!！][”"»“'’)]?$/.test(tgtSents[ti])
-                ? "!"
-                : ".";
-            const punctBonus = isEnd && tgtPunct === enPunct ? -0.015 : 0;
-            const dist = Math.abs(r - targetRatio) + punctBonus;
-            if (dist < bestDist) {
-              bestDist = dist;
-              bestT = ti;
+        let { tStart, tEnd } = mapRefWindowToTarget(enSents, sStart, sEnd);
+        // Cross-check with literal Chinese head/tail sentence probes when old-draft English wording was revised (e.g. Sample 18 R4)
+        if ((!sStartLiteral || !sEndLiteral) && zhSents.length >= 2 && normDocZh.length >= 6) {
+          if (!sStartLiteral) {
+            const zhp = normDocZh.slice(0, Math.min(10, normDocZh.length));
+            const zIdx = zhSents.findIndex((zs) => normMatchKey(zs).includes(zhp));
+            if (zIdx >= 0) {
+              tStart = Math.min(tStart, mapRefWindowToTarget(zhSents, zIdx, zhSents.length - 1).tStart);
             }
-            if (!isEnd) cumTgt += tgtSents[ti].length;
           }
-          return bestT;
-        };
-
-        const tStart = mapEnIdxToTgtIdx(sStart, false);
-        const tEnd = Math.max(tStart, mapEnIdxToTgtIdx(sEnd, true));
+          if (!sEndLiteral) {
+            const ztp = normDocZh.slice(-Math.min(10, normDocZh.length));
+            for (let zIdx = zhSents.length - 1; zIdx >= 0; zIdx -= 1) {
+              if (normMatchKey(zhSents[zIdx]).includes(ztp)) {
+                tEnd = Math.max(tEnd, mapRefWindowToTarget(zhSents, 0, zIdx).tEnd);
+                break;
+              }
+            }
+          }
+        }
         const slicedTgt = tgtSents.slice(tStart, tEnd + 1).join(" ").trim();
         const slicedEn = enSents.slice(sStart, sEnd + 1).join(" ").trim();
         if (slicedTgt.length >= 12) {
           workingTgt = slicedTgt;
           workingEn = slicedEn;
+          if (zhSents.length >= 2) {
+            const zS = Math.min(zhSents.length - 1, Math.round((sStart / enSents.length) * zhSents.length));
+            const zE = Math.max(zS, Math.min(zhSents.length - 1, Math.round(((sEnd + 1) / enSents.length) * zhSents.length) - 1));
+            workingZh = zhSents.slice(zS, zE + 1).join("");
+          }
+          slicedByEn = true;
+        }
+      }
+    }
+
+    // Parallel Chinese sentence-window alignment (for 2-column ZH+Target Google Docs OR when English probes/fuzzy missed)
+    if (!slicedByEn && zhSents.length >= 2 && normDocZh.length >= 6 && normLibZh.length > normDocZh.length) {
+      const zhHeadProbes = [
+        normDocZh.slice(0, Math.min(12, normDocZh.length)),
+        normDocZh.length >= 20 ? normDocZh.slice(6, 18) : "",
+        normDocZh.slice(0, Math.min(6, normDocZh.length)),
+      ].filter((p) => p.length >= 4);
+      const zhTailProbes = [
+        normDocZh.slice(-Math.min(12, normDocZh.length)),
+        normDocZh.length >= 20 ? normDocZh.slice(-18, -6) : "",
+        normDocZh.slice(-Math.min(6, normDocZh.length)),
+      ].filter((p) => p.length >= 4);
+
+      let zStart = -1;
+      for (const zp of zhHeadProbes) {
+        for (let idx = 0; idx < zhSents.length; idx += 1) {
+          const curLen = normMatchKey(zhSents[idx]).length;
+          const win = normMatchKey(zhSents.slice(idx, idx + 3).join(""));
+          const pos = win.indexOf(zp);
+          if (pos >= 0 && pos < Math.max(1, curLen)) {
+            zStart = idx;
+            break;
+          }
+        }
+        if (zStart >= 0) break;
+      }
+      if (zStart < 0 && qZhSents.length > 0) {
+        let bestIdx = -1;
+        let bestSim = 0;
+        for (let idx = 0; idx < zhSents.length; idx += 1) {
+          const sim = similarityScore(qZhSents[0], zhSents[idx]);
+          if (sim > bestSim) {
+            bestSim = sim;
+            bestIdx = idx;
+          }
+        }
+        if (bestSim >= 0.42) zStart = bestIdx;
+      }
+
+      let zEnd = -1;
+      for (const zp of zhTailProbes) {
+        for (let idx = zhSents.length - 1; idx >= Math.max(0, zStart); idx -= 1) {
+          const prevLen = normMatchKey(zhSents.slice(Math.max(0, idx - 2), idx).join("")).length;
+          const win = normMatchKey(zhSents.slice(Math.max(0, idx - 2), idx + 1).join(""));
+          const lastPos = win.lastIndexOf(zp);
+          if (lastPos >= 0 && lastPos + zp.length > prevLen) {
+            zEnd = idx;
+            break;
+          }
+        }
+        if (zEnd >= 0) break;
+      }
+      if (zEnd < 0 && qZhSents.length > 0) {
+        let bestIdx = -1;
+        let bestSim = 0;
+        for (let idx = Math.max(0, zStart); idx < zhSents.length; idx += 1) {
+          const sim = similarityScore(qZhSents[qZhSents.length - 1], zhSents[idx]);
+          if (sim > bestSim) {
+            bestSim = sim;
+            bestIdx = idx;
+          }
+        }
+        if (bestSim >= 0.42) zEnd = bestIdx;
+      }
+
+      if (zStart >= 0 && zEnd >= zStart && (zStart > 0 || zEnd < zhSents.length - 1)) {
+        const { tStart, tEnd } = mapRefWindowToTarget(zhSents, zStart, zEnd);
+        const slicedTgt = tgtSents.slice(tStart, tEnd + 1).join(" ").trim();
+        if (slicedTgt.length >= 12) {
+          workingTgt = slicedTgt;
+          workingZh = zhSents.slice(zStart, zEnd + 1).join("");
         }
       }
     }
@@ -773,17 +859,20 @@ function cropTargetToQuoteBoundaries(
       ? workingEn.slice(0, rawEnPos)
       : "";
   let droppedZhPrefix = "";
-  if (workingEn === fullEn.replace(/\s+/g, " ").trim()) {
-    for (const zlen of [8, 5, 3]) {
-      if (searchZh.length >= zlen) {
-        const zp = fullZh.indexOf(searchZh.slice(0, zlen));
-        if (zp > 0 && zp <= 60) {
-          const candPre = fullZh.slice(0, zp);
-          if (!/[。！？!?]/.test(candPre)) {
-            droppedZhPrefix = candPre;
-          }
-          break;
+  for (const [zStartOff, zlen] of [
+    [0, 8],
+    [0, 5],
+    [0, 3],
+    [1, 4],
+  ] as const) {
+    if (searchZh.length >= zStartOff + zlen) {
+      const zp = workingZh.indexOf(searchZh.slice(zStartOff, zStartOff + zlen));
+      if (zp > zStartOff && zp <= 60) {
+        const candPre = workingZh.slice(0, zp - zStartOff);
+        if (!/[。！？!?]/.test(candPre)) {
+          droppedZhPrefix = candPre;
         }
+        break;
       }
     }
   }
@@ -921,12 +1010,22 @@ export function lookupGodWordsInCatalog(
   const searchZh = stripOuterDoubleQuotes(cleanZh);
   const searchEn = stripOuterDoubleQuotes(cleanEn);
 
-  // 0. Check Gemini AI verbatim-verified excerpt cache first (100% substring-verified against canonical .DOCX)
+  // 0. Check Gemini AI verbatim-verified excerpt cache first (100% substring-verified against canonical .DOCX + length-ratio guarded)
   if (catalog.aiVerifiedExcerpts && catalog.aiVerifiedExcerpts.size > 0) {
     const kZh = normMatchKey(searchZh);
     const kEn = normMatchKey(searchEn);
-    const aiHit = (kZh && catalog.aiVerifiedExcerpts.get(kZh)) || (kEn && catalog.aiVerifiedExcerpts.get(kEn));
-    if (aiHit && aiHit.targetText) {
+    const aiHit =
+      (kZh ? catalog.aiVerifiedExcerpts.get(kZh) : undefined) ??
+      (kEn ? catalog.aiVerifiedExcerpts.get(kEn) : undefined);
+    const qEnCleanLen = searchEn.trim().length;
+    const isCompactTgt = /^(?:zh|ja|ko|th|my|km|lo)/i.test(rule.langCode);
+    const minEnRatio = qEnCleanLen >= 80 ? 0.68 : 0.5;
+    const aiLenOk =
+      Boolean(aiHit?.targetText) &&
+      (qEnCleanLen < 40 ||
+        isCompactTgt ||
+        (aiHit!.targetText.length >= qEnCleanLen * minEnRatio && aiHit!.targetText.length <= qEnCleanLen * 2.45));
+    if (aiHit && aiHit.targetText && aiLenOk) {
       const cleanedTarget = applyLanguageSpecialCleanup(
         aiHit.targetText.replace(/\[[a-z]\]/g, ""),
         rule.langCode,
@@ -1056,70 +1155,52 @@ export function lookupGodWordsInCatalog(
   let bestIsPartial = false;
   let fromFellowship = false;
 
-  // 1. Primary: single-article manuscripts (单篇优先; prioritize cited article URLs when citationHint is known!)
+  // 1. Primary: single-article manuscripts (单篇优先; score ALL hinted docs first and pick highest shingle coverage!)
   const hintedEntry = citationHint ? findArticleInCatalog(catalog.articles, citationHint) : null;
   const hintedUrlSet = new Set<string>(
     hintedEntry ? [hintedEntry.docUrl, ...(hintedEntry.childDocUrls ?? [])].filter(Boolean) : [],
   );
-  const orderedArticleEntries = [
-    ...[...catalog.articleDocsCache.entries()].filter(([u]) => hintedUrlSet.has(u)),
-    ...[...catalog.articleDocsCache.entries()].filter(([u]) => !hintedUrlSet.has(u)),
-  ];
+  const hintedEntries = [...catalog.articleDocsCache.entries()].filter(([u]) => hintedUrlSet.has(u));
+  const otherEntries = [...catalog.articleDocsCache.entries()].filter(([u]) => !hintedUrlSet.has(u));
 
-  // Pass 1A: Exact 3-point probe across ordered articles (prevents fuzzy single-probe cross-article false positives!)
-  for (const [articleUrl, paras] of orderedArticleEntries) {
-    const spanHit = threePointProbeParagraphs(paras, searchZh, searchEn);
-    if (spanHit && spanHit.target.trim()) {
-      const pZh = normMatchKey(spanHit.chinese);
-      const pEn = normMatchKey(spanHit.english);
-      const kZhFull = normMatchKey(searchZh);
-      const kEnFull = normMatchKey(searchEn);
-      const exactBothEnds =
-        (kZhFull.length >= 12 && pZh.includes(kZhFull.slice(0, 12)) && pZh.includes(kZhFull.slice(-12))) ||
-        (kEnFull.length >= 20 && pEn.includes(kEnFull.slice(0, 20)) && pEn.includes(kEnFull.slice(-20)));
-      if (exactBothEnds) {
-        const catEntry = catalog.articles.find((a) => a.docUrl === articleUrl || a.childDocUrls?.includes(articleUrl));
-        bestTitle = catEntry?.zhTitle || articleUrl;
-        bestTarget = spanHit.target.trim();
-        bestEn = spanHit.english;
-        bestZh = spanHit.chinese;
-        bestIsPartial =
-          normMatchKey(spanHit.chinese) !== normMatchKey(searchZh) ||
-          (Boolean(spanHit.english) && normMatchKey(spanHit.english) !== normMatchKey(searchEn));
-        break;
+  const pickBestAcrossEntries = (entries: Array<[string, ArticleParagraph[]]>) => {
+    let topCov = -1;
+    let topUrl = "";
+    let topPara: ArticleParagraph | null = null;
+    for (const [articleUrl, paras] of entries) {
+      const hit = matchBestParagraphSpan(paras, searchZh, searchEn);
+      if (hit && hit.paragraph.target.trim() && hit.coverage > topCov) {
+        topCov = hit.coverage;
+        topUrl = articleUrl;
+        topPara = hit.paragraph;
+        if (topCov >= 0.999) break;
       }
     }
-  }
+    return topPara ? { articleUrl: topUrl, paragraph: topPara, coverage: topCov } : null;
+  };
 
-  // Pass 1B: Multi-paragraph locateParagraphInManuscript / fallback probe
-  if (!bestTarget) {
-    for (const [articleUrl, paras] of orderedArticleEntries) {
-      const spanHit = threePointProbeParagraphs(paras, searchZh, searchEn);
+  const bestDocMatch = pickBestAcrossEntries(hintedEntries) ?? pickBestAcrossEntries(otherEntries);
+  if (bestDocMatch) {
+    const catEntry = catalog.articles.find(
+      (a) => a.docUrl === bestDocMatch.articleUrl || a.childDocUrls?.includes(bestDocMatch.articleUrl),
+    );
+    bestTitle = catEntry?.zhTitle || bestDocMatch.articleUrl;
+    bestTarget = bestDocMatch.paragraph.target.trim();
+    bestEn = bestDocMatch.paragraph.english;
+    bestZh = bestDocMatch.paragraph.chinese;
+    bestIsPartial =
+      normMatchKey(bestZh) !== normMatchKey(searchZh) ||
+      (Boolean(bestEn) && normMatchKey(bestEn) !== normMatchKey(searchEn));
+  } else {
+    for (const [articleUrl, paras] of [...hintedEntries, ...otherEntries]) {
       const loc = locateParagraphInManuscript(paras, [probeRow]);
-      const kTailZh = normMatchKey(searchZh).slice(-14);
-      const locCoversTail = Boolean(
-        loc &&
-          (loc.fullParagraphTarget || loc.matchedText) &&
-          (!kTailZh || kTailZh.length < 6 || normMatchKey(loc.rawFullParagraphEn || loc.fullParagraphEn || "").length >= normMatchKey(searchEn).length * 0.85),
-      );
-      if (loc && locCoversTail && (loc.fullParagraphTarget || loc.matchedText)) {
+      if (loc && (loc.fullParagraphTarget || loc.matchedText)) {
         const catEntry = catalog.articles.find((a) => a.docUrl === articleUrl || a.childDocUrls?.includes(articleUrl));
         bestTitle = catEntry?.zhTitle || articleUrl;
         bestTarget = loc.fullParagraphTarget || loc.matchedText;
         bestEn = loc.rawFullParagraphEn || loc.fullParagraphEn;
-        bestZh = loc.fullParagraphZh || spanHit?.chinese || "";
+        bestZh = loc.fullParagraphZh || "";
         bestIsPartial = loc.isPartial || loc.truncatedStart;
-        break;
-      }
-      if (spanHit && spanHit.target.trim()) {
-        const catEntry = catalog.articles.find((a) => a.docUrl === articleUrl || a.childDocUrls?.includes(articleUrl));
-        bestTitle = catEntry?.zhTitle || articleUrl;
-        bestTarget = spanHit.target.trim();
-        bestEn = spanHit.english;
-        bestZh = spanHit.chinese;
-        bestIsPartial =
-          normMatchKey(spanHit.chinese) !== normMatchKey(searchZh) ||
-          (Boolean(spanHit.english) && normMatchKey(spanHit.english) !== normMatchKey(searchEn));
         break;
       }
     }

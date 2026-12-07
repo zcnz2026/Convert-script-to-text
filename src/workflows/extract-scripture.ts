@@ -242,7 +242,12 @@ export function runExtractScriptureDoc(input: ExtractScriptureDocInput): Workflo
 
       if (semantic === "god_words" && (zh.trim().startsWith("“") || /^(?:全能神说|神说|主耶稣说)[：:]/.test(zh.trim()))) {
         if (catalog) {
-          const g = lookupGodWordsInCatalog(zh, en, catalog, rule, specialProfiles);
+          const nextRow = i + 1 < baseDocx.rows.length ? baseDocx.rows[i + 1] : undefined;
+          const nextCiteHint =
+            nextRow && classifyDocxRow(nextRow) === "citation"
+              ? `${nextRow.cells[0]?.text ?? ""} ${nextRow.cells[1]?.text ?? ""}`.trim() || undefined
+              : undefined;
+          const g = lookupGodWordsInCatalog(zh, en, catalog, rule, specialProfiles, nextCiteHint);
           previewRows.push({
             rowIndex: i,
             semantic,
@@ -293,7 +298,7 @@ export function runExtractScriptureDoc(input: ExtractScriptureDocInput): Workflo
                 missingAny = true;
               }
             } else {
-              const g = lookupGodWordsInCatalog(seg.zh, seg.en, catalog, rule, specialProfiles);
+              const g = lookupGodWordsInCatalog(seg.zh, seg.en, catalog, rule, specialProfiles, seg.citeZh || undefined);
               if (g.found && g.targetText) {
                 const citeSuffix = seg.citeZh
                   ? ` ${formatArticleCitation(seg.citeZh, "citation", catalog, rule, false)}`
@@ -426,7 +431,7 @@ export function runExtractScriptureYtb(input: ExtractScriptureYtbInput): Workflo
     const bodyEn = en.replace(/^[^:"]+?:\s*/, "").replace(/\([^)]*\)\s*$/, "").trim();
 
     if (catalog) {
-      const m = lookupGodWordsInCatalog(bodyZh, bodyEn, catalog, rule, specialProfiles);
+      const m = lookupGodWordsInCatalog(bodyZh, bodyEn, catalog, rule, specialProfiles, zhCite || undefined);
       const targetCite = formatArticleCitation(zhCite, "god_words", catalog, rule, false);
       if (m.found && m.targetText) {
         const prefix = catalog.godSaysText || "Almighty God says:";

@@ -41,6 +41,8 @@ export function parseDocxDocumentXml(
 ): ArticleParagraph[] {
   const results: ArticleParagraph[] = [];
   const tables = documentXml.match(/<w:tbl\b[\s\S]*?<\/w:tbl>/g) ?? [];
+  const isDefaultOrder =
+    zhCol1Based === 1 && enCol1Based === 2 && targetCol1Based === 3;
 
   if (tables.length > 0) {
     for (const tbl of tables) {
@@ -49,6 +51,21 @@ export function parseDocxDocumentXml(
         const cells = (tr.match(/<w:tc\b[\s\S]*?<\/w:tc>/g) ?? []).map(
           extractParagraphTextFromWordXml,
         );
+        if (
+          isDefaultOrder &&
+          cells.length >= 4 &&
+          /^(?:\d{1,4}[.、)）]?|序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim()) &&
+          /[\u4e00-\u9fff]/.test(cells[1] ?? "") &&
+          (cells[3] ?? "").trim()
+        ) {
+          if (/^(?:序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim())) continue;
+          results.push({
+            chinese: cells[1] ?? "",
+            english: cells[2] ?? "",
+            target: cells[3] ?? "",
+          });
+          continue;
+        }
         const target = cells[targetCol1Based - 1] ?? "";
         const zh = cells[zhCol1Based - 1] ?? "";
         const en = cells[enCol1Based - 1] ?? "";

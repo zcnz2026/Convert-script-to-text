@@ -183,6 +183,190 @@ export function findArticleInCatalog(
   return searchIn(articles, false);
 }
 
+function buildDistributedShingles(normText: string, shingleLen: number, maxCount = 16): string[] {
+  if (!normText || normText.length < shingleLen) {
+    return normText.length >= Math.min(4, shingleLen) ? [normText] : [];
+  }
+  if (normText.length <= shingleLen + 2) return [normText.slice(0, shingleLen)];
+  const maxStart = normText.length - shingleLen;
+  const count = Math.min(maxCount, Math.max(2, Math.floor(normText.length / Math.max(3, Math.floor(shingleLen * 0.75)))));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < count; i += 1) {
+    const pos = count === 1 ? 0 : Math.round((i * maxStart) / (count - 1));
+    const sh = normText.slice(pos, pos + shingleLen);
+    if (!seen.has(sh)) {
+      seen.add(sh);
+      out.push(sh);
+    }
+  }
+  return out;
+}
+
+/**
+ * High-precision distributed-shingle paragraph & multi-paragraph span matcher.
+ * Prevents single-phrase decoy matches (e.g. matching a 10,000-char paragraph just because it shares
+ * "God's sovereignty and arrangements" at the end) while still matching passages whose opening/closing
+ * wording was revised between old drafts and latest canonical single-articles, and spanning 2..8 paragraphs!
+ */
+export function matchBestParagraphSpan(
+  paragraphs: ArticleParagraph[],
+  searchZh: string,
+  searchEn: string,
+): { paragraph: ArticleParagraph; startIdx: number; endIdx: number; coverage: number } | null {
+  if (paragraphs.length === 0) return null;
+  const kZh = normMatchKey(searchZh);
+  const kEn = normMatchKey(searchEn);
+  if (!kZh && !kEn) return null;
+
+  const pNorms = paragraphs.map((p) => ({
+    zh: normMatchKey(p.chinese),
+    en: normMatchKey(p.english),
+  }));
+
+  // Fast Path 1: 100% full substring match inside a single paragraph
+  for (let i = 0; i < paragraphs.length; i += 1) {
+    if (!paragraphs[i].target.trim()) continue;
+    const pz = pNorms[i].zh;
+    const pe = pNorms[i].en;
+    if ((kZh.length >= 8 && pz.includes(kZh)) || (kEn.length >= 16 && pe.includes(kEn))) {
+      return { paragraph: paragraphs[i], startIdx: i, endIdx: i, coverage: 1 };
+    }
+  }
+
+  const zhShingles = buildDistributedShingles(kZh, kZh.length >= 12 ? 6 : Math.max(4, kZh.length), 16);
+  const enShingles = buildDistributedShingles(kEn, kEn.length >= 24 ? 12 : Math.max(8, kEn.length), 16);
+  if (zhShingles.length === 0 && enShingles.length === 0) return null;
+
+  const evalCoverage = (hayZh: string, hayEn: string) => {
+    let zhHits = 0;
+    for (const s of zhShingles) {
+      if (hayZh.includes(s)) zhHits += 1;
+    }
+    let enHits = 0;
+    for (const s of enShingles) {
+      if (hayEn.includes(s)) enHits += 1;
+    }
+    const zhCov = zhShingles.length > 0 && hayZh.length > 0 ? zhHits / zhShingles.length : 0;
+    const enCov = enShingles.length > 0 && hayEn.length > 0 ? enHits / enShingles.length : 0;
+    const maxCov = Math.max(zhCov, enCov);
+    const bothAvail = zhShingles.length > 0 && hayZh.length > 0 && enShingles.length > 0 && hayEn.length > 0;
+    const blended = bothAvail ? maxCov * 0.7 + Math.min(zhCov, enCov) * 0.3 : maxCov;
+    const headHit =
+      (zhShingles.length > 0 && (hayZh.includes(zhShingles[0]) || (zhShingles[1] ? hayZh.includes(zhShingles[1]) : false))) ||
+      (enShingles.length > 0 && (hayEn.includes(enShingles[0]) || (enShingles[1] ? hayEn.includes(enShingles[1]) : false)));
+    const tailHit =
+      (zhShingles.length > 0 &&
+        (hayZh.includes(zhShingles[zhShingles.length - 1]) ||
+          (zhShingles.length >= 2 ? hayZh.includes(zhShingles[zhShingles.length - 2]) : false))) ||
+      (enShingles.length > 0 &&
+        (hayEn.includes(enShingles[enShingles.length - 1]) ||
+          (enShingles.length >= 2 ? hayEn.includes(enShingles[enShingles.length - 2]) : false)));
+    return { maxCov, blended, zhHits, enHits, headHit, tailHit };
+  };
+
+  let bestSingleIdx = -1;
+  let bestSingleScore = -1;
+  let bestSingleCov = 0;
+  let bestSingleHeadTail = false;
+
+  for (let i = 0; i < paragraphs.length; i += 1) {
+    if (!paragraphs[i].target.trim()) continue;
+    const ev = evalCoverage(pNorms[i].zh, pNorms[i].en);
+    const minRequiredHits = (zhShingles.length >= 4 || enShingles.length >= 4) ? 2 : 1;
+    if (Math.max(ev.zhHits, ev.enHits) < minRequiredHits) continue;
+    if (ev.maxCov < 0.32) continue;
+
+    let score = ev.blended + (ev.headHit ? 0.06 : 0) + (ev.tailHit ? 0.06 : 0);
+    // Slightly prefer tighter paragraphs when coverage is identical
+    const lenRatio = kZh.length > 0 && pNorms[i].zh.length > 0 ? pNorms[i].zh.length / kZh.length : 1;
+    if (lenRatio > 6) score -= 0.03;
+
+    if (score > bestSingleScore) {
+      bestSingleScore = score;
+      bestSingleIdx = i;
+      bestSingleCov = ev.maxCov;
+      bestSingleHeadTail = Boolean(ev.headHit && ev.tailHit);
+    }
+  }
+
+  // Only short-circuit to a single paragraph if it covers >= 90% AND hits BOTH head and tail (so an 85%+15% 2-para quote never drops its tail paragraph!)
+  if (bestSingleIdx >= 0 && bestSingleCov >= 0.9 && bestSingleHeadTail) {
+    return {
+      paragraph: paragraphs[bestSingleIdx],
+      startIdx: bestSingleIdx,
+      endIdx: bestSingleIdx,
+      coverage: bestSingleCov,
+    };
+  }
+
+  // Pass 2: Evaluate multi-paragraph spans (2..8 consecutive paragraphs, e.g. Vol. 1 multi-paragraph quotes)
+  let bestSpanStart = bestSingleIdx;
+  let bestSpanEnd = bestSingleIdx;
+  let bestSpanScore = bestSingleScore;
+  let bestSpanCov = bestSingleCov;
+
+  for (let i = 0; i < paragraphs.length - 1; i += 1) {
+    if (!paragraphs[i].target.trim()) continue;
+    const startEv = evalCoverage(pNorms[i].zh, pNorms[i].en);
+    if (!startEv.headHit && startEv.maxCov < 0.15) continue;
+
+    let accZh = pNorms[i].zh;
+    let accEn = pNorms[i].en;
+    let prevMaxCov = startEv.maxCov;
+    const maxEnd = Math.min(paragraphs.length - 1, i + 8);
+
+    for (let j = i + 1; j <= maxEnd; j += 1) {
+      if (!paragraphs[j].target.trim()) continue;
+      const jEv = evalCoverage(pNorms[j].zh, pNorms[j].en);
+      accZh += pNorms[j].zh;
+      accEn = accEn ? `${accEn} ${pNorms[j].en}` : pNorms[j].en;
+      // Require the ending paragraph `j` itself to contribute hits so trailing unrelated paragraphs aren't annexed
+      if (jEv.zhHits === 0 && jEv.enHits === 0) continue;
+
+      const spanEv = evalCoverage(accZh, accEn);
+      if (spanEv.maxCov <= prevMaxCov + 0.04) continue;
+      prevMaxCov = spanEv.maxCov;
+
+      if (spanEv.maxCov < 0.36) continue;
+      const spanScore =
+        spanEv.blended +
+        (spanEv.headHit ? 0.06 : 0) +
+        (spanEv.tailHit ? 0.06 : 0) -
+        (j - i) * 0.015;
+
+      if (spanScore > bestSpanScore + 0.03) {
+        bestSpanScore = spanScore;
+        bestSpanStart = i;
+        bestSpanEnd = j;
+        bestSpanCov = spanEv.maxCov;
+      }
+    }
+  }
+
+  if (bestSpanStart < 0) return null;
+  if (bestSpanStart === bestSpanEnd) {
+    return {
+      paragraph: paragraphs[bestSpanStart],
+      startIdx: bestSpanStart,
+      endIdx: bestSpanEnd,
+      coverage: bestSpanCov,
+    };
+  }
+
+  const slice = paragraphs.slice(bestSpanStart, bestSpanEnd + 1);
+  return {
+    paragraph: {
+      chinese: slice.map((x) => x.chinese.trim()).filter(Boolean).join(""),
+      english: slice.map((x) => x.english.trim()).filter(Boolean).join(" "),
+      target: slice.map((x) => x.target.trim()).filter(Boolean).join(" "),
+    },
+    startIdx: bestSpanStart,
+    endIdx: bestSpanEnd,
+    coverage: bestSpanCov,
+  };
+}
+
 export function locateParagraphInManuscript(
   paragraphs: ArticleParagraph[],
   sourceRows: ScriptRow[],
@@ -206,7 +390,6 @@ export function locateParagraphInManuscript(
   const lastEnProbe = normMatchKey(lastRow.english).slice(-28);
 
   // Additional probes from 2nd row and middle row to disambiguate duplicate opening sentences
-  // when the same opening question/phrase appears earlier as a brief intro transition
   const secondRow = sourceRows.length >= 2 ? sourceRows[1] : null;
   const midRow = sourceRows.length >= 4 ? sourceRows[Math.floor(sourceRows.length / 2)] : null;
   const secondZhProbe = secondRow ? normMatchKey(secondRow.chinese).slice(0, 14) : "";
@@ -218,47 +401,62 @@ export function locateParagraphInManuscript(
     (zhP.length >= 4 && normMatchKey(p.chinese).includes(zhP)) ||
     (enP.length >= 8 && normMatchKey(p.english).includes(enP));
 
-  // Score all candidate starting paragraphs
   let bestStart = -1;
   let bestEnd = -1;
   let bestScore = -1;
 
-  for (let i = 0; i < paragraphs.length; i += 1) {
-    const startHit = matchesProbe(paragraphs[i], firstZhProbe, firstEnProbe);
-    const singleRowTailHit =
-      !startHit &&
-      sourceRows.length === 1 &&
-      matchesProbe(paragraphs[i], lastZhProbe.slice(-8), lastEnProbe.slice(-16));
-    if (!startHit && !singleRowTailHit) continue;
-    let score = 2;
-    let candEnd = i;
-    const windowMax = Math.min(paragraphs.length, i + 10);
-
-    // Penalize short title rows when looking for a multi-row body passage
-    if (sourceRows.length >= 3 && paragraphs[i].target.trim().split(/\s+/).length < sourceRows.length) {
-      score -= 1;
+  // For single-row lookups (e.g. DOCX quotes in trilingual-update / report-to-article), use distributed shingle scoring first!
+  if (sourceRows.length === 1 && !truncMatch) {
+    const shingleHit = matchBestParagraphSpan(paragraphs, firstRow.chinese, firstRow.english);
+    if (shingleHit) {
+      bestStart = shingleHit.startIdx;
+      bestEnd = shingleHit.endIdx;
+      bestScore = 10 + shingleHit.coverage;
     }
+  }
 
-    for (let j = i; j < windowMax; j += 1) {
-      if (secondZhProbe && matchesProbe(paragraphs[j], secondZhProbe, secondEnProbe)) {
-        score += j === i ? 6 : 3;
+  if (bestStart < 0) {
+    for (let i = 0; i < paragraphs.length; i += 1) {
+      if (!matchesProbe(paragraphs[i], firstZhProbe, firstEnProbe)) continue;
+      let score = 2;
+      let candEnd = i;
+      const windowMax = Math.min(paragraphs.length, i + 10);
+
+      if (sourceRows.length >= 3 && paragraphs[i].target.trim().split(/\s+/).length < sourceRows.length) {
+        score -= 1;
       }
-      if (midZhProbe && matchesProbe(paragraphs[j], midZhProbe, midEnProbe)) {
-        score += 3;
+
+      for (let j = i; j < windowMax; j += 1) {
+        if (secondZhProbe && matchesProbe(paragraphs[j], secondZhProbe, secondEnProbe)) {
+          score += j === i ? 6 : 3;
+        }
+        if (midZhProbe && matchesProbe(paragraphs[j], midZhProbe, midEnProbe)) {
+          score += 3;
+        }
+        if (matchesProbe(paragraphs[j], lastZhProbe, lastEnProbe)) {
+          score += 5;
+          candEnd = j;
+          break;
+        }
       }
-      if (matchesProbe(paragraphs[j], lastZhProbe, lastEnProbe)) {
-        score += 5;
-        candEnd = j;
-        break;
+      score -= candEnd - i;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = i;
+        bestEnd = candEnd;
       }
     }
-    // Prefer tighter spans (e.g. body paragraph starting at i=1 over intro+body spanning 0..1)
-    score -= candEnd - i;
+  }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = i;
-      bestEnd = candEnd;
+  // Final fallback for multi-row script blocks whose opening row was revised
+  if (bestStart < 0) {
+    const joinedZh = sourceRows.map((r) => r.chinese).join("");
+    const joinedEn = sourceRows.map((r) => r.english).join(" ");
+    const shingleHit = matchBestParagraphSpan(paragraphs, joinedZh, joinedEn);
+    if (shingleHit) {
+      bestStart = shingleHit.startIdx;
+      bestEnd = shingleHit.endIdx;
     }
   }
 
