@@ -143,7 +143,11 @@ export function renderPreviewStage(
   const filtered = result.rows.filter(matchesFilter);
   const s = result.stats;
   const isTwoColZhEn = Boolean(result.keepTwoColumns);
-  const zhLocked = result.columnScope === "en_target" || result.columnScope === "en_only";
+  const zhLocked =
+    result.columnScope === "target_only" ||
+    result.columnScope === "en_target" ||
+    result.columnScope === "en_only";
+  const enLocked = result.columnScope === "target_only";
   const exportLabel = result.sourceDocx
     ? isTwoColZhEn
       ? "导出中英 Word (.docx)"
@@ -193,7 +197,7 @@ export function renderPreviewStage(
               <th style="width:66px;">类型</th>
               <th style="width:62px;">状态</th>
               <th style="width:${isTwoColZhEn ? "38%" : "26%"};">中文${zhLocked ? "（锁定不更）" : ""}</th>
-              ${isTwoColZhEn ? "" : `<th style="width:26%;">英文</th>`}
+              ${isTwoColZhEn ? "" : `<th style="width:26%;">英文${enLocked ? "（锁定不更）" : ""}</th>`}
               <th style="width:${isTwoColZhEn ? "42%" : "30%"};">${isTwoColZhEn ? "英文输出（完整富文本 · 双击可微调）" : "外文输出（完整富文本 · 双击可微调）"}</th>
               <th>说明 / Word 批注</th>
             </tr>

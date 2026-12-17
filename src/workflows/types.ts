@@ -19,7 +19,8 @@ export type TrilingualUpdateMode = "scripture_only" | "dialogue_and_scripture";
 
 export type TrilingualUpdateColumnScope =
   | "zh_en_target" // 中英外（3列全更新）
-  | "en_target" // 英外（3列稿：只更新英文+外文，中文不更新）
+  | "target_only" // 只更外文（3列稿：只更新第3列外文，中英两列均不更新）
+  | "en_target" // 兼容保留：英外（中文不更）
   | "zh_en" // 中英（2列稿：中文+英文同时更新）
   | "en_only"; // 仅英文（2列稿：只更新英文，中文不更新）
 

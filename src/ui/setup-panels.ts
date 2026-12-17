@@ -171,8 +171,8 @@ export function renderSetupPanel(
     const scope = store.tuColumnScope;
     const isZhEnGroup = scope === "zh_en" || scope === "en_only";
     const scopeHint =
-      scope === "en_target"
-        ? "3 列三语稿（含中文）：中文列锁定不改动，仅同步更新英文列与外文列。"
+      scope === "target_only"
+        ? "3 列三语稿：中文列与英文列均锁定保持原样不改动，仅更新第 3 列外文，导出 3 列三语 Word。"
         : scope === "en_only"
           ? "2 列中英稿（只传一份）：中文列锁定不改动，仅更新英文列，导出 2 列中英 Word。"
           : scope === "zh_en"
@@ -194,10 +194,10 @@ export function renderSetupPanel(
             <button
               type="button"
               class="seg-option"
-              data-tu-scope="en_target"
-              aria-pressed="${scope === "en_target"}"
+              data-tu-scope="target_only"
+              aria-pressed="${scope === "target_only"}"
               style="flex:1;"
-            >英外(中文不更)</button>
+            >只更外文(中英不更)</button>
             <button
               type="button"
               class="seg-option"

@@ -193,7 +193,10 @@ export const store: AppState = {
   s2aTemplateDocx: null,
   s2aDropEnglishColumn: false,
 
-  tuColumnScope: saved.tuColumnScope || "zh_en_target",
+  tuColumnScope:
+    saved.tuColumnScope === "en_target"
+      ? "target_only"
+      : (saved.tuColumnScope || "zh_en_target"),
   tuMode: "scripture_only",
   tuOldDocx: null,
   tuBaseDocx: null,

@@ -889,10 +889,10 @@ describe("Trilingual Update 3-column canonical sync & intra-sentence semicolon e
     expect(row.targetAfter).toContain("Seule la connaissance de ses propres opinions erronées");
     expect(row.targetAfter).toContain("remplissent seulement leur obligation tant que les enfants sont mineurs.");
 
-    // 4. columnScope === "en_target": 3-column doc updates ONLY English + Target while keeping Chinese Col 0 strictly untouched!
-    const enTargetRes = runTrilingualUpdate({
+    // 4. columnScope === "target_only": 3-column doc updates ONLY Col 2 Foreign Target while keeping BOTH Col 0 Chinese & Col 1 English strictly untouched!
+    const targetOnlyRes = runTrilingualUpdate({
       mode: "dialogue_and_scripture",
-      columnScope: "en_target",
+      columnScope: "target_only",
       langName: "法语",
       rule: frRule,
       oldTrilingualDocx: oldDocx,
@@ -900,14 +900,15 @@ describe("Trilingual Update 3-column canonical sync & intra-sentence semicolon e
       newScriptDoc: newScript,
       catalog,
     });
-    expect(enTargetRes.rows[1].chineseAfter).toBeUndefined();
-    expect(enTargetRes.rows[1].englishAfter).toContain("Parents aren’t their children’s slaves");
-    expect(enTargetRes.rows[1].targetAfter).toContain("Seule la connaissance de ses propres opinions erronées");
-    const enTargetDocx = await parseRichDocx(await exportWorkflowResultToDocx(enTargetRes));
-    expect(enTargetDocx.tableColumnCount).toBe(3);
-    expect(enTargetDocx.rows[1].cells[0].text).toBe(oldDocx.rows[1].cells[0].text);
-    expect(enTargetDocx.rows[1].cells[1].text).toContain("Parents aren’t their children’s slaves");
-    expect(enTargetDocx.rows[1].cells[2].text).toContain("Seule la connaissance de ses propres opinions erronées");
+    expect(targetOnlyRes.rows[1].chineseAfter).toBeUndefined();
+    expect(targetOnlyRes.rows[1].englishAfter).toBeUndefined();
+    expect(targetOnlyRes.rows[1].targetAfter).toContain("Seule la connaissance de ses propres opinions erronées");
+    expect(targetOnlyRes.rows[1].targetAfter).toContain("remplissent seulement leur obligation tant que les enfants sont mineurs.");
+    const targetOnlyDocx = await parseRichDocx(await exportWorkflowResultToDocx(targetOnlyRes));
+    expect(targetOnlyDocx.tableColumnCount).toBe(3);
+    expect(targetOnlyDocx.rows[1].cells[0].text).toBe(oldDocx.rows[1].cells[0].text);
+    expect(targetOnlyDocx.rows[1].cells[1].text).toBe(oldDocx.rows[1].cells[1].text);
+    expect(targetOnlyDocx.rows[1].cells[2].text).toContain("Seule la connaissance de ses propres opinions erronées");
   });
 
   it("supports 2-column 中英 single-file updates in both en_only (lock Chinese, update English) and zh_en (update both Chinese & English) scopes and exports 2-column Word", async () => {

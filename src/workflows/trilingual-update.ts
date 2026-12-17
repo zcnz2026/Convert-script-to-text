@@ -746,6 +746,7 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
   const columnScope = input.columnScope ?? "zh_en_target";
   const isZhEnScope = columnScope === "zh_en" || columnScope === "en_only";
   const allowChineseUpdate = columnScope === "zh_en_target" || columnScope === "zh_en";
+  const allowEnglishCol1Update = columnScope === "zh_en_target" || columnScope === "en_target";
 
   const rule = isZhEnScope ? resolvePunctuationRule("英文") : input.rule;
   const langName = isZhEnScope ? "英文" : input.langName;
@@ -1468,36 +1469,47 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
   }
 
   // Enforce columnScope locks:
-  // - If `!allowChineseUpdate` (`en_target` or `en_only`), strictly preserve original Col 0 Chinese untouched!
-  // - If `isZhEnScope` (`zh_en` or `en_only`), `targetAfter`/`targetRuns` IS the updated Col 1 English cell (`keepTwoColumns: true`), so clear redundant `englishAfter`/`englishRuns`.
+  // - If `!allowChineseUpdate` (`target_only`, `en_target`, `en_only`), strictly preserve original Col 0 Chinese untouched!
+  // - If `!allowEnglishCol1Update` (`target_only`, or `isZhEnScope` where Col 1 comes from `targetAfter`), clear `englishAfter`/`englishRuns`!
   for (const pr of previewRows) {
     if (!allowChineseUpdate) {
       delete pr.chineseAfter;
       delete pr.chineseRuns;
-      if (pr.note.startsWith("台词有改动并已更新（")) {
-        pr.note = pr.note
-          .replace(/中文\/?/g, "")
-          .replace(/\/$/, "")
-          .replace(/台词有改动并已更新（\s*）/, "仅中文有微调（当前设为不更新中文，已保持原样）");
-      }
     }
-    if (isZhEnScope) {
+    if (!allowEnglishCol1Update) {
       delete pr.englishAfter;
       delete pr.englishRuns;
-      if (pr.note.includes("外文")) {
-        pr.note = pr.note.replace(/英文\/外文/g, "英文").replace(/外文/g, "英文");
+      if (columnScope === "target_only") {
+        pr.english = input.oldTrilingualDocx.rows[pr.rowIndex]?.cells[1]?.text ?? pr.english;
       }
+    }
+    if (columnScope === "target_only" && pr.note.startsWith("台词有改动并已更新（")) {
+      pr.note = pr.note
+        .replace(/中文\/?/g, "")
+        .replace(/英文\/?/g, "")
+        .replace(/\/$/, "")
+        .replace(/台词有改动并已更新（\s*）/, "外文台词与新剧本一致（中英列已锁定不更新）");
+    } else if (!allowChineseUpdate && pr.note.startsWith("台词有改动并已更新（")) {
+      pr.note = pr.note
+        .replace(/中文\/?/g, "")
+        .replace(/\/$/, "")
+        .replace(/台词有改动并已更新（\s*）/, "仅中文有微调（当前设为不更新中文，已保持原样）");
+    }
+    if (isZhEnScope && pr.note.includes("外文")) {
+      pr.note = pr.note.replace(/英文\/外文/g, "英文").replace(/外文/g, "英文");
     }
   }
 
   const scopeLabel =
-    columnScope === "en_target"
-      ? "英外更新（中文不更新）"
-      : columnScope === "zh_en"
-        ? "中英更新（中+英双列）"
-        : columnScope === "en_only"
-          ? "中英稿更新（只更新英文）"
-          : "三语更新（中+英+外）";
+    columnScope === "target_only"
+      ? "只更新外文（中英不更）"
+      : columnScope === "en_target"
+        ? "英外更新（中文不更新）"
+        : columnScope === "zh_en"
+          ? "中英更新（中+英双列）"
+          : columnScope === "en_only"
+            ? "中英稿更新（只更新英文）"
+            : "三语更新（中+英+外）";
 
   return finalizeAndSelfCheckWorkflowResult(
     {
