@@ -701,8 +701,14 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
       const noAdjDouble = base.noAdjacentDoubleQuotes || rawSingleOpen.includes("挨一起");
 
       const isFr = base.langCode === "fr";
+      const isIt = base.langCode === "it";
+      const isUk = base.langCode === "uk";
+      const parsedDoubleOpen = cleanQuoteToken(rawDoubleOpen, base.doubleOpen);
+      const parsedDoubleClose = cleanQuoteToken(rawDoubleClose, base.doubleClose);
       const parsedSingleOpen = cleanQuoteToken(rawSingleOpen, base.singleOpen);
       const parsedSingleClose = cleanQuoteToken(rawSingleClose, base.singleClose);
+      const parsedTertOpen = cleanQuoteToken(rawTertOpen, base.tertiaryOpen ?? "");
+      const parsedTertClose = cleanQuoteToken(rawTertClose, base.tertiaryClose ?? "");
       const parsedPeriodMode = parsePeriodMode(cellStr(gRules, r, cPeriodMode), base.periodMode);
       const parsedApo = /^(无|none|-)$/i.test(rawApo) ? "" : rawApo || base.apostrophe;
 
@@ -711,20 +717,47 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
         langCode: legacyOffset ? cellStr(gRules, r, 0) || base.langCode : base.langCode,
         langName,
         aliases: aliases.includes(langName) ? aliases : [langName, ...aliases],
-        doubleOpen: cleanQuoteToken(rawDoubleOpen, base.doubleOpen),
-        doubleClose: cleanQuoteToken(rawDoubleClose, base.doubleClose),
-        singleOpen: isFr && parsedSingleOpen === '"' ? "“" : parsedSingleOpen,
-        singleClose: isFr && parsedSingleClose === '"' ? "”" : parsedSingleClose,
-        ...(hasTertiaryCols
+        doubleOpen: isIt && parsedDoubleOpen === '"' ? "“" : parsedDoubleOpen,
+        doubleClose: isIt && parsedDoubleClose === '"' ? "”" : parsedDoubleClose,
+        singleOpen:
+          isFr && parsedSingleOpen === '"'
+            ? "“"
+            : isIt && parsedSingleOpen === "'"
+              ? "‘"
+              : isUk && (parsedSingleOpen === '"' || parsedSingleOpen === "'")
+                ? "‘"
+                : parsedSingleOpen,
+        singleClose:
+          isFr && parsedSingleClose === '"'
+            ? "”"
+            : isIt && parsedSingleClose === "'"
+              ? "’"
+              : isUk && (parsedSingleClose === '"' || parsedSingleClose === "'")
+                ? "’"
+                : parsedSingleClose,
+        ...(hasTertiaryCols || isUk || isIt
           ? {
-              tertiaryOpen: cleanQuoteToken(rawTertOpen, base.tertiaryOpen ?? ""),
-              tertiaryClose: cleanQuoteToken(rawTertClose, base.tertiaryClose ?? ""),
+              tertiaryOpen:
+                isUk && (parsedTertOpen === "'" || parsedTertOpen === '"' || !hasTertiaryCols)
+                  ? "“"
+                  : isIt && (parsedTertOpen === '"' || !hasTertiaryCols)
+                    ? "“"
+                    : parsedTertOpen,
+              tertiaryClose:
+                isUk && (parsedTertClose === "'" || parsedTertClose === '"' || !hasTertiaryCols)
+                  ? "”"
+                  : isIt && (parsedTertClose === '"' || !hasTertiaryCols)
+                    ? "”"
+                    : parsedTertClose,
             }
           : {}),
-        apostrophe: isFr && parsedApo === "'" ? "’" : parsedApo,
+        apostrophe: (isFr || isIt || isUk) && parsedApo === "'" ? "’" : parsedApo,
         ellipsis: cellStr(gRules, r, cEllipsis) || base.ellipsis,
         commaInsideQuote: rawComma ? /^(true|1|是|yes)$/i.test(rawComma) : base.commaInsideQuote,
-        periodMode: isFr && parsedPeriodMode === "outside" ? "sentence_inside_phrase_outside" : parsedPeriodMode,
+        periodMode:
+          (isFr || isIt) && parsedPeriodMode === "outside"
+            ? "sentence_inside_phrase_outside"
+            : parsedPeriodMode,
         ...(rawPeriodPattern ? { periodQuotePattern: rawPeriodPattern } : {}),
         ...(rawExclamPattern ? { exclamQuestionQuotePattern: rawExclamPattern } : {}),
         bibleCitationMode: parseBibleMode(cellStr(gRules, r, cBibleMode), base.bibleCitationMode),

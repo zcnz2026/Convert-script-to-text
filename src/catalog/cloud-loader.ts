@@ -428,8 +428,8 @@ export class CloudCatalogLoader {
         : { godSaysText: "", fixedTerms: new Map<string, string>() };
 
     const mergedFixed = new Map<string, string>([
-      ...specialPrefixes.fixedTerms,
       ...commonA.fixedTerms,
+      ...specialPrefixes.fixedTerms,
       ...commonB.fixedTerms,
     ]);
 
@@ -508,7 +508,7 @@ export class CloudCatalogLoader {
     return {
       langName: links.langName,
       rule,
-      godSaysText: commonB.godSaysText || commonA.godSaysText || specialPrefixes.godSaysText,
+      godSaysText: specialPrefixes.godSaysText || commonB.godSaysText || commonA.godSaysText,
       commonFixedTerms: mergedFixed,
       citations,
       ...(specialCitations.length > 0 ? { specialCitations } : {}),

@@ -459,7 +459,12 @@ export function classifyDocxRow(row: DocxTableRow): DocxCellSemantic {
     if (trimmed.startsWith("“")) {
       return "god_words";
     }
-    if (trimmed.length <= 36 && !/[。！？!?，,；;：:]$/.test(trimmed)) {
+    if (
+      trimmed.length <= 36 &&
+      !/[。！？!?，,；;：:][”"»“'’」』]?$/.test(trimmed) &&
+      !/^[（(]?[一二三四五六七八九十\d]+[)）、.]/.test(trimmed) &&
+      !(trimmed.endsWith("”") && !trimmed.startsWith("“"))
+    ) {
       return "hymn_title";
     }
     if (c0.hasBold) {
@@ -571,6 +576,21 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
         if (!/^[“"«„「『]\s*$/u.test(spans[nextIdx].text)) {
           closing = spans[nextIdx].text;
           nextIdx += 1;
+          const mTrailingParen = /^(\s*[（(][^()（）\n]{1,35}[)）])([\s\S]*)$/u.exec(closing);
+          if (mTrailingParen) {
+            body += mTrailingParen[1];
+            closing = mTrailingParen[2];
+            if (
+              !closing &&
+              spans[nextIdx]?.blue &&
+              !spans[nextIdx]?.bold &&
+              !spans[nextIdx]?.isSmallCite &&
+              !/^[“"«„「『]\s*$/u.test(spans[nextIdx].text)
+            ) {
+              closing = spans[nextIdx].text;
+              nextIdx += 1;
+            }
+          }
         }
       }
       // Skip pure-whitespace black span between closing quote and small citation (e.g. Sample 18 R7 EN `[BLK, " "]`)
@@ -654,6 +674,21 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
         if (!/^[“"«„「『]\s*$/u.test(spans[nextIdx].text)) {
           closing = spans[nextIdx].text;
           nextIdx += 1;
+          const mTrailingParen = /^(\s*[（(][^()（）\n]{1,35}[)）])([\s\S]*)$/u.exec(closing);
+          if (mTrailingParen) {
+            body += mTrailingParen[1];
+            closing = mTrailingParen[2];
+            if (
+              !closing &&
+              spans[nextIdx]?.blue &&
+              !spans[nextIdx]?.bold &&
+              !spans[nextIdx]?.isSmallCite &&
+              !/^[“"«„「『]\s*$/u.test(spans[nextIdx].text)
+            ) {
+              closing = spans[nextIdx].text;
+              nextIdx += 1;
+            }
+          }
         }
       }
       if (

@@ -185,20 +185,28 @@ function resolveFixedSectionHeading(
   zh: string,
   en: string,
   preset: SpeakerLabelPreset,
-): { heading: string; label: string } | null {
+): { heading: string; label: string; missingPreset?: boolean } | null {
   const z = (zh || "").trim();
   const e = (en || "").trim();
-  if ((/^重点提要[：:]?$/.test(z) || /^Highlights$/i.test(e)) && preset.highlightsHeading) {
-    return { heading: preset.highlightsHeading, label: "已替换为标准重点提要标题" };
+  if (/^重点提要[：:]?$/.test(z) || /^Highlights$/i.test(e)) {
+    return preset.highlightsHeading
+      ? { heading: preset.highlightsHeading, label: "已替换为标准重点提要标题" }
+      : { heading: "", label: "报道筛选总表未配置「重点提要」译文，已留空", missingPreset: true };
   }
-  if ((/^主播导语[：:]?$/.test(z) || /^Introduction$/i.test(e)) && preset.introHeading) {
-    return { heading: preset.introHeading, label: "已替换为标准主播导语标题" };
+  if (/^(?:主播导语|主持人导语)[：:]?$/.test(z) || /^Introduction$/i.test(e)) {
+    return preset.introHeading
+      ? { heading: preset.introHeading, label: "已替换为标准主播导语标题" }
+      : { heading: "", label: "报道筛选总表未配置「主播导语」译文，已留空", missingPreset: true };
   }
-  if ((/^(?:祷告|主祷文)$/.test(z) || /^Prayer$/i.test(e)) && preset.prayerHeading) {
-    return { heading: preset.prayerHeading, label: "已替换为标准祷告小标题" };
+  if (/^(?:祷告|主祷文)[：:]?$/.test(z) || /^Prayer$/i.test(e)) {
+    return preset.prayerHeading
+      ? { heading: preset.prayerHeading, label: "已替换为标准祷告小标题" }
+      : { heading: "", label: "报道筛选总表未配置「祷告」小标题译文，已留空", missingPreset: true };
   }
-  if ((/^(?:主播结语|主持人结语)$/.test(z) || /^Closing Remarks$/i.test(e)) && preset.closingHeading) {
-    return { heading: preset.closingHeading, label: "已替换为标准主播结语标题" };
+  if (/^(?:主播结语|主持人结语)[：:]?$/.test(z) || /^Closing Remarks$/i.test(e)) {
+    return preset.closingHeading
+      ? { heading: preset.closingHeading, label: "已替换为标准主播结语标题" }
+      : { heading: "", label: "报道筛选总表未配置「主播结语」译文，已留空", missingPreset: true };
   }
   return null;
 }
@@ -496,6 +504,20 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
     // 3. Fixed editorial section headings (重点提要 / 主播导语 / 祷告 / 主祷文 / 主播结语) -> resolve from preset without advancing cursor!
     const fixedHeading = resolveFixedSectionHeading(zh, en, preset);
     if (fixedHeading) {
+      if (fixedHeading.missingPreset) {
+        previewRows.push({
+          rowIndex: i,
+          semantic: "speaker_heading",
+          status: "warning",
+          chinese: zh,
+          english: en,
+          targetBefore: existingTarget,
+          targetAfter: "",
+          note: fixedHeading.label,
+          comment: `报道筛选总表未配置固定小标题「${zh.trim() || en.trim()}」的对应语种译文，已留空请人工补充`,
+        });
+        continue;
+      }
       previewRows.push({
         rowIndex: i,
         semantic: "speaker_heading",

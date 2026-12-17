@@ -744,3 +744,149 @@ describe.runIf(HAS_TU_SAMPLES)("Workflow 2: 三语更新 local reference verific
     }
   });
 });
+
+describe("Trilingual Update 3-column canonical sync & intra-sentence semicolon ellipsis (synthetic CI)", () => {
+  it("synchronizes Col 0 (ZH), Col 1 (EN), and Col 2 (FR) God's words + citations, preserves quote-introducing colons, updates dialogue after back-to-back quotes, and crops ; […] accurately", async () => {
+    const frRule = resolvePunctuationRule("法语");
+    const oldDocx = await makeSynthetic3ColDocx([
+      {
+        c0: [{ text: "4　如何放手让儿女学会独立", color: "0000FF", bold: true }],
+        c1: [{ text: "4. How to Let Go", color: "0000FF", bold: true }],
+        c2: [{ text: "4. Comment lâcher prise", color: "0000FF", bold: true }],
+      },
+      {
+        c0: [
+          { text: "后来，我看到神的话：" },
+          { text: "“", color: "0000FF" },
+          { text: "你经历的苦难他们也要经历，你经历的人生他们也要经历，……你想帮助他们免去一切的苦难，享受到全天下所有的福分，这是痴心妄想，是愚蠢的想法。", color: "0000FF", bold: true },
+          { text: "”", color: "0000FF" },
+          { text: "《话・卷六　关于追求真理・怎样追求真理（十九）》", color: "0000FF", szHalfPt: 21 },
+          { text: "“", color: "0000FF" },
+          { text: "父母对子女只是尽到旧版责任。", color: "0000FF", bold: true },
+          { text: "”", color: "0000FF" },
+          { text: "《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》", color: "0000FF", szHalfPt: 21 },
+          { text: "神说父母只是在孩子未成年期间尽到责任。" },
+        ],
+        c1: [
+          { text: "Later, I read God’s words: " },
+          { text: "“", color: "0000FF" },
+          { text: "The suffering you experience, they must also experience; the life you live, they must also live; … wanting to help them avoid all suffering and enjoy all the blessings in the world is a silly delusion and a foolish idea", color: "0000FF", bold: true },
+          { text: "” ", color: "0000FF" },
+          { text: "(The Word, Vol. 6. On the Pursuit of the Truth. How to Pursue the Truth (19))", color: "0000FF", szHalfPt: 21 },
+          { text: ". “", color: "0000FF" },
+          { text: "Parents only fulfill their old draft duty toward children", color: "0000FF", bold: true },
+          { text: "” ", color: "0000FF" },
+          { text: "(The Word, Vol. 3. The Discourses of Christ of the Last Days. Only by Recognizing One’s Own Misguided Views Can One Truly Transform)", color: "0000FF", szHalfPt: 21 },
+          { text: ". God says parents only fulfill their duty while children are minors." },
+        ],
+        c2: [
+          { text: "Plus tard, j’ai lu les paroles de Dieu : " },
+          { text: "« ", color: "0000FF" },
+          { text: "Ancien texte français non mis à jour", color: "0000FF", bold: true },
+          { text: " » ", color: "0000FF" },
+          { text: "(La Parole, vol. 6 : Sur la poursuite de la vérité, Comment poursuivre la vérité (19)). ", color: "0000FF", szHalfPt: 21 },
+          { text: "« ", color: "0000FF" },
+          { text: "Ancien deuxième extrait", color: "0000FF", bold: true },
+          { text: " » ", color: "0000FF" },
+          { text: "(La Parole, vol. 3 : Discours de Christ des derniers jours, Seule la reconnaissance de ses propres opinions erronées permet de vraiment se transformer).", color: "0000FF", szHalfPt: 21 },
+          { text: " Dieu dit que les parents remplissent seulement leur devoir tant que les enfants sont mineurs." },
+        ],
+      },
+    ]);
+
+    const newScript = gridToScriptDocument("Script", [
+      ["Line", "Character", "Chinese", "English", "French", "筛选列"],
+      ["0", "标题", "如何放手让儿女学会独立", "How to Let Go", "Comment lâcher prise", "标题"],
+      ["1", "旁白", "后来，我看到神的话。", "Later, I read God's words.", "Plus tard, j'ai lu les paroles de Dieu.", ""],
+      ["2", "朗诵", "“你经历的苦难他们也要经历，", '"The suffering you experience,', "", "卷六　关于追求真理・怎样追求真理（十九）"],
+      ["3", "朗诵", "父母对子女只是尽到新版抚养义务。”", 'Parents only fulfill their updated nurturing obligation toward children."', "", "卷三　末世基督座谈纪要"],
+      ["4", "旁白", "神说父母只是在孩子未成年期间尽到抚养义务。", "God says parents only fulfill their obligation while children are minors.", "Dieu dit que les parents remplissent seulement leur obligation tant que les enfants sont mineurs.", ""],
+    ]);
+
+    const catalog: LanguageCatalog = {
+      langName: "法语",
+      rule: frRule,
+      godSaysText: "Dieu Tout-Puissant dit :",
+      commonFixedTerms: new Map(),
+      citations: [],
+      hymns: [],
+      bibleEntries: [],
+      idioms: [],
+      lordsPrayer: [],
+      rosterEntries: [],
+      articles: [
+        {
+          zhTitle: "怎样追求真理（十九）",
+          enTitle: "How to Pursue the Truth (19)",
+          targetTitle: "Comment poursuivre la vérité (19)",
+          docUrl: "doc://vol6_19",
+          zhSubtitleCite: "——《话・卷六　关于追求真理・怎样追求真理（十九）》",
+          zhBracketCite: "《话・卷六　关于追求真理・怎样追求真理（十九）》",
+          targetCite: "– La Parole, vol. 6 : Sur la poursuite de la vérité, Comment poursuivre la vérité (19)",
+          targetBracketCite: "(La Parole, vol. 6 : Sur la poursuite de la vérité, Comment poursuivre la vérité (19)).",
+        },
+        {
+          zhTitle: "认识自己的错误观点才能有真实转变",
+          enTitle: "Only by Knowing One’s Own Wrong Views Can One Truly Transform",
+          targetTitle: "Seule la connaissance de ses propres opinions erronées permet de vraiment se transformer",
+          docUrl: "doc://vol3_views",
+          zhSubtitleCite: "——《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》",
+          zhBracketCite: "《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》",
+          targetCite: "– La Parole, vol. 3 : Discours de Christ des derniers jours, Seule la connaissance de ses propres opinions erronées permet de vraiment se transformer",
+          targetBracketCite: "(La Parole, vol. 3 : Discours de Christ des derniers jours, Seule la connaissance de ses propres opinions erronées permet de vraiment se transformer).",
+        },
+      ],
+      articleDocsCache: new Map([
+        [
+          "doc://vol6_19",
+          [
+            {
+              chinese: "你经历的苦难他们也要经历，你经历的人生他们也要经历，你经历的抚养未成年子女的过程他们也要经历，你想帮助他们免去一切的苦难享受到全天下所有的福分，这是痴心妄想，是愚蠢的想法。",
+              english: "The suffering you experience, they will also experience; the life you go through, they will also go through; the process you have gone through of raising minor children, they will also go through; wanting to help them avoid all suffering and enjoy all the blessings in the world is wishful thinking and a foolish idea.",
+              target: "Les souffrances que tu traverses, ils les traverseront aussi ; la vie que tu traverses, ils la traverseront aussi ; le processus par lequel tu es passé pour élever des enfants mineurs, ils le traverseront aussi ; vouloir les aider à éviter toute souffrance et à profiter de toutes les bénédictions du monde, c’est prendre ses désirs pour des réalités et c’est une idée stupide.",
+            },
+          ],
+        ],
+        [
+          "doc://vol3_views",
+          [
+            {
+              chinese: "父母对子女只是尽到新版抚养义务。",
+              english: "Parents aren't their children's slaves and only fulfill their updated nurturing obligation toward children.",
+              target: "Les parents ne sont pas les esclaves de leurs enfants et remplissent seulement leur obligation mise à jour envers eux.",
+            },
+          ],
+        ],
+      ]),
+    };
+
+    const res = runTrilingualUpdate({
+      mode: "dialogue_and_scripture",
+      langName: "法语",
+      rule: frRule,
+      oldTrilingualDocx: oldDocx,
+      zhEnBaseDocx: oldDocx,
+      newScriptDoc: newScript,
+      catalog,
+    });
+
+    const row = res.rows[1];
+    // 1. Quote-introducing colon preserved (`:`, ` :`, `：`) instead of subtitle period
+    expect(row.chineseAfter).toContain("后来，我看到神的话：“");
+    expect(row.englishAfter).toContain("Later, I read God’s words: “");
+    expect(row.targetAfter).toContain("Plus tard, j’ai lu les paroles de Dieu : « ");
+
+    // 2. Intra-sentence semicolon + […] cropped & synced across ALL 3 columns
+    expect(row.chineseAfter).toContain("你经历的苦难他们也要经历，你经历的人生他们也要经历，……你想帮助他们免去一切的苦难享受到全天下所有的福分");
+    expect(row.englishAfter).toContain("they will also go through; … wanting to help them avoid all suffering");
+    expect(row.targetAfter).toContain("ils la traverseront aussi ; […] vouloir les aider à éviter toute souffrance");
+
+    // 3. Second back-to-back quote + updated English/French citation + curly apostrophes + trailing dialogue update (`obligation`)
+    expect(row.englishAfter).toContain("Parents aren’t their children’s slaves");
+    expect(row.englishAfter).toContain("Only by Knowing One’s Own Wrong Views Can One Truly Transform)");
+    expect(row.englishAfter).toContain("God says parents only fulfill their obligation while children are minors.");
+    expect(row.chineseAfter).toContain("神说父母只是在孩子未成年期间尽到抚养义务。");
+    expect(row.targetAfter).toContain("Seule la connaissance de ses propres opinions erronées");
+    expect(row.targetAfter).toContain("remplissent seulement leur obligation tant que les enfants sont mineurs.");
+  });
+});

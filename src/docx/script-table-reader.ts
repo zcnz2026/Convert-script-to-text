@@ -143,7 +143,7 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
     return fallback;
   };
 
-  const filterCategoryCol = findCol([/筛选/], 10);
+  const filterCategoryCol = findCol([/筛选|^filter$/i], 10);
   const needExtractFallback = filterCategoryCol === 11 ? -1 : 11;
   const NOT_OLD_DRAFT_RE = /改前|修改前|初稿|原稿|old|before/i;
 
@@ -160,6 +160,7 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
         /最终稿|定稿|译文定稿/,
         /外文|译文|目标语/,
         /^(?:法语|西语|西班牙语|葡语|葡萄牙语|德语|俄语|韩语|日语|越语|越南语|印尼语|泰语|意语|意大利语|阿语|阿拉伯语|波兰语|乌语|乌克兰语|菲语|菲律宾语|荷语|荷兰语|罗语|罗马尼亚语|保语|保加利亚语|希语|希腊语|土语|土耳其语|缅语|缅甸语|柬语|高棉语|老挝语|尼泊尔语|印地语)/,
+        /^(?:french|spanish|portuguese|german|russian|korean|japanese|vietnamese|indonesian|thai|italian|arabic|polish|ukrainian|tagalog|filipino|dutch|romanian|bulgarian|greek|turkish|burmese|khmer|lao|nepali|hindi)$/i,
       ],
       6,
       NOT_OLD_DRAFT_RE,

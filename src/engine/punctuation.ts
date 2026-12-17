@@ -2,7 +2,10 @@ import type { PunctuationRule } from "../types/domain";
 
 const ANY_DOUBLE_OPEN_RE = /^[\s]*([«„“""❝「『]+\s*)/u;
 const ANY_DOUBLE_CLOSE_RE = /(\s*[»”“""❞」』]+)([\s.,。，!?！？।។။։]*)$/u;
-const APOSTROPHE_BETWEEN_LETTERS_RE = /([\p{L}\p{M}\p{N}])['’ʼ]([\p{L}\p{M}\p{N}])/gu;
+const APOSTROPHE_BETWEEN_LETTERS_RE =
+  /(?<![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])([\p{L}\p{M}\p{N}])['’ʼ](?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])([\p{L}\p{M}\p{N}])/gu;
+// Elision apostrophe immediately before an opening quote (e.g. French/Italian d'"être..." / l'“...” / qu'« ... »)
+const ELISION_BEFORE_QUOTE_RE = /(\b(?:[cdjlmnstCDJLMNST]|qu|Qu))['’ʼ](?=[“"«„])/gu;
 
 const OPEN_DOUBLE_CHARS = new Set(["«", "„", "“", "❝", "「", "『"]);
 const CLOSE_DOUBLE_CHARS = new Set(["»", "”", "❞", "」", "』"]);
@@ -40,9 +43,14 @@ export function normalizeBlockInnerQuotes(
 
   let insideInner = false;
   let insideTertiary = false;
+  let innerKind: "double" | "single" | null = null;
+  let tertiaryKind: "double" | "single" | null = null;
 
   const processed = rawLines.map((raw) => {
-    const protectedText = raw.trim().replace(APOSTROPHE_BETWEEN_LETTERS_RE, `$1${sentinel}$2`);
+    const protectedText = raw
+      .trim()
+      .replace(APOSTROPHE_BETWEEN_LETTERS_RE, `$1${sentinel}$2`)
+      .replace(ELISION_BEFORE_QUOTE_RE, `$1${sentinel}`);
     const chars = [...protectedText];
     let out = "";
 
@@ -54,7 +62,6 @@ export function normalizeBlockInnerQuotes(
       // Double-quote characters inside an outer-quoted block -> downgrade to inner (single) or tertiary
       if (ch === '"' || OPEN_DOUBLE_CHARS.has(ch) || CLOSE_DOUBLE_CHARS.has(ch)) {
         const isLow9DoubleStyle = rule.doubleOpen === "„" && rule.doubleClose === "“";
-        const isAmbiguous = ch === '"' || ch === "“";
         let isOpening: boolean;
         if (isLow9DoubleStyle && ch === "“") {
           // In „...“ languages (Slovak, German, Czech, Bulgarian, Georgian), “ (U+201C) is strictly a closing quote
@@ -63,23 +70,35 @@ export function normalizeBlockInnerQuotes(
           isOpening = true;
         } else if (CLOSE_DOUBLE_CHARS.has(ch)) {
           isOpening = false;
-        } else if (isAmbiguous) {
-          // For German/Russian/etc. “ can be closing if insideInner is already open and followed by space/punct/end
-          if (ch === "“" && insideInner && (!next || /[\s.,;:!?)\]»”"'‘’‚]/.test(next))) {
+        } else if (ch === "“") {
+          if ((insideInner || insideTertiary) && (!next || /[\s.,;:!?)\]»”"'‘’‚]/.test(next))) {
             isOpening = false;
+          } else if (!insideInner) {
+            isOpening = true;
+          } else if (!insideTertiary && (innerKind === "single" || !prev || /[\s([{:：«„‘'—–-]/.test(prev))) {
+            isOpening = true;
           } else {
-            isOpening = !insideInner;
+            isOpening = false;
           }
         } else {
-          isOpening = !insideInner;
+          // ch === '"'
+          if (!insideInner) {
+            isOpening = true;
+          } else if (!insideTertiary && innerKind === "single") {
+            isOpening = true;
+          } else {
+            isOpening = false;
+          }
         }
 
         if (isOpening) {
           if (!insideInner) {
             insideInner = true;
+            innerKind = "double";
             out += sOpen;
           } else if (!insideTertiary) {
             insideTertiary = true;
+            tertiaryKind = "double";
             out += tOpen;
           } else {
             out += tOpen;
@@ -87,9 +106,11 @@ export function normalizeBlockInnerQuotes(
         } else {
           if (insideTertiary) {
             insideTertiary = false;
+            tertiaryKind = null;
             out += tClose;
           } else if (insideInner) {
             insideInner = false;
+            innerKind = null;
             out += sClose;
           } else {
             out += sClose;
@@ -111,32 +132,38 @@ export function normalizeBlockInnerQuotes(
             ? false
             : isLow9SingleStyle && ch === "‚"
               ? true
-              : ch === sClose && (insideInner || insideTertiary) && sClose !== sOpen
+              : ch === sClose && insideInner && !insideTertiary && innerKind === "single" && sClose !== sOpen
                 ? false
-                : OPEN_SINGLE_CHARS.has(ch)
-                  ? true
-                  : CLOSE_SINGLE_CHARS.has(ch)
-                    ? false
-                    : !insideInner && !insideTertiary
-                      ? true
-                      : insideInner && !insideTertiary && (!prev || /[\s([{«„“"'-]/.test(prev))
+                : ch === tClose && insideTertiary && tertiaryKind === "single" && tClose !== tOpen
+                  ? false
+                  : OPEN_SINGLE_CHARS.has(ch)
+                    ? true
+                    : CLOSE_SINGLE_CHARS.has(ch)
+                      ? false
+                      : !insideInner && !insideTertiary
                         ? true
-                        : false;
+                        : insideInner && !insideTertiary && (innerKind === "double" || !prev || /[\s([{«„“"'-]/.test(prev))
+                          ? true
+                          : false;
 
         if (isOpening) {
           if (!insideInner) {
             insideInner = true;
+            innerKind = "single";
             out += sOpen;
           } else {
             insideTertiary = true;
+            tertiaryKind = "single";
             out += tOpen;
           }
         } else {
           if (insideTertiary) {
             insideTertiary = false;
+            tertiaryKind = null;
             out += tClose;
           } else {
             insideInner = false;
+            innerKind = null;
             out += sClose;
           }
         }

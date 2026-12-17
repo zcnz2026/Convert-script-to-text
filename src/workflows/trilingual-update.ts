@@ -71,7 +71,7 @@ function isScriptureBarrierRow(r: ExtendedScriptRow): boolean {
   const cat = `${r.filterCategory || ""} ${r.needExtract || ""}`;
   if (/no\s*need\s*to\s*translate|无需翻译|不用翻|不翻/i.test(tgt)) return true;
   const hasTranslatedDialogue = Boolean(tgt && !/^(?:——|—|–|-|\()/.test(tgt));
-  if (!hasTranslatedDialogue && /神的话|神话|经文|诗歌|摘自/.test(cat)) return true;
+  if (!hasTranslatedDialogue && /神的话|神话|经文|诗歌|摘自|卷[一二三四五六七八九十\d]|Vol\.\s*\d|《话/i.test(cat)) return true;
   if (/^(?:朗诵|画外音.*神话|God['’]?s\s*Words?)/i.test(ch)) return true;
   if (
     /^(?:全能神说|神说|主耶稣说)[：:]/.test(zh) ||
@@ -176,6 +176,63 @@ function rowMatchesNextAnchorOpening(row: ExtendedScriptRow, anchor: DialogueAnc
  * or the opening sentence of `nextAnchor`, so first-sentence rewrites, mid-paragraph insertions,
  * and end-of-paragraph additions are 100% preserved and never cross a scripture gap!
  */
+const ZH_INNER_QUOTE_RULE = {
+  langCode: "zh",
+  langName: "中文",
+  aliases: ["中文"],
+  doubleOpen: "“",
+  doubleClose: "”",
+  singleOpen: "‘",
+  singleClose: "’",
+  tertiaryOpen: "“",
+  tertiaryClose: "”",
+  apostrophe: "’",
+  ellipsis: "……",
+  commaInsideQuote: true,
+  periodMode: "inside" as const,
+  bibleCitationMode: "same_as_english" as const,
+  singleCitationRowOnly: false,
+};
+
+const EN_CURLY_QUOTE_RULE = {
+  ...ZH_INNER_QUOTE_RULE,
+  langCode: "en",
+  langName: "英文",
+  aliases: ["英文"],
+  ellipsis: "…",
+};
+
+function sameTextModuloWhitespace(a: string, b: string): boolean {
+  return (a || "").trim().replace(/\s+/g, " ") === (b || "").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Normalizes ASCII straight quotes and apostrophes from Excel script English columns
+ * into typographic curly quotes (“...”, ‘...’) and apostrophes (weren’t, parents’).
+ */
+export function normalizeEnglishProseQuotes(raw: string): string {
+  if (!raw) return raw;
+  const sentinel = "\uE001";
+  let s = raw
+    .replace(/([\p{L}\p{N}])['ʼ]([\p{L}\p{N}])/gu, `$1${sentinel}$2`)
+    .replace(/([sS])'(?=[\s,.;:!?)”"\]]|$)/g, `$1${sentinel}`);
+  let dOpen = true;
+  s = s.replace(/"/g, () => {
+    const q = dOpen ? "“" : "”";
+    dOpen = !dOpen;
+    return q;
+  });
+  if (s.includes("'")) {
+    let sOpen = true;
+    s = s.replace(/'/g, () => {
+      const q = sOpen ? "‘" : "’";
+      sOpen = !sOpen;
+      return q;
+    });
+  }
+  return s.split(sentinel).join("’");
+}
+
 function alignBoundedDialogueSpan(
   origZh: string,
   origEn: string,
@@ -184,6 +241,7 @@ function alignBoundedDialogueSpan(
   opts: {
     hasScriptureImmediatelyAfter: boolean;
     nextAnchor?: DialogueAnchor;
+    nextScriptureBody?: { zh?: string; en?: string };
   },
 ): { rows: ExtendedScriptRow[]; nextCursor: number } {
   if (scriptRows.length === 0) return { rows: [], nextCursor: cursor };
@@ -207,11 +265,33 @@ function alignBoundedDialogueSpan(
   const collected: ExtendedScriptRow[] = [];
   let j = start;
   const origZhKey = normMatchKey(origZh);
+  const nextGodZhKey = normMatchKey(opts.nextScriptureBody?.zh || "");
+  const nextGodEnKey = normMatchKey(opts.nextScriptureBody?.en || "");
 
   while (j < scriptRows.length) {
     const r = scriptRows[j];
     if (isScriptureBarrierRow(r)) {
       break;
+    }
+    // Barrier check against immediately following inline God's words body (even when translator translated a truncated quote in the script!)
+    if (nextGodZhKey.length >= 8 || nextGodEnKey.length >= 16) {
+      const strippedRZh = normMatchKey(
+        (r.chinese || "").replace(/^(?:全能神说|神说|主耶稣说)[：:]\s*/, ""),
+      );
+      const strippedREn = normMatchKey(
+        (r.english || "").replace(/^(?:Almighty God says|God says|The Lord Jesus says)\s*[:：,]\s*/i, ""),
+      );
+      const isDirectGodRowZh =
+        nextGodZhKey.length >= 8 &&
+        strippedRZh.length >= 6 &&
+        nextGodZhKey.startsWith(strippedRZh.slice(0, Math.min(12, strippedRZh.length)));
+      const isDirectGodRowEn =
+        nextGodEnKey.length >= 16 &&
+        strippedREn.length >= 10 &&
+        nextGodEnKey.startsWith(strippedREn.slice(0, Math.min(20, strippedREn.length)));
+      if (isDirectGodRowZh || isDirectGodRowEn) {
+        break;
+      }
     }
     if (collected.length > 0 && opts.nextAnchor) {
       const curZhKey = normMatchKey(collected.map((x) => x.chinese).join(""));
@@ -288,66 +368,109 @@ function cloneCellRuns(cell: DocxCell | undefined): DocxRun[] {
 }
 
 /**
- * Replaces ONLY updated black narration groups in `col0` (Chinese) or `col1` (English)
- * while preserving 100% of blue-bold God's words, blue quotes, 10.5pt citations, and original fonts!
+ * Replaces updated black narration groups AND/OR updated blue-bold canonical God's words
+ * in `col0` (Chinese) or `col1` (English) while preserving 100% of untouched runs, quotes, 10.5pt citations, and fonts!
  */
 function replaceNarrationGroupsInSourceCell(
   cell: DocxCell | undefined,
   updatedGroups: Map<number, string>,
+  updatedGodBodies: Map<number, string>,
   defaultFont: string,
   bodySz: number,
+  citeSz: number,
   isEnglishCol: boolean,
+  updatedCitations: Map<number, string> = new Map(),
 ): { text: string; runs: DocxRun[] } | undefined {
-  if (!cell || updatedGroups.size === 0) return undefined;
+  if (!cell || (updatedGroups.size === 0 && updatedGodBodies.size === 0 && updatedCitations.size === 0)) return undefined;
   const origRuns = cloneCellRuns(cell);
   if (origRuns.length === 0) return undefined;
 
-  const isScriptureRun = (r: DocxRun): boolean => {
-    const blue = isBlueColor(r.color);
-    const red = isRedColor(r.color);
-    const smallCite = (blue || red) && !r.bold && r.szHalfPt !== undefined && r.szHalfPt <= 22;
-    return Boolean((blue && r.bold) || (red && r.bold) || smallCite);
-  };
+  const isCoreBoldRun = (r: DocxRun): boolean =>
+    Boolean((isBlueColor(r.color) || isRedColor(r.color)) && r.bold);
+  const isSmallCiteRun = (r: DocxRun): boolean =>
+    Boolean((isBlueColor(r.color) || isRedColor(r.color)) && !r.bold && r.szHalfPt !== undefined && r.szHalfPt <= 22);
 
-  // Identify contiguous core scripture spans (including quotes/citations attached to them)
-  // Using run colors: in col0/col1, scripture + quotes + citations are blue/red, EXCEPT blue idioms (non-bold 12pt without adjacent bold).
-  const runIsCoreScriptureCluster = new Array<boolean>(origRuns.length).fill(false);
+  // Assign cluster IDs (0, 1, 2...) to each distinct scripture quote block so back-to-back quotes stay separate
+  // while mid-quote `……` / `(是。)` / `(Yes.)` stay inside the same quote cluster!
+  const runClusterId = new Array<number>(origRuns.length).fill(-1);
+  let nextClusterId = 0;
+
   for (let i = 0; i < origRuns.length; i += 1) {
-    if (isScriptureRun(origRuns[i])) {
-      runIsCoreScriptureCluster[i] = true;
-      // Expand left to include immediate blue opening quote / speaker prefix
-      let l = i - 1;
-      while (l >= 0 && (isBlueColor(origRuns[l].color) || isRedColor(origRuns[l].color))) {
-        runIsCoreScriptureCluster[l] = true;
-        l -= 1;
+    if (runClusterId[i] >= 0 || !isCoreBoldRun(origRuns[i])) continue;
+    const cid = nextClusterId++;
+    runClusterId[i] = cid;
+
+    // Expand left to include immediate blue opening quote `“` / `《` and optional blue speaker prefix `全能神说：` / `God says: `
+    let l = i - 1;
+    while (l >= 0 && runClusterId[l] < 0 && (isBlueColor(origRuns[l].color) || isRedColor(origRuns[l].color))) {
+      if (isSmallCiteRun(origRuns[l])) break;
+      // Stop if `origRuns[l]` already contains a closing quote from a preceding block
+      if (/[”»》]/.test(origRuns[l].text) && !/[“«《]/.test(origRuns[l].text)) break;
+      runClusterId[l] = cid;
+      l -= 1;
+    }
+
+    // Expand right across mid-quote bridges (`……`, `(是。)`, `(Yes.)`) and closing quote + 10.5pt citation + trailing period
+    let k = i + 1;
+    let sawCloseOrCite = false;
+    while (k < origRuns.length) {
+      const rk = origRuns[k];
+      const rkBlue = isBlueColor(rk.color) || isRedColor(rk.color);
+
+      // Bridge mid-quote non-bold ellipsis / congregation response / embedded Bible ref when followed by more bold runs of the SAME quote
+      if (
+        !sawCloseOrCite &&
+        k + 1 < origRuns.length &&
+        isCoreBoldRun(origRuns[k + 1]) &&
+        !/[”»》]/.test(rk.text) &&
+        (rkBlue || /^(?:[\s\u00A0]+|\.{2,6}|…+|……|[（(][^()（）\n]{1,28}[)）])$/u.test(rk.text))
+      ) {
+        runClusterId[k] = cid;
+        runClusterId[k + 1] = cid;
+        k += 2;
+        continue;
       }
-      // Expand right to include immediate blue closing quote, whitespace before smallCite, smallCite, and trailing period
-      let k = i + 1;
-      while (k < origRuns.length) {
-        const rk = origRuns[k];
-        if (isBlueColor(rk.color) || isRedColor(rk.color)) {
-          runIsCoreScriptureCluster[k] = true;
-          k += 1;
-        } else if (
-          /^[\s\u00A0]+$/.test(rk.text) &&
-          k + 1 < origRuns.length &&
-          (isBlueColor(origRuns[k + 1].color) || isRedColor(origRuns[k + 1].color))
-        ) {
-          runIsCoreScriptureCluster[k] = true;
-          k += 1;
-        } else {
+
+      if (isCoreBoldRun(rk) && !sawCloseOrCite) {
+        runClusterId[k] = cid;
+        k += 1;
+        continue;
+      }
+
+      if (rkBlue && !rk.bold) {
+        // If we already passed the closing quote/citation and hit a NEW opening quote or speaker prefix, stop!
+        if (sawCloseOrCite && (/[“«《]/.test(rk.text) || /[:：]\s*$/.test(rk.text))) {
           break;
         }
+        runClusterId[k] = cid;
+        if (/[”»》]/.test(rk.text) || isSmallCiteRun(rk)) {
+          sawCloseOrCite = true;
+        }
+        k += 1;
+        continue;
       }
-      i = k - 1;
+
+      if (
+        /^[\s\u00A0]+$/.test(rk.text) &&
+        k + 1 < origRuns.length &&
+        !sawCloseOrCite &&
+        (isBlueColor(origRuns[k + 1].color) || isRedColor(origRuns[k + 1].color)) &&
+        !isCoreBoldRun(origRuns[k + 1])
+      ) {
+        runClusterId[k] = cid;
+        k += 1;
+        continue;
+      }
+
+      break;
     }
+    i = k - 1;
   }
 
   const outRuns: DocxRun[] = [];
   let narGroupIdx = 0;
   let idx = 0;
-  // Check if leading cluster starts directly at index 0 (meaning narGroupIdx 0 was empty before first scripture)
-  if (runIsCoreScriptureCluster[0]) {
+  if (runClusterId[0] >= 0) {
     if (updatedGroups.has(0) && updatedGroups.get(0)!.trim()) {
       const leadTxt = updatedGroups.get(0)!.trim();
       outRuns.push({
@@ -361,21 +484,79 @@ function replaceNarrationGroupsInSourceCell(
   }
 
   while (idx < origRuns.length) {
-    if (runIsCoreScriptureCluster[idx]) {
-      while (idx < origRuns.length && runIsCoreScriptureCluster[idx]) {
-        outRuns.push({ ...origRuns[idx] });
+    const cid = runClusterId[idx];
+    if (cid >= 0) {
+      const clusterRuns: DocxRun[] = [];
+      while (idx < origRuns.length && runClusterId[idx] === cid) {
+        clusterRuns.push(origRuns[idx]);
         idx += 1;
       }
+      if (updatedGodBodies.has(cid) || updatedCitations.has(cid)) {
+        const firstBold = clusterRuns.findIndex((r) => Boolean(r.bold));
+        let lastBold = -1;
+        for (let bi = clusterRuns.length - 1; bi >= 0; bi -= 1) {
+          if (clusterRuns[bi].bold) {
+            lastBold = bi;
+            break;
+          }
+        }
+        if (firstBold >= 0 && lastBold >= firstBold) {
+          for (let pre = 0; pre < firstBold; pre += 1) {
+            outRuns.push({ ...clusterRuns[pre] });
+          }
+          const suffixRuns = clusterRuns.slice(lastBold + 1);
+          if (updatedGodBodies.has(cid)) {
+            let newBody = updatedGodBodies.get(cid)!;
+            // Preserve trailing period style (inside vs after citation) matching original cluster
+            const suffixText = suffixRuns.map((r) => r.text).join("");
+            const hasCiteInSuffix = /\(|《/.test(suffixText);
+            if (isEnglishCol && hasCiteInSuffix && /(?<!\.)\.$/.test(newBody)) {
+              newBody = newBody.slice(0, -1).trim();
+            } else if (!isEnglishCol && !/[。！？!?》”’']$/.test(newBody)) {
+              const oldCoreText = clusterRuns.slice(firstBold, lastBold + 1).map((r) => r.text).join("").trim();
+              if (oldCoreText.endsWith("。")) newBody = `${newBody}。`;
+            }
+            pushStyledScriptureBodyRuns(outRuns, newBody, bodySz, citeSz, defaultFont, !isEnglishCol);
+          } else {
+            for (let bi = firstBold; bi <= lastBold; bi += 1) {
+              outRuns.push({ ...clusterRuns[bi] });
+            }
+          }
+          if (updatedCitations.has(cid)) {
+            const newCite = updatedCitations.get(cid)!;
+            let emittedNewCite = false;
+            for (const suf of suffixRuns) {
+              if (isSmallCiteRun(suf)) {
+                if (!emittedNewCite) {
+                  outRuns.push({ text: newCite, color: "0000FF", bold: false, szHalfPt: citeSz, font: defaultFont });
+                  emittedNewCite = true;
+                }
+              } else {
+                outRuns.push({ ...suf });
+              }
+            }
+          } else {
+            for (const suf of suffixRuns) {
+              outRuns.push({ ...suf });
+            }
+          }
+        } else {
+          for (const cr of clusterRuns) outRuns.push({ ...cr });
+        }
+      } else {
+        for (const cr of clusterRuns) outRuns.push({ ...cr });
+      }
+      narGroupIdx = cid + 1;
       continue;
     }
 
-    // Collect this non-scripture narration group
+    // Non-scripture narration group
     const groupRuns: DocxRun[] = [];
-    while (idx < origRuns.length && !runIsCoreScriptureCluster[idx]) {
+    while (idx < origRuns.length && runClusterId[idx] < 0) {
       groupRuns.push(origRuns[idx]);
       idx += 1;
     }
-    const hasScriptureAfter = idx < origRuns.length && runIsCoreScriptureCluster[idx];
+    const hasScriptureAfter = idx < origRuns.length && runClusterId[idx] >= 0;
     if (updatedGroups.has(narGroupIdx)) {
       const rawReplacement = updatedGroups.get(narGroupIdx)!;
       const needLeadSp =
@@ -394,6 +575,7 @@ function replaceNarrationGroupsInSourceCell(
   }
 
   const joined = outRuns.map((r) => r.text).join("").trim();
+  if (joined === cell.text.trim()) return undefined;
   return { text: joined, runs: outRuns };
 }
 
@@ -748,15 +930,19 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
       }
 
       const newZh = aligned.rows.map((r) => r.chinese).join("").trim();
-      const newEn = aligned.rows.map((r) => r.english).join(" ").replace(/\s{2,}/g, " ").trim();
+      const newEn = normalizeEnglishProseQuotes(
+        aligned.rows.map((r) => r.english).join(" ").replace(/\s{2,}/g, " ").trim(),
+      );
       const rawNewTarget = joinTargetParts(aligned.rows.map((r) => r.targetLanguage), rule);
       const newTarget = applyLanguageSpecialCleanup(rawNewTarget, rule.langCode, {
         isTitle: semantic === "title",
+        isAuthor: semantic === "author",
       });
 
-      const zhChanged = Boolean(newZh) && normMatchKey(newZh) !== normMatchKey(oldZh);
-      const enChanged = Boolean(newEn) && normMatchKey(newEn) !== normMatchKey(oldEn);
-      const tgtChanged = Boolean(newTarget) && normMatchKey(newTarget) !== normMatchKey(oldTarget);
+      const zhChanged = Boolean(newZh) && !sameTextModuloWhitespace(newZh, oldZh);
+      const tgtChanged = Boolean(newTarget) && !sameTextModuloWhitespace(newTarget, oldTarget);
+      const enChanged =
+        Boolean(newEn) && !sameTextModuloWhitespace(newEn, oldEn) && (zhChanged || tgtChanged || enDiffFromBase);
 
       const diffParts: string[] = [];
       if (zhChanged) diffParts.push("中文");
@@ -1028,18 +1214,31 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
       }
 
       // Standalone god_words: extract from latest 单篇 cropped by 中英底稿, preserving speaker prefix + quotes + runs + 人称已修改
-      const nextRowSem =
-        i + 1 < oldTrilingualDocx.rows.length ? classifyDocxRow(oldTrilingualDocx.rows[i + 1]) : "dialogue";
-      const standaloneCiteHint =
-        nextRowSem === "citation"
-          ? `${oldTrilingualDocx.rows[i + 1]?.cells[0]?.text ?? ""} ${oldTrilingualDocx.rows[i + 1]?.cells[1]?.text ?? ""}`.trim()
-          : undefined;
+      let hasFollowingStandaloneCite = false;
+      let standaloneCiteHint: string | undefined;
+      for (let k = i + 1; k < oldTrilingualDocx.rows.length; k += 1) {
+        const kSem = classifyDocxRow(oldTrilingualDocx.rows[k]);
+        if (kSem === "god_words" || kSem === "ellipsis") continue;
+        if (kSem === "citation") {
+          hasFollowingStandaloneCite = true;
+          standaloneCiteHint = `${oldTrilingualDocx.rows[k]?.cells[0]?.text ?? ""} ${oldTrilingualDocx.rows[k]?.cells[1]?.text ?? ""}`.trim();
+        }
+        break;
+      }
+      const zhNoSpk = effectiveZh.trim().replace(/^(?:全能神说|神说|主耶稣说)[：:]\s*/, "");
+      const enNoSpk = effectiveEn.trim().replace(/^(?:Almighty God says|God says|The Lord Jesus says)\s*[:：,]\s*/i, "");
+      const sourceHasOuterQuotes = /^[“"«„「『]/.test(zhNoSpk) || /^[“"«„"']/.test(enNoSpk);
+      const omitStandaloneOuterQuotes =
+        !sourceHasOuterQuotes || (rule.langCode === "ko" && hasFollowingStandaloneCite);
+
       const g = lookupGodWordsInCatalog(effectiveZh, effectiveEn, catalog, rule, specialProfiles, standaloneCiteHint);
       const parsedOldGod = parseOldTargetCellIntoSlots(row.cells[2]);
       const oldGodSlot = parsedOldGod.scriptureSlots[0];
 
       let finalGodText = oldTarget;
       let godRuns: DocxRun[] | undefined;
+      let canonZhUpdate: { chineseAfter: string; chineseRuns: DocxRun[] } | undefined;
+      let canonEnUpdate: { englishAfter: string; englishRuns: DocxRun[] } | undefined;
       const extraGodComments: string[] = [g.comment, baseEditorialHint].filter(Boolean) as string[];
 
       if (g.found && g.targetText) {
@@ -1050,6 +1249,11 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
           } else if (/^神说[：:]/.test(effectiveZh.trim()) || /^God says:/i.test(effectiveEn.trim())) {
             spkPrefix = `${(catalog.commonFixedTerms.get("神说：") || catalog.godSaysText || "God says:").trim()} `;
           }
+        }
+        if (rule.langCode === "ko" && spkPrefix) {
+          spkPrefix = spkPrefix
+            .replace(/전능하신\s*하나님이\s*말씀하셨다\.?(\s*)$/, "전능하신 하나님께서 말씀하셨습니다.$1")
+            .replace(/(?<!전능하신\s*)하나님이\s*말씀하셨다\.?(\s*)$/, "하나님께서 말씀하셨습니다.$1");
         }
         // Strip duplicate speaker prefix if `g.targetText` already included it
         let cleanBody = g.targetText.trim();
@@ -1071,20 +1275,8 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
         cleanBody = normalizeBlockInnerQuotes([cleanBody], rule)[0] ?? cleanBody;
         cleanBody = applyLanguageSpecialCleanup(cleanBody, rule.langCode, { isGodWords: true }).trim();
 
-        const openQ = rule.doubleOpen || "“";
-        const closeQ = rule.doubleClose || "”";
         const pChar = rule.sentencePeriodChar ?? ".";
         const endsQB = /[!?！？…]$/u.test(cleanBody);
-        let closingRun = closeQ;
-        if (!endsQB) {
-          if (rule.periodMode === "outside") {
-            cleanBody = cleanBody.replace(new RegExp(`\\${pChar}\\s*$`), "");
-            closingRun = `${closeQ}${pChar}`;
-          } else if (!cleanBody.endsWith(pChar) && pChar) {
-            cleanBody = `${cleanBody}${pChar}`;
-          }
-        }
-
         const runsG: DocxRun[] = [];
         if (spkPrefix) {
           runsG.push({
@@ -1095,14 +1287,70 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
             font: typo.fontFamily,
           });
         }
-        runsG.push({ text: openQ, color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily });
-        pushStyledScriptureBodyRuns(runsG, cleanBody, typo.bodyHalfPt, typo.citationHalfPt, typo.fontFamily, noSpaceLang);
-        runsG.push({ text: closingRun, color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily });
+
+        if (omitStandaloneOuterQuotes) {
+          if (!endsQB && pChar && !cleanBody.endsWith(pChar)) {
+            cleanBody = `${cleanBody}${pChar}`;
+          }
+          pushStyledScriptureBodyRuns(runsG, cleanBody, typo.bodyHalfPt, typo.citationHalfPt, typo.fontFamily, noSpaceLang);
+        } else {
+          const openQ = rule.doubleOpen || "“";
+          const closeQ = rule.doubleClose || "”";
+          let closingRun = closeQ;
+          if (!endsQB) {
+            if (rule.periodMode === "outside") {
+              cleanBody = cleanBody.replace(new RegExp(`\\${pChar}\\s*$`), "");
+              closingRun = `${closeQ}${pChar}`;
+            } else if (!cleanBody.endsWith(pChar) && pChar) {
+              cleanBody = `${cleanBody}${pChar}`;
+            }
+          }
+          runsG.push({ text: openQ, color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily });
+          pushStyledScriptureBodyRuns(runsG, cleanBody, typo.bodyHalfPt, typo.citationHalfPt, typo.fontFamily, noSpaceLang);
+          runsG.push({ text: closingRun, color: "0000FF", bold: false, szHalfPt: typo.bodyHalfPt, font: typo.fontFamily });
+        }
 
         godRuns = runsG;
         finalGodText = applyLanguageSpecialCleanup(runsG.map((r) => r.text).join("").trim(), rule.langCode, {
           isGodWords: true,
         });
+
+        // Synchronize Chinese (Col 1) and English (Col 2) standalone God's words with canonical single-article
+        const hasExplicitPronounComment = /^中英底稿批注：[\s\S]*(?:人称|改主语|主语|pronoun)/i.test(baseEditorialHint);
+        if (g.chineseText && !hasExplicitPronounComment) {
+          const zhSpkM = /^((?:全能神说|神说|主耶稣说)[：:]\s*)/.exec(effectiveZh.trim());
+          let cZh = stripOuterDoubleQuotes(g.chineseText).trim();
+          if (sourceHasOuterQuotes) {
+            cZh = normalizeBlockInnerQuotes([cZh], ZH_INNER_QUOTE_RULE)[0] ?? cZh;
+          }
+          const zhRunsOut: DocxRun[] = [];
+          const zhSz = (baseRow || row).cells[0]?.maxSzHalfPt || 24;
+          if (zhSpkM) zhRunsOut.push({ text: zhSpkM[1], color: "0000FF", bold: false, szHalfPt: zhSz, font: "宋体" });
+          if (sourceHasOuterQuotes) zhRunsOut.push({ text: "“", color: "0000FF", bold: false, szHalfPt: zhSz, font: "宋体" });
+          pushStyledScriptureBodyRuns(zhRunsOut, cZh, zhSz, 21, "宋体", true);
+          if (sourceHasOuterQuotes) zhRunsOut.push({ text: "”", color: "0000FF", bold: false, szHalfPt: zhSz, font: "宋体" });
+          const fullZhStr = zhRunsOut.map((r) => r.text).join("").trim();
+          if (fullZhStr && fullZhStr !== oldZh.trim()) {
+            canonZhUpdate = { chineseAfter: fullZhStr, chineseRuns: zhRunsOut };
+          }
+        }
+        if (g.englishText && !hasExplicitPronounComment) {
+          const enSpkM = /^((?:Almighty God says|God says|The Lord Jesus says)\s*[:：,]\s*)/i.exec(effectiveEn.trim());
+          let cEn = normalizeEnglishProseQuotes(stripOuterDoubleQuotes(g.englishText).trim());
+          if (sourceHasOuterQuotes) {
+            cEn = normalizeBlockInnerQuotes([cEn], EN_CURLY_QUOTE_RULE)[0] ?? cEn;
+          }
+          const enRunsOut: DocxRun[] = [];
+          const enSz = (baseRow || row).cells[1]?.maxSzHalfPt || 24;
+          if (enSpkM) enRunsOut.push({ text: enSpkM[1], color: "0000FF", bold: false, szHalfPt: enSz, font: "Times New Roman" });
+          if (sourceHasOuterQuotes) enRunsOut.push({ text: "“", color: "0000FF", bold: false, szHalfPt: enSz, font: "Times New Roman" });
+          pushStyledScriptureBodyRuns(enRunsOut, cEn, enSz, 21, "Times New Roman", false);
+          if (sourceHasOuterQuotes) enRunsOut.push({ text: "”", color: "0000FF", bold: false, szHalfPt: enSz, font: "Times New Roman" });
+          const fullEnStr = enRunsOut.map((r) => r.text).join("").trim();
+          if (fullEnStr && fullEnStr !== oldEn.trim()) {
+            canonEnUpdate = { englishAfter: fullEnStr, englishRuns: enRunsOut };
+          }
+        }
       }
 
       const needsReview = g.isTruncatedOrModified || baseHasTruncation || extraGodComments.length > 0;
@@ -1117,6 +1365,8 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
         targetAfter: finalGodText,
         ...(godRuns ? { targetRuns: godRuns } : {}),
         ...syncBaseColRuns,
+        ...(canonZhUpdate ?? {}),
+        ...(canonEnUpdate ?? {}),
         note: g.found ? g.note : "单篇库未命中，暂保留旧稿",
         ...(mergedComment ? { comment: mergedComment } : {}),
       });
@@ -1622,6 +1872,10 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
 
   const updatedZhNarMap = new Map<number, string>();
   const updatedEnNarMap = new Map<number, string>();
+  const updatedZhGodMap = new Map<number, string>();
+  const updatedEnGodMap = new Map<number, string>();
+  const updatedZhCiteMap = new Map<number, string>();
+  const updatedEnCiteMap = new Map<number, string>();
   let carryOverZhPrefix = "";
   let emittedMaxNarIdx = -1;
   let totalGodSeen = 0;
@@ -1645,12 +1899,11 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
           : nextRowAnchor;
         const hasScriptureImmediatelyAfter = hasGodAfterInRow ? true : nextRowHasScriptureBeforeAnchor;
 
-        // Note: if the IMMEDIATELY following unit is an inline book title `《Title》` without its own script barrier row
-        // (e.g. Sample 67 R7 `L=162.0` `"祷告后，我想到《你到底是忠于谁的人呢？》这篇神的话，"`),
-        // `hasGodAfterInRow` is true, EXCEPT `L=162.0` itself is NOT a scripture barrier row — so `nextNarInRow` after `《Title》` IS the anchor!
         const nextUnit = units[ui + 1];
         const nextIsInlineBookTitle = Boolean(
-          nextUnit?.kind === "god_words_block" && nextUnit.seg.prefixZh?.includes("《") && !nextUnit.seg.citationZh,
+          nextUnit?.kind === "god_words_block" &&
+            (nextUnit.seg.prefixZh?.includes("《") || /^《[^》]+》$/.test((nextUnit.seg.bodyZh || nextUnit.seg.zhText || "").trim())) &&
+            !nextUnit.seg.citationZh,
         );
 
         const alignZh = refZh.replace(/^[，,、\s]+/, "").trim() || refZh;
@@ -1658,35 +1911,51 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
         const aligned = alignBoundedDialogueSpan(alignZh, alignEn, activeScriptRows, cursor, {
           hasScriptureImmediatelyAfter: nextIsInlineBookTitle ? false : hasScriptureImmediatelyAfter,
           nextAnchor: effectiveNextAnchor,
+          nextScriptureBody:
+            !nextIsInlineBookTitle && nextUnit?.kind === "god_words_block"
+              ? { zh: nextUnit.seg.bodyZh || "", en: nextUnit.seg.bodyEn || "" }
+              : undefined,
         });
 
         if (aligned.rows.length > 0) {
           cursor = aligned.nextCursor;
           let newDlgZh = `${carryOverZhPrefix}${aligned.rows.map((r) => r.chinese).join("").trim()}`;
           carryOverZhPrefix = "";
-          let newDlgEn = aligned.rows.map((r) => r.english).join(" ").replace(/\s{2,}/g, " ").trim();
+          let newDlgEn = normalizeEnglishProseQuotes(
+            aligned.rows.map((r) => r.english).join(" ").replace(/\s{2,}/g, " ").trim(),
+          );
           let newDlgTgt = applyLanguageSpecialCleanup(
             joinTargetParts(aligned.rows.map((r) => r.targetLanguage), rule),
             rule.langCode,
           ).trim();
 
-          // If the last matched script row spanned across an inline `《ArticleTitle》` (`nextUnit`), peel the title & stash post-`》` Chinese tail!
+          // If the last matched script row spanned across an inline `《ArticleTitle》` OR combined intro + opening of `nextUnit` God's words in one cell, peel it!
           const lastSpanRow = aligned.rows[aligned.rows.length - 1];
           if (
             nextUnit?.kind === "god_words_block" &&
             nextUnit.seg.bodyZh &&
-            lastSpanRow?.chinese.includes(nextUnit.seg.bodyZh)
+            lastSpanRow?.chinese.includes(nextUnit.seg.bodyZh.slice(0, Math.min(12, nextUnit.seg.bodyZh.length)))
           ) {
-            const escBodyZh = nextUnit.seg.bodyZh.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const mCrossZh = new RegExp(`《?${escBodyZh}》?([^《》]*)$`).exec(newDlgZh);
-            if (mCrossZh && mCrossZh[1]) {
-              carryOverZhPrefix = mCrossZh[1];
+            if (nextIsInlineBookTitle && lastSpanRow.chinese.includes(nextUnit.seg.bodyZh)) {
+              const escBodyZh = nextUnit.seg.bodyZh.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const mCrossZh = new RegExp(`《?${escBodyZh}》?([^《》]*)$`).exec(newDlgZh);
+              if (mCrossZh && mCrossZh[1]) {
+                carryOverZhPrefix = mCrossZh[1];
+              }
+              newDlgZh = newDlgZh.replace(new RegExp(`《?${escBodyZh}》?[^《》]*$`), "").trim();
+              newDlgEn = newDlgEn.replace(/([:：]\s*)[“"«][^”"»]{1,120}[”"»]\s*[.]?\s*$/u, "$1").trim();
+              newDlgTgt = newDlgTgt
+                .replace(/([:：]\s*)(?:«[^»]{1,120}»|“[^”]{1,120}”|"[^"]{1,120}"|《[^》]{1,120}》)\s*[.。]?\s*$/u, "$1")
+                .trim();
+            } else if (!nextIsInlineBookTitle) {
+              const godProbeZh = nextUnit.seg.bodyZh.slice(0, Math.min(10, nextUnit.seg.bodyZh.length));
+              const gPosZh = newDlgZh.lastIndexOf(godProbeZh);
+              if (gPosZh > 0) {
+                newDlgZh = newDlgZh.slice(0, gPosZh).replace(/[“"«「『\s]+$/u, "").trim();
+                newDlgEn = newDlgEn.replace(/([:：,]\s*)[“"«][\s\S]*$/u, "$1").trim();
+                newDlgTgt = newDlgTgt.replace(/([:：,]\s*)(?:«|“|")[\s\S]*$/u, "$1").trim();
+              }
             }
-            newDlgZh = newDlgZh.replace(new RegExp(`《?${escBodyZh}》?[^《》]*$`), "").trim();
-            newDlgEn = newDlgEn.replace(/([:：]\s*)[“"«][^”"»]{1,120}[”"»]\s*[.]?\s*$/u, "$1").trim();
-            newDlgTgt = newDlgTgt
-              .replace(/([:：]\s*)(?:«[^»]{1,120}»|“[^”]{1,120}”|"[^"]{1,120}"|《[^》]{1,120}》)\s*[.。]?\s*$/u, "$1")
-              .trim();
           }
 
           // Preserve closing quote at end of human speech/prayer if old narration closed it and subtitle omitted it
@@ -1700,9 +1969,47 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
             newDlgTgt = `${newDlgTgt}${rule.doubleClose}`;
           }
 
-          const zhNarChanged = Boolean(newDlgZh) && normMatchKey(newDlgZh) !== normMatchKey(refZh);
-          const enNarChanged = Boolean(newDlgEn) && normMatchKey(newDlgEn) !== normMatchKey(refEn);
-          const tgtNarChanged = Boolean(newDlgTgt) && normMatchKey(newDlgTgt) !== normMatchKey(oldNar);
+          // Preserve leading bridge comma/semicolon after a preceding inline quote (e.g. `“……”，我赶紧找到...` where subtitle row starts without `，`)
+          if (ui > 0 && units[ui - 1]?.kind === "god_words_block") {
+            const leadZhBridge = /^([，,、；;]+)/.exec(refZh.trim())?.[1] ?? "";
+            if (leadZhBridge && newDlgZh && !/^[，,、；;。！？!?]/.test(newDlgZh)) {
+              newDlgZh = `${leadZhBridge}${newDlgZh}`;
+            }
+            const leadEnBridge = /^([,;]\s*)/.exec(refEn.trim())?.[1] ?? "";
+            if (leadEnBridge && newDlgEn && !/^[,;.!?]/.test(newDlgEn)) {
+              newDlgEn = `${leadEnBridge.trim()} ${newDlgEn}`;
+            }
+            const leadTgtBridge = /^([,，;；]\s*)/.exec(oldNar.trim())?.[1] ?? "";
+            if (leadTgtBridge && newDlgTgt && !/^[,，;；.。!?！？]/.test(newDlgTgt)) {
+              newDlgTgt = noSpaceLang ? `${leadTgtBridge.trim()}${newDlgTgt}` : `${leadTgtBridge.trim()} ${newDlgTgt}`;
+            }
+          }
+
+          // Preserve quote-introducing colon when narration directly introduces an inline God's words quote without its own speaker prefix,
+          // while the video subtitle script ended that line with a period (because "全能神说：" was a separate title card in the video)
+          if (
+            nextUnit?.kind === "god_words_block" &&
+            !nextIsInlineBookTitle &&
+            !(parsedOld.scriptureSlots[nextUnit.godIdx]?.speakerPrefix?.trim())
+          ) {
+            if (/[：:]\s*$/.test(refZh) && /[。.]\s*$/.test(newDlgZh)) {
+              newDlgZh = newDlgZh.replace(/[。.]\s*$/, "：");
+            }
+            if (/:\s*$/.test(refEn) && /\.\s*$/.test(newDlgEn)) {
+              newDlgEn = newDlgEn.replace(/\.\s*$/, ":");
+            }
+            if (/:\s*$/.test(oldNar) && /\.\s*$/.test(newDlgTgt)) {
+              newDlgTgt = newDlgTgt.replace(/\.\s*$/, rule.langCode === "fr" ? " :" : ":");
+            }
+          }
+
+          const zhNarChanged = Boolean(newDlgZh) && !sameTextModuloWhitespace(newDlgZh, refZh);
+          const tgtNarChanged = Boolean(newDlgTgt) && !sameTextModuloWhitespace(newDlgTgt, oldNar);
+          const baseEnAlsoDiffers = Boolean(unit.enText) && !sameTextModuloWhitespace(unit.enText, refEn);
+          const enNarChanged =
+            Boolean(newDlgEn) &&
+            !sameTextModuloWhitespace(newDlgEn, refEn) &&
+            (zhNarChanged || tgtNarChanged || baseEnAlsoDiffers);
 
           if (zhNarChanged) updatedZhNarMap.set(unit.narIdx, newDlgZh);
           if (enNarChanged) updatedEnNarMap.set(unit.narIdx, newDlgEn);
@@ -1808,6 +2115,25 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
             updatedBody = stripOuterDoubleQuotes(gRes.targetText).trim();
             notes.push(gRes.note);
             if (gRes.comment) comments.push(gRes.comment);
+
+            // Sync Chinese & English blue God's words to canonical single-article text (unless explicit editorial pronoun comment overrides)
+            const hasExplicitPronounComment = /^中英底稿批注：[\s\S]*(?:人称|改主语|主语|pronoun)/i.test(baseEditorialHint);
+            if (!hasExplicitPronounComment) {
+              if (gRes.chineseText) {
+                let canonZh = stripOuterDoubleQuotes(gRes.chineseText).trim();
+                canonZh = normalizeBlockInnerQuotes([canonZh], ZH_INNER_QUOTE_RULE)[0] ?? canonZh;
+                if (canonZh && !sameTextModuloWhitespace(canonZh, seg.bodyZh || "")) {
+                  updatedZhGodMap.set(unit.godIdx, canonZh);
+                }
+              }
+              if (gRes.englishText) {
+                let canonEn = normalizeEnglishProseQuotes(stripOuterDoubleQuotes(gRes.englishText).trim());
+                canonEn = normalizeBlockInnerQuotes([canonEn], EN_CURLY_QUOTE_RULE)[0] ?? canonEn;
+                if (canonEn && !sameTextModuloWhitespace(canonEn, seg.bodyEn || "")) {
+                  updatedEnGodMap.set(unit.godIdx, canonEn);
+                }
+              }
+            }
           }
         }
       }
@@ -1838,6 +2164,31 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
         updatedInlineCite = isValidTranslatedCite
           ? fmtCite.replace(/\.\s*$/, "").trim()
           : (oldSlot?.oldCitation || "").replace(/\.\s*$/, "").trim();
+
+        // Sync Col 0 (Chinese) and Col 1 (English) inline citations to catalog's canonical article title when updated
+        if (catalog) {
+          const matchedArt = findArticleInCatalog(catalog.articles, citeRaw, seg.citationZh || "", seg.citationEn || "");
+          if (matchedArt) {
+            const canonZhCite = (matchedArt.zhBracketCite || "").trim();
+            if (canonZhCite.startsWith("《") && seg.citationZh && canonZhCite !== seg.citationZh.trim()) {
+              updatedZhCiteMap.set(unit.godIdx, canonZhCite);
+            }
+            const rawEnTitle = normalizeEnglishProseQuotes((matchedArt.enTitle || "").trim().replace(/\.\s*$/, ""));
+            const curEnCite = (seg.citationEn || "").trim();
+            if (rawEnTitle && curEnCite) {
+              let canonEnCite = "";
+              if (/^\(The Word,/i.test(rawEnTitle)) {
+                canonEnCite = rawEnTitle;
+              } else if (!/^[（(]/.test(rawEnTitle)) {
+                const mEnLead = /^(\(The Word,\s*Vol\.\s*\d+\.(?:\s*[^.)]+\.)\s*)([^.)]+)(\))$/i.exec(curEnCite);
+                if (mEnLead) canonEnCite = `${mEnLead[1]}${rawEnTitle}${mEnLead[3]}`;
+              }
+              if (canonEnCite && canonEnCite !== curEnCite) {
+                updatedEnCiteMap.set(unit.godIdx, canonEnCite);
+              }
+            }
+          }
+        }
       }
 
       // Ensure space before consecutive second quote when no narration intervened (e.g. `. « `)
@@ -1845,9 +2196,17 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
         runs[runs.length - 1].text += " ";
       }
 
-      const spkPrefix = oldSlot?.speakerPrefix || "";
-      const openQuote = rule.doubleOpen || "“";
-      const closeQ = rule.doubleClose || "”";
+      const spkPrefix =
+        rule.langCode === "ko" && oldSlot?.speakerPrefix
+          ? oldSlot.speakerPrefix
+              .replace(/전능하신\s*하나님이\s*말씀하셨다\.?(\s*)$/, "전능하신 하나님께서 말씀하셨습니다.$1")
+              .replace(/(?<!전능하신\s*)하나님이\s*말씀하셨다\.?(\s*)$/, "하나님께서 말씀하셨습니다.$1")
+          : oldSlot?.speakerPrefix || "";
+      const hasInlineCite = Boolean(updatedInlineCite);
+      const openQuote =
+        (!hasInlineCite && rule.noCitationDoubleOpen ? rule.noCitationDoubleOpen : rule.doubleOpen) || "“";
+      const closeQ =
+        (!hasInlineCite && rule.noCitationDoubleClose ? rule.noCitationDoubleClose : rule.doubleClose) || "”";
       const pChar = rule.sentencePeriodChar ?? ".";
       const endsQuestionOrBang = /[!?！？…]$/u.test(updatedBody);
 
@@ -1955,19 +2314,28 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
   const unchanged =
     targetAfter === oldTarget.trim() && cellRunsStyleMatchesCanonical(oldRow.cells[2], runs, bodySz);
 
+  const baseOrOldZhCell = mode === "scripture_only" && baseRow ? baseRow.cells[0] : oldRow.cells[0];
+  const baseOrOldEnCell = mode === "scripture_only" && baseRow ? baseRow.cells[1] : oldRow.cells[1];
+
   const zhColUpdated = replaceNarrationGroupsInSourceCell(
-    oldRow.cells[0],
+    baseOrOldZhCell,
     updatedZhNarMap,
+    updatedZhGodMap,
     "宋体",
-    oldRow.cells[0]?.maxSzHalfPt || 24,
+    baseOrOldZhCell?.maxSzHalfPt || 24,
+    21,
     false,
+    updatedZhCiteMap,
   );
   const enColUpdated = replaceNarrationGroupsInSourceCell(
-    oldRow.cells[1],
+    baseOrOldEnCell,
     updatedEnNarMap,
+    updatedEnGodMap,
     "Times New Roman",
-    oldRow.cells[1]?.maxSzHalfPt || 24,
+    baseOrOldEnCell?.maxSzHalfPt || 24,
+    21,
     true,
+    updatedEnCiteMap,
   );
 
   return {

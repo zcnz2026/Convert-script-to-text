@@ -132,12 +132,14 @@ export function alignParagraphToScriptRows(
   paraEn: string,
   scriptRows: ExtendedScriptRow[],
   cursor: number,
-  opts: { minStartScore?: number } = {},
+  opts: { minStartScore?: number; nextAnchor?: { zh?: string; en?: string } } = {},
 ): { span: AlignedScriptSpan; nextCursor: number } {
   const cleanZh = cleanSpeakerPrefixFromZh(paraZh);
   const cleanEn = cleanSpeakerPrefixFromEn(paraEn);
   const targetKeyZh = normMatchKey(cleanZh);
   const targetKeyEn = normMatchKey(cleanEn);
+  const nextAnchorZh = normMatchKey(cleanSpeakerPrefixFromZh(opts.nextAnchor?.zh || ""));
+  const nextAnchorEn = normMatchKey(cleanSpeakerPrefixFromEn(opts.nextAnchor?.en || ""));
   const minStartScore = opts.minStartScore ?? 0.28;
 
   if ((!targetKeyZh && !targetKeyEn) || cursor >= scriptRows.length) {
@@ -153,6 +155,15 @@ export function alignParagraphToScriptRows(
       const rZh = normMatchKey(r.chinese);
       const rEn = normMatchKey(r.english);
       if (!rZh && !rEn) continue;
+      const fcTrim = (r.filterCategory || "").trim();
+      if (
+        targetKeyZh.length > 12 &&
+        rZh.length < targetKeyZh.length * 0.4 &&
+        /^(?:caption|subtitle)$/i.test((r.character || "").trim()) &&
+        /^(?:期号|主播名|频道名|频道标题|栏目名|栏目标题|.*国家名|.*人名|.*图解)$/.test(fcTrim)
+      ) {
+        continue;
+      }
 
       let score = 0;
       if (rZh && targetKeyZh) {
@@ -189,7 +200,11 @@ export function alignParagraphToScriptRows(
   let best = findBestStartInRange(cursor, Math.min(scriptRows.length, cursor + 55));
   if (best.idx < 0 || best.score < Math.max(0.4, minStartScore)) {
     const wide = findBestStartInRange(cursor, scriptRows.length);
-    if (wide.score > best.score) best = wide;
+    // Require high confidence (>= 0.72) when jumping > 80 rows ahead so unaligned headings never leap to the end of the script
+    const isFarJump = wide.idx - cursor > 80;
+    if (wide.score > best.score && (!isFarJump || wide.score >= 0.72)) {
+      best = wide;
+    }
   }
 
   const bestStart = best.idx;
@@ -222,7 +237,7 @@ export function alignParagraphToScriptRows(
       const fcTrim = (r.filterCategory || "").trim();
       const isGraphicCard =
         /^(?:caption|subtitle)$/i.test(chTrim) ||
-        /^(?:期号|主播名|频道名|频道标题|栏目名|栏目标题|.*图解)$/.test(fcTrim);
+        /^(?:期号|主播名|频道名|频道标题|栏目名|栏目标题|.*国家名|.*人名|.*图解)$/.test(fcTrim);
       const isShortBackchannel =
         (rZh.length <= 3 && /^(?:嗯|哦|啊|噢)[。！，….]*$/.test((r.chinese || "").trim())) ||
         /^(?:mmm|mm-hmm|uh-huh|oh)[.!?,…]*$/i.test((r.english || "").trim());
@@ -235,6 +250,23 @@ export function alignParagraphToScriptRows(
           endCursor = j + 1;
           continue;
         }
+      }
+    }
+
+    // Hard next-paragraph anchor barrier: never swallow a row that clearly opens the NEXT paragraph!
+    if (matched.length > 0 && (nextAnchorZh.length >= 5 || nextAnchorEn.length >= 10)) {
+      const hitsNextZh =
+        nextAnchorZh.length >= 5 &&
+        rZh.length >= 4 &&
+        nextAnchorZh.startsWith(rZh.slice(0, Math.min(8, rZh.length, nextAnchorZh.length))) &&
+        !targetKeyZh.endsWith(rZh.slice(-Math.min(6, rZh.length)));
+      const hitsNextEn =
+        nextAnchorEn.length >= 10 &&
+        rEn.length >= 8 &&
+        nextAnchorEn.startsWith(rEn.slice(0, Math.min(14, rEn.length, nextAnchorEn.length))) &&
+        !targetKeyEn.endsWith(rEn.slice(-Math.min(10, rEn.length)));
+      if (hitsNextZh || hitsNextEn) {
+        break;
       }
     }
 
@@ -254,16 +286,16 @@ export function alignParagraphToScriptRows(
         remZh.length > 0 &&
         (remZh.includes(zhProbe) ||
           remZh.includes(zhProbeTail) ||
-          similarityScore(rZh, remZh.slice(0, rZh.length + 36)) >= 0.42);
+          similarityScore(rZh, remZh.slice(0, rZh.length + 36)) >= 0.45);
 
-      const enProbe = rEn.slice(0, Math.min(10, rEn.length));
-      const enProbeTail = rEn.slice(-Math.min(10, rEn.length));
+      const enProbe = rEn.slice(0, Math.min(12, rEn.length));
+      const enProbeTail = rEn.slice(-Math.min(12, rEn.length));
       enBelongs =
         rEn.length >= 6 &&
         remEn.length > 0 &&
         (remEn.includes(enProbe) ||
           remEn.includes(enProbeTail) ||
-          similarityScore(rEn, remEn.slice(0, rEn.length + 48)) >= 0.42);
+          similarityScore(rEn, remEn.slice(0, rEn.length + 48)) >= 0.64);
 
       const atEndOfTarget =
         (targetKeyZh.length > 0 && coveredZhLen >= targetKeyZh.length * 0.88) ||
@@ -305,11 +337,11 @@ export function alignParagraphToScriptRows(
 
     if (
       (targetKeyZh.length >= 6 &&
-        normMatchKey(accZh).length >= targetKeyZh.length * 0.985 &&
+        normMatchKey(accZh).length >= targetKeyZh.length * 0.85 &&
         normMatchKey(accZh).endsWith(targetKeyZh.slice(-Math.min(8, targetKeyZh.length)))) ||
       (!targetKeyZh &&
         targetKeyEn.length >= 10 &&
-        normMatchKey(accEn).length >= targetKeyEn.length * 0.985 &&
+        normMatchKey(accEn).length >= targetKeyEn.length * 0.85 &&
         normMatchKey(accEn).endsWith(targetKeyEn.slice(-Math.min(12, targetKeyEn.length))))
     ) {
       break;
@@ -548,13 +580,14 @@ function threePointProbeParagraphs(
   return hit ? hit.paragraph : null;
 }
 
-function cropTargetToQuoteBoundaries(
+function cropTrilingualParagraphToQuoteBoundaries(
   fullTarget: string,
   fullEn: string,
   fullZh: string,
   searchEn: string,
   searchZh: string,
-): string {
+  opts?: { isBeforeEllipsis?: boolean },
+): { target: string; chinese: string; english: string } {
   const normDocEn = normMatchKey(searchEn);
   const normLibEn = normMatchKey(fullEn);
   const normDocZh = normMatchKey(searchZh);
@@ -574,7 +607,7 @@ function cropTargetToQuoteBoundaries(
         normLibZh.endsWith(normDocZh.slice(-Math.min(10, normDocZh.length))) &&
         Math.abs(normLibZh.length - normDocZh.length) <= Math.max(6, Math.round(normDocZh.length * 0.08))))
   ) {
-    return workingTgt;
+    return { target: workingTgt, chinese: workingZh, english: workingEn };
   }
 
   // Step A: Bilingual sentence-window slicing (supports 3-column ZH+EN+Target AND 2-column ZH+Target, plus revised draft wording!)
@@ -603,7 +636,7 @@ function cropTargetToQuoteBoundaries(
     const mapOne = (rIdx: number, isEnd: boolean): number => {
       if (rIdx === 0 && !isEnd) return 0;
       if (rIdx >= refSents.length - 1 && isEnd) return tgtSents.length - 1;
-      if (refSents.length === tgtSents.length) return rIdx;
+      const sameTotalSents = refSents.length === tgtSents.length;
       const totalRef = Math.max(1, refSents.reduce((acc, s) => acc + s.length, 0));
       const totalTgt = Math.max(1, tgtSents.reduce((acc, s) => acc + s.length, 0));
       const refChars = refSents.slice(0, isEnd ? rIdx + 1 : rIdx).reduce((acc, s) => acc + s.length, 0);
@@ -613,6 +646,10 @@ function cropTargetToQuoteBoundaries(
         : /[!！][”"»“'’）)]?$/.test(refSents[rIdx] ?? "")
           ? "!"
           : ".";
+      const refSentShare = (refSents[rIdx]?.length ?? 0) / totalRef;
+      const adjRefIdx = isEnd ? rIdx + 1 : rIdx - 1;
+      const hasAdjRef = adjRefIdx >= 0 && adjRefIdx < refSents.length;
+      const adjRefShare = hasAdjRef ? (refSents[adjRefIdx]?.length ?? 0) / totalRef : 0;
       let bestT = 0;
       let bestDist = Infinity;
       let cumTgt = 0;
@@ -625,7 +662,15 @@ function cropTargetToQuoteBoundaries(
             ? "!"
             : ".";
         const punctBonus = isEnd && tgtPunct === refPunct ? -0.018 : 0;
-        const dist = Math.abs(r - targetRatio) + punctBonus;
+        const tgtSentShare = tgtSents[ti].length / totalTgt;
+        const lenPenalty = Math.abs(tgtSentShare - refSentShare) * 0.55;
+        const adjTgtIdx = isEnd ? ti + 1 : ti - 1;
+        const adjPenalty =
+          hasAdjRef && adjTgtIdx >= 0 && adjTgtIdx < tgtSents.length
+            ? Math.abs(tgtSents[adjTgtIdx].length / totalTgt - adjRefShare) * 0.25
+            : 0;
+        const sameIdxBonus = sameTotalSents && ti === rIdx ? -0.005 : 0;
+        const dist = Math.abs(r - targetRatio) + punctBonus + lenPenalty + adjPenalty + sameIdxBonus;
         if (dist < bestDist) {
           bestDist = dist;
           bestT = ti;
@@ -635,7 +680,18 @@ function cropTargetToQuoteBoundaries(
       return bestT;
     };
     const tS = mapOne(rStart, false);
-    const tE = Math.max(tS, mapOne(rEnd, true));
+    let tE = Math.max(tS, mapOne(rEnd, true));
+    // Symmetrically preserve or exclude trailing parenthetical congregation responses (e.g. "(Sì.)", "(No, non lo erano.)", "(Diedero la vita.)")
+    const quoteEndsWithParen =
+      /[（(][^()（）]{1,45}[)）]\s*[”"»』'.。!?]*$/u.test((searchZh || "").trim()) ||
+      /\([^()]{1,65}\)\s*[”"»'.!?]*$/u.test((searchEn || "").trim());
+    const isStandaloneParenSent = (sent: string | undefined) =>
+      Boolean(sent && /^[（(][^()（）]{1,65}[)）][.!?。！？]?$/u.test(sent.trim()));
+    if (quoteEndsWithParen && !/[)）][.!?。！？]?$/u.test(tgtSents[tE] ?? "") && isStandaloneParenSent(tgtSents[tE + 1])) {
+      tE += 1;
+    } else if (!quoteEndsWithParen && tE > tS && isStandaloneParenSent(tgtSents[tE])) {
+      tE -= 1;
+    }
     return { tStart: tS, tEnd: tE };
   };
 
@@ -645,13 +701,13 @@ function cropTargetToQuoteBoundaries(
       const headProbes = [
         normDocEn.slice(0, Math.min(24, normDocEn.length)),
         normDocEn.length >= 42 ? normDocEn.slice(18, 42) : "",
-        normDocEn.slice(0, Math.min(12, normDocEn.length)),
-      ].filter((p) => p.length >= 8);
+        ...(normDocEn.length < 24 ? [normDocEn.slice(0, Math.min(14, normDocEn.length))] : []),
+      ].filter((p) => p.length >= 10);
       const tailProbes = [
         normDocEn.slice(-Math.min(24, normDocEn.length)),
         normDocEn.length >= 42 ? normDocEn.slice(-42, -18) : "",
-        normDocEn.slice(-Math.min(12, normDocEn.length)),
-      ].filter((p) => p.length >= 8);
+        ...(normDocEn.length < 24 ? [normDocEn.slice(-Math.min(14, normDocEn.length))] : []),
+      ].filter((p) => p.length >= 10);
 
       let sStart = -1;
       let sStartLiteral = false;
@@ -751,8 +807,54 @@ function cropTargetToQuoteBoundaries(
           workingTgt = slicedTgt;
           workingEn = slicedEn;
           if (zhSents.length >= 2) {
-            const zS = Math.min(zhSents.length - 1, Math.round((sStart / enSents.length) * zhSents.length));
-            const zE = Math.max(zS, Math.min(zhSents.length - 1, Math.round(((sEnd + 1) / enSents.length) * zhSents.length) - 1));
+            let zS = -1;
+            let zE = -1;
+            if (normDocZh.length >= 6) {
+              const zhp = normDocZh.slice(0, Math.min(10, normDocZh.length));
+              const ztp = normDocZh.slice(-Math.min(10, normDocZh.length));
+              for (let zi = 0; zi < zhSents.length; zi += 1) {
+                const curLen = normMatchKey(zhSents[zi]).length;
+                const win = normMatchKey(zhSents.slice(zi, zi + 3).join(""));
+                const pos = win.indexOf(zhp);
+                if (pos >= 0 && pos < Math.max(1, curLen)) {
+                  zS = zi;
+                  break;
+                }
+              }
+              for (let zi = zhSents.length - 1; zi >= Math.max(0, zS); zi -= 1) {
+                const prevLen = normMatchKey(zhSents.slice(Math.max(0, zi - 2), zi).join("")).length;
+                const win = normMatchKey(zhSents.slice(Math.max(0, zi - 2), zi + 1).join(""));
+                const lastPos = win.lastIndexOf(ztp);
+                if (lastPos >= 0 && lastPos + ztp.length > prevLen) {
+                  zE = zi;
+                  break;
+                }
+              }
+            }
+            if (zS < 0 && qZhSents.length > 0) {
+              let topSim = 0;
+              zhSents.forEach((zs, zi) => {
+                const sim = similarityScore(qZhSents[0], zs);
+                if (sim > topSim) {
+                  topSim = sim;
+                  if (sim >= 0.36) zS = zi;
+                }
+              });
+            }
+            if (zE < 0 && qZhSents.length > 0) {
+              let topSim = 0;
+              for (let zi = Math.max(0, zS); zi < zhSents.length; zi += 1) {
+                const sim = similarityScore(qZhSents[qZhSents.length - 1], zhSents[zi]);
+                if (sim > topSim) {
+                  topSim = sim;
+                  if (sim >= 0.36) zE = zi;
+                }
+              }
+            }
+            if (zS < 0) zS = Math.min(zhSents.length - 1, Math.round((sStart / enSents.length) * zhSents.length));
+            if (zE < zS) {
+              zE = Math.max(zS, Math.min(zhSents.length - 1, Math.round(((sEnd + 1) / enSents.length) * zhSents.length) - 1));
+            }
             workingZh = zhSents.slice(zS, zE + 1).join("");
           }
           slicedByEn = true;
@@ -848,16 +950,12 @@ function cropTargetToQuoteBoundaries(
   for (const plen of [24, 16, 10]) {
     if (cleanQEn.length >= plen) {
       const p = lowWorkEn.indexOf(cleanQEn.slice(0, plen).toLowerCase());
-      if (p > 0 && p <= 130) {
+      if (p > 0 && !/[.!?][”"»“'’)]?\s+$/.test(workingEn.slice(0, p))) {
         rawEnPos = p;
         break;
       }
     }
   }
-  const droppedEnPrefix =
-    rawEnPos > 0 && !/[.!?][”"»“'’)]?\s+$/.test(workingEn.slice(0, rawEnPos))
-      ? workingEn.slice(0, rawEnPos)
-      : "";
   let droppedZhPrefix = "";
   for (const [zStartOff, zlen] of [
     [0, 8],
@@ -867,29 +965,109 @@ function cropTargetToQuoteBoundaries(
   ] as const) {
     if (searchZh.length >= zStartOff + zlen) {
       const zp = workingZh.indexOf(searchZh.slice(zStartOff, zStartOff + zlen));
-      if (zp > zStartOff && zp <= 60) {
+      if (zp > zStartOff) {
         const candPre = workingZh.slice(0, zp - zStartOff);
         if (!/[。！？!?]/.test(candPre)) {
           droppedZhPrefix = candPre;
+          break;
         }
-        break;
       }
     }
   }
+  // Guard against false mid-sentence chop when updated canonical English inverted clause order
+  // (e.g. "Regardless of whether..., parents should not..." vs old draft "parents should not..., whether...")
+  // while Chinese confirms the quote begins right at the start of the sentence (after at most a short connective)!
+  const zhStartsAtSentenceHead = Boolean(
+    workingZh &&
+      searchZh.length >= 6 &&
+      droppedZhPrefix.length <= 10 &&
+      (workingZh.indexOf(searchZh.slice(0, Math.min(6, searchZh.length))) >= 0 &&
+        workingZh.indexOf(searchZh.slice(0, Math.min(6, searchZh.length))) <= 10),
+  );
+  let droppedEnPrefix =
+    rawEnPos > 0 &&
+    !(zhStartsAtSentenceHead && rawEnPos > 36) &&
+    !/[.!?][”"»“'’)]?\s+$/.test(workingEn.slice(0, rawEnPos))
+      ? workingEn.slice(0, rawEnPos)
+      : "";
+  if (!droppedEnPrefix && zhStartsAtSentenceHead && rawEnPos > 36) {
+    rawEnPos = -1;
+  }
 
   if (droppedEnPrefix || droppedZhPrefix || (enHeadPos > 0 && enHeadPos <= 90 && !/[.!?]/.test(workingEn.slice(0, enHeadPos)))) {
-    const hasDroppedColon = droppedEnPrefix.includes(":") || droppedZhPrefix.includes("：");
-    const hasDroppedCommaOrIntro =
-      /^[^.!?\n]{1,85}[,，]\s*(?:and\s+that\s+is\s+that\s+)?$/iu.test(droppedEnPrefix) ||
-      (droppedZhPrefix.length > 0 && droppedZhPrefix.length <= 24);
+    const capRef = cleanQEn || "A";
+    const enBoundaryCount = (droppedEnPrefix.match(/[,;—–:]/g) ?? []).length;
+    const zhBoundaryCount = (droppedZhPrefix.match(/[，,；;—–：:]/g) ?? []).length;
+    const isMultiClauseMidSentenceHead =
+      (droppedEnPrefix.length > 48 && enBoundaryCount >= 2) ||
+      (droppedZhPrefix.length > 18 && zhBoundaryCount >= 2);
 
-    if (hasDroppedColon) {
+    const hasDroppedColon = !isMultiClauseMidSentenceHead && (droppedEnPrefix.includes(":") || droppedZhPrefix.includes("："));
+    const hasDroppedCommaOrIntro =
+      !isMultiClauseMidSentenceHead &&
+      (/^[^.!?\n]{1,85}[,，]\s*(?:and\s+that\s+is\s+that\s+)?$/iu.test(droppedEnPrefix) ||
+        (droppedZhPrefix.length > 0 && droppedZhPrefix.length <= 24));
+
+    if (isMultiClauseMidSentenceHead) {
+      const tgtHeadSents = splitSents(workingTgt);
+      const enHeadSents = splitSents(workingEn);
+      const zhHeadSents = splitZhSents(workingZh);
+      const firstTgtSent = tgtHeadSents[0] ?? workingTgt;
+      const suffixTgtAfterFirst = tgtHeadSents.length > 1 ? ` ${tgtHeadSents.slice(1).join(" ").trim()}` : "";
+      const firstEnSent = enHeadSents[0] ?? workingEn;
+      const firstZhSent = zhHeadSents[0] ?? workingZh;
+
+      const headRatio =
+        rawEnPos > 0 && firstEnSent.length > rawEnPos
+          ? rawEnPos / firstEnSent.length
+          : droppedZhPrefix.length > 0 && firstZhSent.length > droppedZhPrefix.length
+            ? droppedZhPrefix.length / firstZhSent.length
+            : -1;
+      const refBoundaryCount = rawEnPos > 0 ? enBoundaryCount : zhBoundaryCount;
+      const enSemiCount = (droppedEnPrefix.match(/[;；]/g) ?? []).length;
+      const cutAtSemicolonInEn = /[;；]\s*$/.test(droppedEnPrefix);
+
+      if (headRatio > 0.03 && headRatio < 0.96) {
+        let bestCut = -1;
+        let bestScore = Infinity;
+        let seenBoundaries = 0;
+        let seenSemis = 0;
+        let parenDepth = 0;
+        for (let ti = 0; ti < firstTgtSent.length; ti += 1) {
+          const ch = firstTgtSent[ti];
+          if (ch === "(" || ch === "（") parenDepth += 1;
+          else if ((ch === ")" || ch === "）") && parenDepth > 0) parenDepth -= 1;
+          else if (parenDepth === 0 && /[,，;；—–:]/.test(ch) && ti >= 8 && ti <= firstTgtSent.length - 10) {
+            seenBoundaries += 1;
+            const isSemi = ch === ";" || ch === "；";
+            if (isSemi) seenSemis += 1;
+            const r = (ti + 1) / firstTgtSent.length;
+            if (Math.abs(r - headRatio) <= 0.26) {
+              const idxBonus = refBoundaryCount > 0 && seenBoundaries === refBoundaryCount ? -0.03 : 0;
+              const semiKindBonus = cutAtSemicolonInEn && isSemi ? -0.045 : 0;
+              const semiIdxBonus = cutAtSemicolonInEn && isSemi && enSemiCount > 0 && seenSemis === enSemiCount ? -0.04 : 0;
+              const dist = Math.abs(r - headRatio) + idxBonus + semiKindBonus + semiIdxBonus;
+              if (dist < bestScore) {
+                bestScore = dist;
+                bestCut = ti;
+              }
+            }
+          }
+        }
+        if (bestCut >= 8) {
+          const slicedHead = firstTgtSent.slice(bestCut + 1).trim();
+          if (slicedHead.length >= 10) {
+            workingTgt = `${capitalizeLeadingLetterIfNeeded(slicedHead, capRef)}${suffixTgtAfterFirst}`.trim();
+          }
+        }
+      }
+    } else if (hasDroppedColon) {
       const mColon = /^[^.!?;；\n]{2,120}?[:：]\s*([\s\S]+)$/u.exec(workingTgt);
       const mCommaFallback = /^[^,，.!?:：;；\n]{1,42}[,，]\s*([\s\S]+)$/u.exec(workingTgt);
       if (mColon && mColon[1].trim().length >= 12) {
-        workingTgt = capitalizeLeadingLetterIfNeeded(mColon[1].trim(), cleanQEn || "A");
+        workingTgt = capitalizeLeadingLetterIfNeeded(mColon[1].trim(), capRef);
       } else if (mCommaFallback && mCommaFallback[1].trim().length >= 12) {
-        workingTgt = capitalizeLeadingLetterIfNeeded(mCommaFallback[1].trim(), cleanQEn || "A");
+        workingTgt = capitalizeLeadingLetterIfNeeded(mCommaFallback[1].trim(), capRef);
       }
     } else if (hasDroppedCommaOrIntro) {
       const mComma = /^[^,，.!?:：;；\n]{1,36}[,，]\s*([\s\S]+)$/u.exec(workingTgt);
@@ -898,12 +1076,21 @@ function cropTargetToQuoteBoundaries(
           ? /^[^.!?;；\n]{3,110}?[:：]\s*([\s\S]+)$/u.exec(workingTgt)
           : null;
       if (mComma && mComma[1].trim().length >= 12 && droppedEnPrefix.length <= 42) {
-        workingTgt = capitalizeLeadingLetterIfNeeded(mComma[1].trim(), cleanQEn || "A");
+        workingTgt = capitalizeLeadingLetterIfNeeded(mComma[1].trim(), capRef);
       } else if (mColonAlt && mColonAlt[1].trim().length >= 12) {
-        workingTgt = capitalizeLeadingLetterIfNeeded(mColonAlt[1].trim(), cleanQEn || "A");
+        workingTgt = capitalizeLeadingLetterIfNeeded(mColonAlt[1].trim(), capRef);
       } else if (mComma && mComma[1].trim().length >= 12) {
-        workingTgt = capitalizeLeadingLetterIfNeeded(mComma[1].trim(), cleanQEn || "A");
+        workingTgt = capitalizeLeadingLetterIfNeeded(mComma[1].trim(), capRef);
       }
+    }
+    if (droppedEnPrefix && rawEnPos > 0) {
+      workingEn = capitalizeLeadingLetterIfNeeded(workingEn.slice(rawEnPos).trim(), capRef);
+    } else if (droppedZhPrefix && workingEn) {
+      const mEnConn = /^[^,，.!?:：;；\n]{1,36},\s*([\s\S]{12,})$/u.exec(workingEn);
+      if (mEnConn) workingEn = capitalizeLeadingLetterIfNeeded(mEnConn[1].trim(), capRef);
+    }
+    if (droppedZhPrefix && workingZh.startsWith(droppedZhPrefix)) {
+      workingZh = workingZh.slice(droppedZhPrefix.length).trim();
     }
   }
 
@@ -925,51 +1112,94 @@ function cropTargetToQuoteBoundaries(
 
     let tailRatio = -1;
     let refBoundaryCount = -1;
+    let refSemiCount = -1;
+    let cutAtSemicolon = false;
+    let exactEnEndIdx = -1;
     const lowLastEn = lastEnSent.toLowerCase();
+    const cleanQEnNoSemi = cleanQEnTail.replace(/[;；,，]\s*$/, "").trim();
 
     for (const tlen of [28, 20, 14]) {
-      if (cleanQEnTail.length >= tlen) {
-        const probe = cleanQEnTail.slice(-tlen).toLowerCase();
+      if (cleanQEnNoSemi.length >= tlen) {
+        const probe = cleanQEnNoSemi.slice(-tlen).toLowerCase();
         const pos = lowLastEn.indexOf(probe);
         if (pos >= 0) {
           const endIdx = pos + probe.length;
           if (endIdx < lastEnSent.length - 12 && /^\s*[,;—–:]/.test(lastEnSent.slice(endIdx))) {
+            exactEnEndIdx = endIdx;
             tailRatio = endIdx / lastEnSent.length;
             refBoundaryCount = (lastEnSent.slice(0, endIdx).match(/[,;—–]/g) ?? []).length;
+            const nextDelim = /^\s*([,;—–:])/.exec(lastEnSent.slice(endIdx))?.[1] ?? "";
+            cutAtSemicolon = nextDelim === ";";
+            if (cutAtSemicolon) {
+              refSemiCount = (lastEnSent.slice(0, endIdx).match(/;/g) ?? []).length + 1;
+            }
             break;
           }
         }
       }
     }
 
-    if (tailRatio < 0 && cleanQZhTail.length >= 6 && fullZh) {
-      const zhSents = fullZh.split(/(?<=[。！？!?])\s*/u).filter(Boolean);
-      const tail6 = cleanQZhTail.slice(-6);
-      const hostZhSent = [...zhSents].reverse().find((zs) => zs.includes(tail6)) || fullZh;
-      const zpos = hostZhSent.lastIndexOf(tail6);
-      if (zpos >= 0) {
-        const zEnd = zpos + tail6.length;
-        if (zEnd < hostZhSent.length - 5 && /^[，,；;—–：:]/.test(hostZhSent.slice(zEnd))) {
-          tailRatio = zEnd / hostZhSent.length;
-          refBoundaryCount = (hostZhSent.slice(0, zEnd).match(/[，,；;—–]/g) ?? []).length;
+    // Semicolon-clause fuzzy fallback when old English draft wording was revised (e.g. "must also live" -> "will also go through")
+    if (tailRatio < 0 && cleanQEnNoSemi.length >= 16 && lastEnSent.includes(";")) {
+      const enSemiClauses = lastEnSent.split(";");
+      const qSemiCount = (cleanQEnNoSemi.match(/;/g) ?? []).length;
+      if (enSemiClauses.length > qSemiCount + 1) {
+        const candPrefix = enSemiClauses.slice(0, qSemiCount + 1).join(";");
+        if (similarityScore(cleanQEnNoSemi, candPrefix) >= 0.48) {
+          exactEnEndIdx = candPrefix.length;
+          tailRatio = exactEnEndIdx / lastEnSent.length;
+          refBoundaryCount = (candPrefix.match(/[,;—–]/g) ?? []).length;
+          cutAtSemicolon = true;
+          refSemiCount = qSemiCount + 1;
         }
       }
     }
 
-    if (tailRatio > 0.12 && tailRatio < 0.88) {
+    let exactZhCutPos = -1;
+    let hostZhForCut = "";
+    if (cleanQZhTail.length >= 6 && workingZh) {
+      const zhCandSents = workingZh.split(/(?<=[。！？!?])\s*/u).filter(Boolean);
+      const cleanZhNoPunct = cleanQZhTail.replace(/[，,；;：:]\s*$/, "");
+      for (const zlen of [24, 18, 12, 8, 6]) {
+        if (cleanZhNoPunct.length < zlen) continue;
+        const zProbe = cleanZhNoPunct.slice(-zlen);
+        const host = zhCandSents.find((zs) => zs.includes(zProbe));
+        if (host) {
+          const zpos = host.indexOf(zProbe);
+          const zEnd = zpos + zProbe.length;
+          if (zpos >= 0 && zEnd < host.length - 4 && /^[，,；;—–：:]/.test(host.slice(zEnd))) {
+            hostZhForCut = host;
+            exactZhCutPos = zEnd;
+            if (tailRatio < 0) {
+              tailRatio = zEnd / host.length;
+              refBoundaryCount = (host.slice(0, zEnd).match(/[，,；;—–]/g) ?? []).length;
+              if (/^[；;]/.test(host.slice(zEnd))) cutAtSemicolon = true;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    if (tailRatio > 0.03 && tailRatio < 0.96) {
       let bestCut = -1;
       let bestScore = Infinity;
       let seenBoundaries = 0;
+      let seenSemis = 0;
       let parenDepth = 0;
       for (let ti = 0; ti < lastTgtSent.length; ti += 1) {
         const ch = lastTgtSent[ti];
         if (ch === "(" || ch === "（") parenDepth += 1;
         else if ((ch === ")" || ch === "）") && parenDepth > 0) parenDepth -= 1;
         else if (parenDepth === 0 && /[,，;；—–]/.test(ch) && ti >= 10 && ti <= lastTgtSent.length - 10) {
+          const isSemi = ch === ";" || ch === "；";
+          if (isSemi) seenSemis += 1;
           const r = ti / lastTgtSent.length;
           if (Math.abs(r - tailRatio) <= 0.24) {
             const idxBonus = refBoundaryCount >= 0 && seenBoundaries === refBoundaryCount ? -0.03 : 0;
-            const dist = Math.abs(r - tailRatio) + idxBonus;
+            const semiKindBonus = cutAtSemicolon && isSemi ? -0.045 : 0;
+            const semiIdxBonus = cutAtSemicolon && isSemi && refSemiCount > 0 && seenSemis === refSemiCount ? -0.04 : 0;
+            const dist = Math.abs(r - tailRatio) + idxBonus + semiKindBonus + semiIdxBonus;
             if (dist < bestScore) {
               bestScore = dist;
               bestCut = ti;
@@ -979,17 +1209,32 @@ function cropTargetToQuoteBoundaries(
         }
       }
       if (bestCut > 10) {
-        workingTgt = `${prefixTgtBeforeLast}${lastTgtSent.slice(0, bestCut).trim()}`.trim();
+        const keepSemi = opts?.isBeforeEllipsis && lastTgtSent[bestCut] === ";";
+        workingTgt = `${prefixTgtBeforeLast}${lastTgtSent.slice(0, keepSemi ? bestCut + 1 : bestCut).trim()}`.trim();
+      }
+      if (exactEnEndIdx > 0 && exactEnEndIdx < lastEnSent.length - 8) {
+        const keepEnSemi = opts?.isBeforeEllipsis && lastEnSent[exactEnEndIdx] === ";";
+        const preEn = enFinalSents.length > 1 ? `${enFinalSents.slice(0, -1).join(" ").trim()} ` : "";
+        workingEn = `${preEn}${lastEnSent.slice(0, keepEnSemi ? exactEnEndIdx + 1 : exactEnEndIdx).trim()}`.trim();
+      }
+      if (exactZhCutPos > 0 && hostZhForCut && workingZh.includes(hostZhForCut)) {
+        const hPos = workingZh.indexOf(hostZhForCut);
+        const absEnd = hPos + exactZhCutPos;
+        const nextCh = workingZh[absEnd] ?? "";
+        const keepZhComma = opts?.isBeforeEllipsis && /[，,；;]/.test(nextCh) && /[，,；;]\s*$/.test(searchZh.trim());
+        workingZh = workingZh.slice(0, absEnd + (keepZhComma ? 1 : 0)).trim();
       }
     }
   }
 
-  return workingTgt;
+  return { target: workingTgt, chinese: workingZh, english: workingEn };
 }
 
 export interface GodWordsLookupResult {
   found: boolean;
   targetText: string;
+  chineseText?: string;
+  englishText?: string;
   isTruncatedOrModified: boolean;
   note: string;
   comment?: string;
@@ -1002,6 +1247,7 @@ export function lookupGodWordsInCatalog(
   rule: PunctuationRule,
   specialProfiles: LanguageSpecialRuleProfile[] = [],
   citationHint?: string,
+  internalOpts?: { isBeforeEllipsis?: boolean },
 ): GodWordsLookupResult {
   const cleanZh = zh.replace(/^(?:全能神说|神说|主耶稣说)[：:]\s*/, "").trim();
   const cleanEn = en.replace(/^(?:Almighty God says|God says|The Lord Jesus says):\s*/i, "").trim();
@@ -1009,6 +1255,39 @@ export function lookupGodWordsInCatalog(
 
   const searchZh = stripOuterDoubleQuotes(cleanZh);
   const searchEn = stripOuterDoubleQuotes(cleanEn);
+
+  const resolveCanonicalZhEnForSinglePart = (): { chinese?: string; english?: string } => {
+    if (catalog.articleDocsCache.size === 0) return {};
+    const hEntry = citationHint ? findArticleInCatalog(catalog.articles, citationHint) : null;
+    const hUrls = new Set<string>(hEntry ? [hEntry.docUrl, ...(hEntry.childDocUrls ?? [])].filter(Boolean) : []);
+    const ordered = [
+      ...[...catalog.articleDocsCache.entries()].filter(([u]) => hUrls.has(u)),
+      ...[...catalog.articleDocsCache.entries()].filter(([u]) => !hUrls.has(u)),
+    ];
+    let topCov = -1;
+    let topPara: ArticleParagraph | null = null;
+    for (const [, paras] of ordered) {
+      const hit = matchBestParagraphSpan(paras, searchZh, searchEn);
+      if (hit && hit.paragraph.target.trim() && hit.coverage > topCov) {
+        topCov = hit.coverage;
+        topPara = hit.paragraph;
+        if (topCov >= 0.999) break;
+      }
+    }
+    if (!topPara) return {};
+    const cropped3 = cropTrilingualParagraphToQuoteBoundaries(
+      topPara.target,
+      topPara.english,
+      topPara.chinese,
+      searchEn,
+      searchZh,
+      internalOpts,
+    );
+    return {
+      ...(cropped3.chinese ? { chinese: cropped3.chinese } : {}),
+      ...(cropped3.english ? { english: cropped3.english } : {}),
+    };
+  };
 
   // 0. Check Gemini AI verbatim-verified excerpt cache first (100% substring-verified against canonical .DOCX + length-ratio guarded)
   if (catalog.aiVerifiedExcerpts && catalog.aiVerifiedExcerpts.size > 0) {
@@ -1046,9 +1325,12 @@ export function lookupGodWordsInCatalog(
         : specialComments.length > 0
           ? specialComments.join("；")
           : undefined;
+      const canonZhEn = !hasEllipsis ? resolveCanonicalZhEnForSinglePart() : {};
       return {
         found: true,
         targetText: cleanedTarget,
+        ...(canonZhEn.chinese ? { chineseText: canonZhEn.chinese } : {}),
+        ...(canonZhEn.english ? { englishText: canonZhEn.english } : {}),
         isTruncatedOrModified: aiHit.hasEllipsisOrMod,
         note: aiHit.correctionDetail
           ? `${aiHit.correctionDetail}`
@@ -1070,34 +1352,58 @@ export function lookupGodWordsInCatalog(
       .filter(Boolean);
     if (zhParts.length >= 2) {
       const subTargets: string[] = [];
+      const subZhs: string[] = [];
+      const subEns: string[] = [];
       let allSubFound = true;
+      const extSpkPrefixes = [
+        catalog.godSaysText?.trim(),
+        catalog.commonFixedTerms.get("神说：")?.trim(),
+        catalog.commonFixedTerms.get("主耶稣说：")?.trim(),
+      ].filter((x): x is string => Boolean(x));
+
       for (let pi = 0; pi < zhParts.length; pi += 1) {
+        const isBeforeEll = pi < zhParts.length - 1;
+        // Preserve trailing comma in zhParts[pi] if original searchZh had `，……` right after it!
+        const rawPartZh =
+          isBeforeEll && !/[。！？!?，,；;]$/.test(zhParts[pi]) && searchZh.includes(`${zhParts[pi]}，`)
+            ? `${zhParts[pi]}，`
+            : zhParts[pi];
         const subRes = lookupGodWordsInCatalog(
-          zhParts[pi],
+          rawPartZh,
           enParts[pi] ?? "",
           catalog,
           rule,
           specialProfiles,
           citationHint,
+          { isBeforeEllipsis: isBeforeEll },
         );
         if (!subRes.found || !subRes.targetText) {
           allSubFound = false;
           break;
         }
-        const stripped = stripOuterDoubleQuotes(
-          subRes.targetText
-            .replace(/^(?:[^“"«„「『:：]{1,45}[:：]\s*(?=[“"«„「『]))/u, "")
-            .replace(/\[[a-z]\]/g, ""),
-        ).trim();
+        let subRaw = subRes.targetText.replace(/\[[a-z]\]/g, "").trim();
+        for (const sp of extSpkPrefixes) {
+          if (subRaw.startsWith(sp)) {
+            subRaw = subRaw.slice(sp.length).trim();
+            break;
+          }
+        }
+        const stripped = stripOuterDoubleQuotes(subRaw).trim();
         subTargets.push(stripped);
+        subZhs.push((subRes.chineseText || rawPartZh).trim());
+        subEns.push((subRes.englishText || enParts[pi] || "").trim());
       }
       if (allSubFound && subTargets.length === zhParts.length) {
         const ell = rule.ellipsis || "...";
         const joiner = NO_SPACE_LANGS.has(rule.langCode) ? ell : ` ${ell} `;
         const joined = subTargets.join(joiner).replace(/\s{2,}/g, " ");
+        const joinedZh = subZhs.join("……");
+        const joinedEn = subEns.every(Boolean) ? subEns.join(" … ").replace(/\s{2,}/g, " ") : undefined;
         return {
           found: true,
           targetText: applyLanguageSpecialCleanup(joined, rule.langCode, { isGodWords: true }),
+          ...(joinedZh ? { chineseText: joinedZh } : {}),
+          ...(joinedEn ? { englishText: joinedEn } : {}),
           isTruncatedOrModified: true,
           note: "检测到中间省略号，已分段精准摘取单篇对应原句并拼接省略号",
           comment: "此处涉及中间省略号分段截取，请结合中英底稿复核省略号前后边界",
@@ -1254,7 +1560,15 @@ export function lookupGodWordsInCatalog(
   const looksTruncated = hasEllipsis || bestIsPartial || hasBoundaryDiff || (normDocEn.length > 15 && ratio < 0.82);
 
   if (looksTruncated) {
-    const croppedFallback = cropTargetToQuoteBoundaries(bestTarget, bestEn, bestZh, searchEn, searchZh);
+    const cropped3 = cropTrilingualParagraphToQuoteBoundaries(
+      bestTarget,
+      bestEn,
+      bestZh,
+      searchEn,
+      searchZh,
+      internalOpts,
+    );
+    const croppedFallback = cropped3.target;
 
     const specialComments = collectLanguageSpecialComments(croppedFallback, rule.langCode, {
       isTruncated: true,
@@ -1265,6 +1579,8 @@ export function lookupGodWordsInCatalog(
     return {
       found: true,
       targetText: applyLanguageSpecialCleanup(croppedFallback.replace(/\[[a-z]\]/g, ""), rule.langCode, { isGodWords: true }),
+      ...(cropped3.chinese ? { chineseText: cropped3.chinese } : {}),
+      ...(cropped3.english ? { englishText: cropped3.english } : {}),
       isTruncatedOrModified: true,
       note: `${fromFellowship ? "零散片段/神的交通：" : ""}检测到神话截取/改主语，已按中英底稿截取并标注批注提醒核对`,
       comment: [baseComment, ...specialComments].join("；"),
@@ -1277,6 +1593,12 @@ export function lookupGodWordsInCatalog(
   } else if (/^神说[：:]/.test(zh) || /^God says:/i.test(en)) {
     prefix = catalog.commonFixedTerms.get("神说：") || catalog.godSaysText || "God says:";
   }
+  if (prefix && rule.langCode === "ko") {
+    prefix = prefix
+      .replace(/전능하신\s*하나님이\s*말씀하셨다\.?$/, "전능하신 하나님께서 말씀하셨습니다.")
+      .replace(/(?<!전능하신\s*)하나님이\s*말씀하셨다\.?$/, "하나님께서 말씀하셨습니다.")
+      .replace(/주\s*예수님이\s*말씀하셨다\.?$/, "주 예수님께서 말씀하셨습니다.");
+  }
 
   const cleanedTarget = applyLanguageSpecialCleanup(bestTarget.replace(/\[[a-z]\]/g, ""), rule.langCode, { isGodWords: true });
   const formattedBody =
@@ -1288,9 +1610,14 @@ export function lookupGodWordsInCatalog(
     customProfiles: specialProfiles,
   });
 
+  const fullCleanZh = bestZh.replace(/\[[a-z]\]/g, "").trim();
+  const fullCleanEn = bestEn.replace(/\[[a-z]\]/g, "").trim();
+
   return {
     found: true,
     targetText: formatted,
+    ...(fullCleanZh ? { chineseText: fullCleanZh } : {}),
+    ...(fullCleanEn ? { englishText: fullCleanEn } : {}),
     isTruncatedOrModified: false,
     note: fromFellowship
       ? `已从零散片段/神的交通匹配更新`

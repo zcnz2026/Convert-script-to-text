@@ -446,7 +446,7 @@ function matchCaseLigature(word: string, lowerTarget: string): string {
 export function applyLanguageSpecialCleanup(
   text: string,
   langOrCode: string,
-  ctx: { isTitle?: boolean; isBible?: boolean; isGodWords?: boolean; isHymnLine?: boolean } = {},
+  ctx: { isTitle?: boolean; isAuthor?: boolean; isBible?: boolean; isGodWords?: boolean; isHymnLine?: boolean } = {},
 ): string {
   let out = text ?? "";
   if (!out) return out;
@@ -462,12 +462,12 @@ export function applyLanguageSpecialCleanup(
       if (ch === '"') {
         if (!inStraightQuote) {
           inStraightQuote = true;
-          cleanedStraight += '"';
+          cleanedStraight += "“";
           while (i + 1 < out.length && out[i + 1] === " ") i += 1;
         } else {
           cleanedStraight = cleanedStraight.replace(/ +$/, "");
           inStraightQuote = false;
-          cleanedStraight += '"';
+          cleanedStraight += "”";
         }
       } else {
         cleanedStraight += ch;
@@ -478,8 +478,18 @@ export function applyLanguageSpecialCleanup(
       .replace(/\b(soeur)(s)?\b/gi, (_m, w: string, s: string | undefined) => `${matchCaseLigature(w, "sœur")}${s ?? ""}`)
       .replace(/\b(boeuf)(s)?\b/gi, (_m, w: string, s: string | undefined) => `${matchCaseLigature(w, "bœuf")}${s ?? ""}`)
       .replace(/\bTout Puissant\b/g, "Tout-Puissant")
-      .replace(/([\p{L}])'([\p{L}])/gu, "$1’$2")
+      .replace(/([\p{L}])['ʼ]([\p{L}])/gu, "$1’$2")
+      .replace(/(\b(?:[cdjlmnstCDJLMNST]|qu|Qu))['ʼ](?=[“"«])/gu, "$1’")
       .replace(/“\s+([^“”\n]+?)\s+”/g, "“$1”");
+  } else if (code === "uk") {
+    out = out.replace(/([\p{L}])['ʼ]([\p{L}])/gu, "$1’$2");
+  } else if (code === "ko") {
+    if (!ctx.isGodWords && !ctx.isHymnLine && !ctx.isBible) {
+      out = out
+        .replace(/전능하신\s*하나님이\s*말씀하셨다\./g, "전능하신 하나님께서 말씀하셨습니다.")
+        .replace(/(?<!전능하신\s*)하나님이\s*말씀하셨다\./g, "하나님께서 말씀하셨습니다.")
+        .replace(/주\s*예수님이\s*말씀하셨다\./g, "주 예수님께서 말씀하셨습니다.");
+    }
   } else if (code === "ar") {
     // Ensure standard space after colon before opening quote in Arabic prose
     out = out.replace(/:\s*"(?=\S)/g, ': "');
@@ -503,13 +513,31 @@ export function applyLanguageSpecialCleanup(
   } else if (code === "sr") {
     out = out.replace(/ˮ/g, "”");
   } else if (code === "it") {
-    // Convert straight double quotes to curly quotes in article text
+    if (ctx.isAuthor) {
+      out = out.replace(/^Di(\s+\p{Lu})/u, "di$1");
+    }
+    // 1. Convert Italian elision & intra-word straight apostrophes (dell'Ufficio, un'altra, po', d'"...") to curly ’
+    out = out
+      .replace(/([\p{L}])['ʼ]([\p{L}])/gu, "$1’$2")
+      .replace(/(\b(?:[cdlmnstCDLMNST]|un|Un|po|Po|sant|Sant|bell|Bell|quell|Quell|quest|Quest|nessun|Nessun))['ʼ](?=[\s“"«‘,.!?;:]|$)/gu, "$1’");
+    // 2. Convert straight double quotes to curly “...”
     let open = true;
     out = out.replace(/"/g, () => {
       const q = open ? "“" : "”";
       open = !open;
       return q;
     });
+    // 3. Convert any remaining paired straight single quotes '...' to curly ‘...’
+    if (out.includes("'")) {
+      let sOpenFlag = true;
+      out = out.replace(/'/g, () => {
+        const q = sOpenFlag ? "‘" : "’";
+        sOpenFlag = !sOpenFlag;
+        return q;
+      });
+    }
+    // 4. Ensure single space between colon and opening quote (e.g. ho riflettuto:“Perché -> ho riflettuto: “Perché)
+    out = out.replace(/:\s*(?=“)/g, ": ");
   } else if (code === "el") {
     let open = true;
     out = out.replace(/"/g, () => {

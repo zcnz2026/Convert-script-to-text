@@ -100,6 +100,7 @@ interface PendingExcerptItem {
   fullEnglish: string;
   fullTarget: string;
   hasEllipsis: boolean;
+  isBeforeEllipsis?: boolean;
 }
 
 interface SilentOmissionGroup {
@@ -121,7 +122,13 @@ interface SilentOmissionGroup {
 export function snapSegmentToVerbatimSource(
   candidate: string,
   fullTarget: string,
-  opts?: { startsNewSentence?: boolean; isHeadCropped?: boolean; quotedEnglish?: string },
+  opts?: {
+    startsNewSentence?: boolean;
+    isHeadCropped?: boolean;
+    droppedLeadingConnective?: boolean;
+    isBeforeEllipsis?: boolean;
+    quotedEnglish?: string;
+  },
 ): string | null {
   const cleanCand = (candidate || "")
     .replace(/\[[a-z]\]/g, "")
@@ -188,11 +195,19 @@ export function snapSegmentToVerbatimSource(
     endOrig += mP[0].length;
   }
 
-  // Snap back to sentence-initial capitalized conjunction (e.g. "Nếu ", "Hơn nữa, ") ONLY when source was NOT head-cropped!
+  // If this segment immediately precedes an ellipsis (`……` / `[…]`) and `cleanFull` has a semicolon right here (e.g. French `aussi ;`), preserve it!
+  if (opts?.isBeforeEllipsis) {
+    const mSemi = /^[\s\u00A0]*;/u.exec(cleanFull.slice(endOrig, endOrig + 4));
+    if (mSemi) {
+      endOrig += mSemi[0].length;
+    }
+  }
+
+  // Snap back to sentence-initial capitalized clause (up to 260 chars, e.g. revised multi-clause opening "Si tu consacres..., si tu ne penses..., si ton cœur...") ONLY when source was NOT head-cropped!
   if (opts?.startsNewSentence !== false && !opts?.isHeadCropped && /^\p{Ll}/u.test(cleanFull[startOrig] ?? "")) {
-    const lookbackStart = Math.max(0, startOrig - 28);
+    const lookbackStart = Math.max(0, startOrig - 260);
     const prefixWindow = cleanFull.slice(lookbackStart, startOrig);
-    const mSentHead = /(?:^|[.!?。！？][”"»“')）]?\s+)(\p{Lu}[^.!?。！？\n]{0,22})$/u.exec(prefixWindow);
+    const mSentHead = /(?:^|[.!?。！？][”"»“')）]?\s+)(\p{Lu}[^.!?。！？\n]{0,250})$/u.exec(prefixWindow);
     if (mSentHead) {
       startOrig -= mSentHead[1].length;
     }
@@ -200,8 +215,22 @@ export function snapSegmentToVerbatimSource(
 
   // Include sentence-final punctuation if immediately present in cleanFull (either `.` directly or `.` right after closing quote `”.`)
   let sliced = cleanFull.slice(startOrig, endOrig).trim();
-  // When source quote cropped a leading conjunction/clause (e.g. "En outre, dans..." -> "Dans..."), capitalize the new leading letter if English starts uppercase
   const cleanQEn = stripOuterDoubleQuotes(opts?.quotedEnglish || "").trim();
+
+  // If source dropped a short sentence-initial connective (e.g. `当然，` / `Naturally, ` / `所以，` / `Therefore, `)
+  // yet AI returned from the full sentence start (`"Naturellement, les parents..."` / `"Par conséquent, si les parents..."`), strip that leading connective!
+  if (opts?.droppedLeadingConnective) {
+    const atSentenceStart =
+      startOrig === 0 || /[.!?。！？][”"»“')）]?\s+$/u.test(cleanFull.slice(Math.max(0, startOrig - 6), startOrig));
+    if (atSentenceStart) {
+      const mConn = /^[^,，.!?:：;；“"«„\n]{2,26},\s+([\s\S]{15,})$/u.exec(sliced);
+      if (mConn) {
+        sliced = mConn[1].trim();
+      }
+    }
+  }
+
+  // When source quote cropped a leading conjunction/clause (e.g. "En outre, dans..." -> "Dans..."), capitalize the new leading letter if English starts uppercase
   if (opts?.isHeadCropped && (!cleanQEn || /^\p{Lu}/u.test(cleanQEn))) {
     sliced = sliced.replace(/^(\s*)(\p{Ll})/u, (_m, ws: string, ch: string) => `${ws}${ch.toUpperCase()}`);
   }
@@ -414,6 +443,7 @@ export async function precomputeAiExcerptsIntoCatalog(
               fullEnglish: subPara.english,
               fullTarget: subPara.target,
               hasEllipsis: false,
+              isBeforeEllipsis: pi < zhParts.length - 1,
             });
           }
         }
@@ -541,17 +571,26 @@ export async function precomputeAiExcerptsIntoCatalog(
         for (let si = 0; si < aiHit.segments.length; si += 1) {
           const rawSeg = aiHit.segments[si];
           const startsNew = si === 0 ? !/^(?:\[\.\.\.\]|\[…\]|\(\.\.\.\)|\(…\)|……|\.\.\.|…)/.test(item.quotedChinese) : true;
-          const detectMidSentenceHeadCrop = (): boolean => {
-            if (si > 0) return false;
+          const detectHeadCropDetail = (): { isHeadCropped: boolean; droppedLeadingConnective: boolean } => {
+            if (si > 0) return { isHeadCropped: false, droppedLeadingConnective: false };
             const qEnClean = stripOuterDoubleQuotes(item.quotedEnglish || "").trim();
             const fEnLow = (item.fullEnglish || "").toLowerCase();
             for (const plen of [24, 16, 10]) {
               if (qEnClean.length >= plen) {
                 const pos = fEnLow.indexOf(qEnClean.slice(0, plen).toLowerCase());
-                if (pos === 0) return false;
+                if (pos === 0) return { isHeadCropped: false, droppedLeadingConnective: false };
                 if (pos > 0) {
-                  const before = (item.fullEnglish || "").slice(Math.max(0, pos - 6), pos).trimEnd();
-                  return !/[.!?][”"»“'’)]?$/.test(before);
+                  const beforeWindow = item.fullEnglish || "";
+                  const lastSentEnd = Math.max(
+                    beforeWindow.lastIndexOf(". ", pos),
+                    beforeWindow.lastIndexOf("? ", pos),
+                    beforeWindow.lastIndexOf("! ", pos),
+                  );
+                  const sentStart = lastSentEnd >= 0 ? lastSentEnd + 2 : 0;
+                  const droppedEn = beforeWindow.slice(sentStart, pos);
+                  const isCropped = !/[.!?][”"»“'’)]?$/.test(droppedEn.trimEnd());
+                  const isShortConn = isCropped && /^[^.!?:;\n]{2,26},\s*$/.test(droppedEn);
+                  return { isHeadCropped: isCropped, droppedLeadingConnective: isShortConn };
                 }
               }
             }
@@ -559,19 +598,28 @@ export async function precomputeAiExcerptsIntoCatalog(
             for (const zlen of [8, 5, 3]) {
               if (qZhClean.length >= zlen) {
                 const zpos = (item.fullChinese || "").indexOf(qZhClean.slice(0, zlen));
-                if (zpos === 0) return false;
+                if (zpos === 0) return { isHeadCropped: false, droppedLeadingConnective: false };
                 if (zpos > 0) {
-                  const beforeZh = (item.fullChinese || "").slice(Math.max(0, zpos - 4), zpos).trimEnd();
-                  return !/[。！？!?][”"»“'’）)]?$/.test(beforeZh);
+                  const beforeWindowZh = item.fullChinese || "";
+                  let sentStartZh = zpos;
+                  while (sentStartZh > 0 && !/[。！？!?]/.test(beforeWindowZh[sentStartZh - 1])) {
+                    sentStartZh -= 1;
+                  }
+                  const droppedZh = beforeWindowZh.slice(sentStartZh, zpos);
+                  const isCropped = droppedZh.trim().length > 0;
+                  const isShortConn = isCropped && /^[^。！？!?：:；;\n]{1,10}[，,]\s*$/.test(droppedZh);
+                  return { isHeadCropped: isCropped, droppedLeadingConnective: isShortConn };
                 }
               }
             }
-            return false;
+            return { isHeadCropped: false, droppedLeadingConnective: false };
           };
-          const isHeadCropped = detectMidSentenceHeadCrop();
+          const headCropInfo = detectHeadCropDetail();
           const snapped = snapSegmentToVerbatimSource(rawSeg, item.fullTarget, {
             startsNewSentence: startsNew,
-            isHeadCropped,
+            isHeadCropped: headCropInfo.isHeadCropped,
+            droppedLeadingConnective: headCropInfo.droppedLeadingConnective,
+            isBeforeEllipsis: Boolean(item.isBeforeEllipsis || (item.hasEllipsis && si < aiHit.segments.length - 1)),
             quotedEnglish: item.quotedEnglish,
           });
           if (!snapped) {

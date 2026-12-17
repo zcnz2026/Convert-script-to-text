@@ -140,7 +140,11 @@ export function runExtractScriptureDoc(input: ExtractScriptureDocInput): Workflo
 
     if (semantic === "citation") {
       const prevSem = i > 0 ? classifyDocxRow(baseDocx.rows[i - 1]) : "dialogue";
-      const isDash = prevSem === "hymn_lyrics" || prevSem === "ellipsis";
+      const isDash =
+        prevSem === "god_words" ||
+        prevSem === "hymn_lyrics" ||
+        prevSem === "ellipsis" ||
+        /^(?:——|—|–|─|-)/.test(zh.trim());
       const citeOut = formatArticleCitation(zh || en, prevSem, catalog, rule, isDash);
       const hitCatalog = catalog ? Boolean(findArticleInCatalog(catalog.articles, zh || en, zh, en)) : false;
       previewRows.push({

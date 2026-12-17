@@ -17,7 +17,11 @@ import {
   getLanguageTypographySpec,
   parseSpecialPointsXlsx,
 } from "../src/catalog/special-rules";
-import { buildConfigTemplateXlsx, parseCloudConfigSheets } from "../src/catalog/config-template";
+import { CONFIG_TEMPLATE_SHEET_NAMES, buildConfigTemplateXlsx, parseCloudConfigSheets } from "../src/catalog/config-template";
+import { formatQuotedBlockLines } from "../src/engine/punctuation";
+import { buildUpdatedDocx } from "../src/docx/docx-writer";
+import { packZipEntries } from "../src/docx/zip-codec";
+import { runScriptToArticle } from "../src/workflows/script-to-article";
 import {
   parseArticleCatalogSheet,
   parseBibleLibrarySheet,
@@ -1238,5 +1242,232 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     expect(updater.compareSemver("0.0.1", "0.1.0")).toBe(-1);
     const { APP_VERSION } = await import("../src/platform/version");
     expect(updater.getAppCurrentVersion()).toBe(APP_VERSION);
+  });
+
+  it("handles Ukrainian 3-level nested quotes « ‘ “ ” ’ » + ’ apostrophe, Italian rules, report fixed headings, and Korean 5 script-to-article rules", async () => {
+    // 1. Ukrainian 3-level nested quotes + legacy cloud rule auto-upgrade
+    const legacyRows = [
+      ["语系", "识别别名", "左双引号", "右双引号", "内层左单引号", "内层右单引号", "三级引号左", "三级引号右", "撇号", "剧本省略号", "逗号在引号内", "句号位置", "句号+引号位置", "问号、感叹号+引号句号位置", "圣经摘自句点", "仅单排通用摘自", "句末句号(无填无)"],
+      ["乌克兰语", "乌克兰语、乌语", "«", "»", '"', '"', "'", "'", "'", "…", "否", "引号外", "", "?».\n!».", "同英文", "否", "."],
+      ["意大利语", "意大利语、意语", '"', '"', "'", "'", '"', '"', "'", "[…]", "否", "引号外", "", "", "同英文", "否", "."],
+    ];
+    const upgraded = parseCloudConfigSheets(
+      new Map([[CONFIG_TEMPLATE_SHEET_NAMES.rules, legacyRows.map((r) => r.map((text) => ({ text })))]]),
+    );
+    const ukRule = resolvePunctuationRule("乌克兰语", upgraded.rules);
+    expect(ukRule.singleOpen).toBe("‘");
+    expect(ukRule.tertiaryOpen).toBe("“");
+    expect(ukRule.apostrophe).toBe("’");
+    expect(
+      formatQuotedBlockLines(
+        [`Виконуючи обов'язок, він подумав: "Хтось сказав: 'Це Боже ім'я' сьогодні".`],
+        ukRule,
+        true,
+        false,
+      )[0],
+    ).toBe(`«Виконуючи обов’язок, він подумав: ‘Хтось сказав: “Це Боже ім’я” сьогодні’».`);
+
+    // 2. Italian curly quotes/apostrophe + lowercase author 'di' + French d’“...”
+    const itRule = resolvePunctuationRule("意大利语", upgraded.rules);
+    expect(itRule.doubleOpen).toBe("“");
+    expect(itRule.singleOpen).toBe("‘");
+    expect(itRule.apostrophe).toBe("’");
+    expect(itRule.periodMode).toBe("sentence_inside_phrase_outside");
+    expect(applyLanguageSpecialCleanup("Di Liu Yan, Cina", "it", { isAuthor: true })).toBe("di Liu Yan, Cina");
+    expect(applyLanguageSpecialCleanup(`L'uomo ha detto:"Non c'è dubbio".`, "it")).toBe(
+      `L’uomo ha detto: “Non c’è dubbio”.`,
+    );
+    expect(applyLanguageSpecialCleanup(`« Il est digne d'"être appelé un être humain" »`, "fr")).toBe(
+      `« Il est digne d’“être appelé un être humain” »`,
+    );
+
+    // Helper for synthetic RichDocxDocument
+    const enc = new TextEncoder();
+    const makeDoc = async (rowsSpec: Array<{ c0: Array<{ text: string; color?: string; bold?: boolean; szHalfPt?: number }>; c1: Array<{ text: string; color?: string; bold?: boolean; szHalfPt?: number }> }>) => {
+      const xml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>` +
+        `<w:tblGrid><w:gridCol w:w="4800"/><w:gridCol w:w="4800"/><w:gridCol w:w="4800"/></w:tblGrid>` +
+        rowsSpec.map(() => `<w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc></w:tr>`).join("") +
+        `</w:tbl></w:body></w:document>`;
+      const empty = await parseRichDocx(
+        await packZipEntries(
+          new Map([
+            ["word/document.xml", enc.encode(xml)],
+            ["[Content_Types].xml", enc.encode(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`)],
+            ["word/_rels/document.xml.rels", enc.encode(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`)],
+          ]),
+          true,
+        ),
+      );
+      return parseRichDocx(
+        await buildUpdatedDocx(
+          empty,
+          rowsSpec.map((r, rowIndex) => ({ rowIndex, col0: { runs: r.c0 }, col1: { runs: r.c1 }, col2: { runs: [{ text: "" }] } })),
+          [],
+        ),
+      );
+    };
+
+    // 3. Report-to-article fixed section headings without language preset: leave blank with comment and NEVER jump cursor!
+    const repDocx = await makeDoc([
+      { c0: [{ text: "44. 莫桑比克见证", color: "0000FF", bold: true }], c1: [{ text: "44. Mozambique Testimony", color: "0000FF", bold: true }] },
+      { c0: [{ text: "重点提要", color: "0000FF", bold: true }], c1: [{ text: "Highlights", color: "0000FF", bold: true }] },
+      { c0: [{ text: "我们在逼迫中站住了见证。" }], c1: [{ text: "We stood firm in witness amid persecution." }] },
+      { c0: [{ text: "主播结语", color: "0000FF", bold: true }], c1: [{ text: "Closing Remarks", color: "0000FF", bold: true }] },
+      { c0: [{ text: "感谢收看本期节目。" }], c1: [{ text: "Thank you for watching today’s program." }] },
+    ]);
+    const repScript = gridToScriptDocument("Report", [
+      ["Line", "Character", "Chinese", "English", "Tagalog", "Filter"],
+      ["1", "标题", "莫桑比克见证", "Mozambique Testimony", "Patotoo sa Mozambique", ""],
+      ["2", "字幕", "我们在逼迫中站住了见证。", "We stood firm in witness amid persecution.", "Nanindigan kami sa patotoo sa gitna ng pag-uusig.", ""],
+      ["3", "主持人", "感谢收看本期节目。", "Thank you for watching today’s program.", "Salamat sa panonood ng programa ngayon.", ""],
+    ]);
+    const repRes = runReportToArticle({
+      reportKind: "church_life",
+      langName: "菲律宾语",
+      rule: resolvePunctuationRule("菲律宾语"),
+      hostGender: "female",
+      zhEnDocx: repDocx,
+      scriptDoc: repScript,
+    });
+    expect(repRes.stats.missingCount).toBe(0);
+    expect(repRes.rows[1].targetAfter).toBe("");
+    expect(repRes.rows[1].comment).toContain("重点提要");
+    expect(repRes.rows[2].targetAfter).toBe("Nanindigan kami sa patotoo sa gitna ng pag-uusig.");
+    expect(repRes.rows[3].targetAfter).toBe("");
+    expect(repRes.rows[3].comment).toContain("主播结语");
+    expect(repRes.rows[4].targetAfter).toContain("Salamat sa panonood");
+
+    // 4. Trailing non-bold parenthetical congregation response `(Yes.)` / `（明白。）` kept inside bodyEn/bodyZh
+    const congDoc = await makeDoc([
+      {
+        c0: [
+          { text: "神说：“", color: "0000FF" },
+          { text: "明白了吧？", color: "0000FF", bold: true },
+          { text: "（明白。）”", color: "0000FF" },
+        ],
+        c1: [
+          { text: "God says: “", color: "0000FF" },
+          { text: "You understand this, right?", color: "0000FF", bold: true },
+          { text: " (Yes.)”", color: "0000FF" },
+        ],
+      },
+    ]);
+    const congSeg = extractStyledSegmentsFromRow(congDoc.rows[0])[0];
+    expect(congSeg.bodyZh).toBe("明白了吧？（明白。）");
+    expect(congSeg.bodyEn).toBe("You understand this, right? (Yes.)");
+
+    // 5. Korean 5 script-to-article fixes
+    const koRule = resolvePunctuationRule("韩语");
+    const koTemplate = await makeDoc([
+      { c0: [{ text: "1. 按原则尽本分", color: "0000FF", bold: true }], c1: [{ text: "1. Doing Duty by Principles", color: "0000FF", bold: true }] },
+      {
+        c0: [
+          { text: "看到神的话。" },
+          { text: "全能神说：“", color: "0000FF" },
+          { text: "如果你看见他身上有明显违背真理原则的问题，你也不指出、不揭露、不帮助，还认为跟他是最好的朋友，这是不是害了他？", color: "0000FF", bold: true },
+          { text: "”", color: "0000FF" },
+          { text: "《话・卷三　末世基督座谈纪要・怎样解决败坏性情》", color: "0000FF", szHalfPt: 21 },
+          { text: "读完神的话我才明白，“看透不说透，还是好朋友”这话是撒但的处世哲学。正如神说的，“" },
+          { text: "我曾经以‘耶和华’这个名字在以色列作过工", color: "0000FF", bold: true },
+          { text: "。”", color: "0000FF" },
+        ],
+        c1: [
+          { text: "I read God’s words. " },
+          { text: "Almighty God says: “", color: "0000FF" },
+          { text: "If you see problems in them that clearly violate truth principles, yet you fail to point these out, expose them, or offer help, and still consider yourself their best friend, are you not harming them?", color: "0000FF", bold: true },
+          { text: "” ", color: "0000FF" },
+          { text: "(The Word, Vol. 3. The Discourses of Christ of the Last Days. How to Resolve Corrupt Dispositions)", color: "0000FF", szHalfPt: 21 },
+          { text: ". Only after reading God’s words did I understand that “Seeing problems without speaking of them keeps good friends” is a satanic philosophy. Just as God said, “" },
+          { text: "I was once known as Jehovah in Israel.", color: "0000FF", bold: true },
+          { text: "”", color: "0000FF" },
+        ],
+      },
+      { c0: [{ text: "后来，我又看到神交通的带领工人的职责中说：" }], c1: [{ text: "Later, I also read what God fellowshipped in the responsibilities of leaders and workers:" }] },
+      { c0: [{ text: "“一、带领工人必须带领神选民吃喝神的话；", color: "0000FF", bold: true }], c1: [{ text: "“1. Leaders and workers must lead God’s chosen people to eat and drink God’s words;", color: "0000FF", bold: true }] },
+      { c0: [{ text: "二、带领工人必须掌握各部分工作原则。”", color: "0000FF", bold: true }], c1: [{ text: "2. Leaders and workers must grasp the principles of each part of the work.”", color: "0000FF", bold: true }] },
+      { c0: [{ text: "——《话・卷五　带领工人的职责》", color: "0000FF", szHalfPt: 21 }], c1: [{ text: "—The Word, Vol. 5. The Responsibilities of Leaders and Workers", color: "0000FF", szHalfPt: 21 }] },
+    ]);
+    const koScript = gridToScriptDocument("KoreanScript", [
+      ["Line", "Character", "Chinese", "English", "Korean", "Filter"],
+      ["0", "标题", "按原则尽本分", "Doing Duty by Principles", "원칙에 따라 본분을 이행해요", ""],
+      ["1", "旁白", "看到神的话。", "I read God’s words.", "하나님 말씀을 보았습니다.", ""],
+      ["2", "神话", "全能神说：“如果你看见他身上有明显违背真理原则的问题，你也不指出、不揭露、不帮助，还认为跟他是最好的朋友，这是不是害了他？”", "Almighty God says: “If you see problems in them that clearly violate truth principles, yet you fail to point these out, expose them, or offer help, and still consider yourself their best friend, are you not harming them?”", "", "神话"],
+      ["3", "摘自", "——《话・卷三　末世基督座谈纪要・怎样解决败坏性情》", "—The Word, Vol. 3. The Discourses of Christ of the Last Days. How to Resolve Corrupt Dispositions", "", "摘自"],
+      ["4", "旁白", "读完神的话我才明白，“看透不说透，还是好朋友”这话是撒但的处世哲学。", "Only after reading God’s words did I understand that “Seeing problems without speaking of them keeps good friends” is a satanic philosophy.", "하나님 말씀을 읽고 나서야 깨달았어요. “문제가 보여도 말하지 않아야 좋은 친구다.”라는 말은 일종의 사탄의 처세 철학이에요.", ""],
+      ["5", "旁白", "正如神说的，", "Just as God said,", "하나님께서 말씀하신 것처럼,", ""],
+      ["6", "神话", "“我曾经以‘耶和华’这个名字在以色列作过工。”", "“I was once known as Jehovah in Israel.”", "", "神话"],
+      ["7", "旁白", "后来，我又看到神交通的带领工人的职责中说：", "Later, I also read what God fellowshipped in the responsibilities of leaders and workers:", "나중에 또 리더와 일꾼의 직책에 대해 교통하신 하나님 말씀을 보게 됐어요.", ""],
+      ["8", "神话", "“一、带领工人必须带领神选民吃喝神的话；", "“1. Leaders and workers must lead God’s chosen people to eat and drink God’s words;", "", "神话"],
+      ["9", "神话", "二、带领工人必须掌握各部分工作原则。”", "2. Leaders and workers must grasp the principles of each part of the work.”", "", "神话"],
+      ["10", "摘自", "——《话・卷五　带领工人的职责》", "—The Word, Vol. 5. The Responsibilities of Leaders and Workers", "", "摘自"],
+    ]);
+    const koCatalog: LanguageCatalog = {
+      langName: "韩语",
+      rule: koRule,
+      godSaysText: "전능하신 하나님이 말씀하셨다.",
+      commonFixedTerms: new Map(),
+      citations: [],
+      hymns: [],
+      bibleEntries: [],
+      idioms: [],
+      lordsPrayer: [],
+      rosterEntries: [],
+      articles: [
+        {
+          zhTitle: "怎样解决败坏性情",
+          enTitle: "How to Resolve Corrupt Dispositions",
+          targetTitle: "패괴 성품을 해결하는 방법",
+          docUrl: "doc://k1",
+          zhSubtitleCite: "——《话・卷三　末世基督座谈纪要・怎样解决败坏性情》",
+          zhBracketCite: "《话・卷三　末世基督座谈纪要・怎样解决败坏性情》",
+          targetCite: "─ <말씀・3권　말세 그리스도의 좌담 기록・패괴 성품을 해결하는 방법> 중에서",
+          targetBracketCite: "(<말씀・3권　말세 그리스도의 좌담 기록・패괴 성품을 해결하는 방법> 중에서)",
+        },
+        {
+          zhTitle: "救主早已驾着“白云”重归",
+          enTitle: "",
+          targetTitle: "",
+          docUrl: "doc://k2",
+          zhSubtitleCite: "",
+          zhBracketCite: "",
+          targetCite: "",
+          targetBracketCite: "",
+        },
+        {
+          zhTitle: "带领工人的职责",
+          enTitle: "The Responsibilities of Leaders and Workers",
+          targetTitle: "리더 일꾼의 직책",
+          docUrl: "doc://k3",
+          zhSubtitleCite: "——《话・卷五　带领工人的职责》",
+          zhBracketCite: "《话・卷五　带领工人的职责》",
+          targetCite: "─ <말씀・5권　리더 일꾼의 직책> 중에서",
+          targetBracketCite: "(<말씀・5권　리더 일꾼의 직책> 중에서)",
+        },
+      ],
+      articleDocsCache: new Map([
+        ["doc://k1", [{ chinese: "如果你看见他身上有明显违背真理原则的问题，你也不指出、不揭露、不帮助，还认为跟他是最好的朋友，这是不是害了他？", english: "If you see problems in them that clearly violate truth principles, yet you fail to point these out, expose them, or offer help, and still consider yourself their best friend, are you not harming them?", target: "만약 그에게 진리 원칙에 명백히 위배되는 문제가 있는 것을 보고도 지적하거나 폭로하거나 돕지 않고 여전히 그와 가장 좋은 친구라고 여긴다면, 이는 그를 해치는 것이 아니겠느냐?" }]],
+        ["doc://k2", [{ chinese: "我曾经以“耶和华”这个名字在以色列作过工。", english: "I was once known as Jehovah in Israel.", target: "나는 일찍이 ‘여호와’라는 이름으로 이스라엘에서 사역한 적이 있다." }]],
+        ["doc://k3", [
+          { chinese: "一、带领工人必须带领神选民吃喝神的话；", english: "1. Leaders and workers must lead God’s chosen people to eat and drink God’s words;", target: "제1조 리더와 일꾼은 반드시 하나님 선민을 이끌어 하나님 말씀을 먹고 마시게 해야 한다." },
+          { chinese: "二、带领工人必须掌握各部分工作原则。", english: "2. Leaders and workers must grasp the principles of each part of the work.", target: "제2조 리더와 일꾼은 반드시 각 부분의 사역 원칙을 파악해야 한다." },
+        ]],
+      ]),
+    };
+    const koRes = runScriptToArticle({
+      langName: "韩语",
+      rule: koRule,
+      templateDocx: koTemplate,
+      scriptDoc: koScript,
+      catalog: koCatalog,
+    });
+    expect(koRes.rows[1].targetAfter).toContain("전능하신 하나님께서 말씀하셨습니다. 『만약 그에게");
+    expect(koRes.rows[1].targetAfter).toContain("(<말씀・3권　말세 그리스도의 좌담 기록・패괴 성품을 해결하는 방법> 중에서) 하나님 말씀을 읽고 나서야 깨달았어요.");
+    expect(koRes.rows[1].targetAfter).toContain("“나는 일찍이 ‘여호와’라는 이름으로 이스라엘에서 사역한 적이 있다.”");
+    expect(koRes.rows[2].targetAfter).toBe("나중에 또 리더와 일꾼의 직책에 대해 교통하신 하나님 말씀을 보게 됐어요.");
+    expect(koRes.rows[3].targetAfter).not.toContain("『");
+    expect(koRes.rows[4].targetAfter).not.toContain("』");
+    expect(koRes.rows[5].targetAfter).toBe("─ <말씀・5권　리더 일꾼의 직책> 중에서");
   });
 });
