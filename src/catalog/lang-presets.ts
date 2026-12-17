@@ -73,7 +73,7 @@ function r(
 }
 
 export const BUILTIN_PUNCTUATION_RULES: PunctuationRule[] = [
-  r("en", "英文", ["英文", "英语", "english", "en"], '"', '"', "'", "'", "'", "…", true, "inside", { tertiaryOpen: '"', tertiaryClose: '"' }),
+  r("en", "英文", ["英文", "英语", "english", "en"], "“", "”", "‘", "’", "’", "…", true, "inside", { tertiaryOpen: "“", tertiaryClose: "”" }),
   r("es", "西语", ["西语", "西班牙语", "西班牙", "spanish", "es"], '"', '"', "'", "'", "'", "[…]", false, "outside", { tertiaryOpen: '"', tertiaryClose: '"' }),
   r("pt", "葡语", ["葡语", "葡萄牙语", "葡萄牙", "portuguese", "pt"], '"', '"', "'", "'", "'", "[…]", false, "sentence_inside_phrase_outside", { tertiaryOpen: '"', tertiaryClose: '"' }),
   r("fr", "法语", ["法语", "法文", "法国", "french", "fr"], "« ", " »", "“", "”", "’", "[…]", false, "sentence_inside_phrase_outside", { tertiaryOpen: "'", tertiaryClose: "'", bibleCitationMode: "period_inside_quote_no_trailing" }),

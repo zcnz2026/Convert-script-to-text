@@ -142,7 +142,13 @@ export function renderPreviewStage(
 
   const filtered = result.rows.filter(matchesFilter);
   const s = result.stats;
-  const exportLabel = result.sourceDocx ? "导出三语 Word (.docx)" : "导出选段表格 (.xlsx)";
+  const isTwoColZhEn = Boolean(result.keepTwoColumns);
+  const zhLocked = result.columnScope === "en_target" || result.columnScope === "en_only";
+  const exportLabel = result.sourceDocx
+    ? isTwoColZhEn
+      ? "导出中英 Word (.docx)"
+      : "导出三语 Word (.docx)"
+    : "导出选段表格 (.xlsx)";
 
   container.innerHTML = `
     <section class="inspector-stage">
@@ -186,9 +192,9 @@ export function renderPreviewStage(
               <th style="width:42px;">行</th>
               <th style="width:66px;">类型</th>
               <th style="width:62px;">状态</th>
-              <th style="width:26%;">中文</th>
-              <th style="width:26%;">英文</th>
-              <th style="width:30%;">外文输出（完整富文本 · 双击可微调）</th>
+              <th style="width:${isTwoColZhEn ? "38%" : "26%"};">中文${zhLocked ? "（锁定不更）" : ""}</th>
+              ${isTwoColZhEn ? "" : `<th style="width:26%;">英文</th>`}
+              <th style="width:${isTwoColZhEn ? "42%" : "30%"};">${isTwoColZhEn ? "英文输出（完整富文本 · 双击可微调）" : "外文输出（完整富文本 · 双击可微调）"}</th>
               <th>说明 / Word 批注</th>
             </tr>
           </thead>
@@ -225,10 +231,16 @@ export function renderPreviewStage(
                       <div class="rich-cell-body">${renderRichRunsHtml(zhRuns, zhText)}</div>
                       ${r.chineseAfter ? `<div class="field-hint" style="text-decoration:line-through;">${esc(r.chinese.slice(0, 80))}</div>` : ""}
                     </td>
-                    <td>
-                      <div class="rich-cell-body">${renderRichRunsHtml(enRuns, enText)}</div>
-                      ${r.englishAfter ? `<div class="field-hint" style="text-decoration:line-through;">${esc(r.english.slice(0, 80))}</div>` : ""}
-                    </td>
+                    ${
+                      isTwoColZhEn
+                        ? ""
+                        : `
+                          <td>
+                            <div class="rich-cell-body">${renderRichRunsHtml(enRuns, enText)}</div>
+                            ${r.englishAfter ? `<div class="field-hint" style="text-decoration:line-through;">${esc(r.english.slice(0, 80))}</div>` : ""}
+                          </td>
+                        `
+                    }
                     <td class="${cellCls}">
                       <div class="rich-target-wrap" data-row-wrap="${r.rowIndex}">
                         <div class="rich-cell-body rich-target-preview" data-row-idx="${r.rowIndex}"${dirAttr} title="双击即可编辑该段外文">${targetHtml}</div>

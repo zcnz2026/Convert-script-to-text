@@ -452,7 +452,27 @@ export function applyLanguageSpecialCleanup(
   if (!out) return out;
   const code = resolvePunctuationRule(langOrCode).langCode;
 
-  if (code === "ro") {
+  if (code === "en") {
+    const sentinel = "\uE001";
+    let s = out
+      .replace(/([\p{L}\p{N}])['ʼ]([\p{L}\p{N}])/gu, `$1${sentinel}$2`)
+      .replace(/([sS])'(?=[\s,.;:!?)”"\]]|$)/g, `$1${sentinel}`);
+    let dOpen = true;
+    s = s.replace(/"/g, () => {
+      const q = dOpen ? "“" : "”";
+      dOpen = !dOpen;
+      return q;
+    });
+    if (s.includes("'")) {
+      let sOpen = true;
+      s = s.replace(/'/g, () => {
+        const q = sOpen ? "‘" : "’";
+        sOpen = !sOpen;
+        return q;
+      });
+    }
+    out = s.split(sentinel).join("’").replace(/:\s*(?=“)/g, ": ");
+  } else if (code === "ro") {
     out = out.replace(/ş/g, "ș").replace(/ţ/g, "ț").replace(/Ş/g, "Ș").replace(/Ţ/g, "Ț");
   } else if (code === "fr") {
     let inStraightQuote = false;

@@ -447,6 +447,27 @@ export function formatArticleCitation(
         return out;
       }
 
+      if (rule.langCode === "en") {
+        const enT = (entry.enTitle || "").trim().replace(/\.\s*$/, "");
+        const rawDash = (entry.targetVol4ShortCite || entry.targetCite || "").trim();
+        const rawBrk = (entry.targetVol4ShortBracketCite || entry.targetBracketCite || "").trim();
+        const dashLooksEn = /\bThe Word\b/i.test(rawDash);
+        const brkLooksEn = /\bThe Word\b/i.test(rawBrk);
+        if (preferDash) {
+          if (dashLooksEn) return rawDash;
+          if (brkLooksEn) return `—${rawBrk.replace(/^[（(]+|[)）.\s]+$/g, "")}`;
+          if (/^(?:—|–|-|\()?\s*The Word,/i.test(enT)) {
+            return `—${enT.replace(/^(?:—|–|-|\()\s*|[)）.\s]+$/g, "")}`;
+          }
+        } else {
+          if (brkLooksEn) return rawBrk.replace(/\.\s*$/, "").trim();
+          if (dashLooksEn) return `(${rawDash.replace(/^[—–\-\s]+|[.\s]+$/g, "")})`;
+          if (/^(?:—|–|-|\()?\s*The Word,/i.test(enT)) {
+            return `(${enT.replace(/^(?:—|–|-|\()\s*|[)）.\s]+$/g, "")})`;
+          }
+        }
+      }
+
       if (preferDash) {
         let out =
           entry.targetVol4ShortCite ||
@@ -1977,7 +1998,8 @@ export async function exportWorkflowResultToDocx(result: WorkflowRunResult): Pro
       };
       changed = true;
     }
-    if (row.englishAfter !== undefined) {
+    const keepTwo = Boolean(result.keepTwoColumns);
+    if (!keepTwo && row.englishAfter !== undefined) {
       const enRunsValid = Boolean(
         row.englishRuns &&
           row.englishRuns.length > 0 &&
@@ -1994,54 +2016,85 @@ export async function exportWorkflowResultToDocx(result: WorkflowRunResult): Pro
       };
       changed = true;
     }
-    const isExpandTo3 = result.sourceDocx.tableColumnCount === 2;
-    const isUnchangedExisting3Col =
-      !isExpandTo3 &&
-      result.workflowId !== "extract-scripture" &&
-      (row.status === "skipped" ||
+
+    if (keepTwo) {
+      const isUnchangedCol1 =
+        row.status === "skipped" ||
         (Boolean(row.targetBefore) &&
           row.targetAfter === row.targetBefore &&
-          (!row.targetRuns || row.targetRuns.length === 0)));
+          (!row.targetRuns || row.targetRuns.length === 0));
+      if (!isUnchangedCol1 && (Boolean(row.targetAfter) || (row.status === "skipped" && Boolean(srcRow?.cells[1]?.text)))) {
+        const runsMatchText = Boolean(
+          row.targetRuns &&
+            row.targetRuns.length > 0 &&
+            normMatchKey(row.targetRuns.map((r) => r.text).join("")) === normMatchKey(row.targetAfter || ""),
+        );
+        const effectiveBold =
+          row.semantic === "ellipsis" ? Boolean(srcRow?.cells[0]?.hasBold) : isBold;
+        upd.col1 = {
+          ...(runsMatchText ? { runs: row.targetRuns } : {}),
+          text: row.targetAfter,
+          isBlue,
+          isBold: effectiveBold,
+          szHalfPt,
+          rtl: false,
+          font: "Times New Roman",
+          ...((srcRow?.cells[1]?.firstPPrXml ?? srcRow?.cells[0]?.firstPPrXml)
+            ? { pPrXml: srcRow?.cells[1]?.firstPPrXml ?? srcRow?.cells[0]?.firstPPrXml }
+            : {}),
+        };
+        changed = true;
+      }
+    } else {
+      const isExpandTo3 = result.sourceDocx.tableColumnCount === 2;
+      const isUnchangedExisting3Col =
+        !isExpandTo3 &&
+        result.workflowId !== "extract-scripture" &&
+        (row.status === "skipped" ||
+          (Boolean(row.targetBefore) &&
+            row.targetAfter === row.targetBefore &&
+            (!row.targetRuns || row.targetRuns.length === 0)));
 
-    const shouldWriteCol2 =
-      !isUnchangedExisting3Col &&
-      (Boolean(row.targetAfter) ||
-        isExpandTo3 ||
-        (row.status === "skipped" && Boolean(srcRow?.cells[2]?.text)));
+      const shouldWriteCol2 =
+        !isUnchangedExisting3Col &&
+        (Boolean(row.targetAfter) ||
+          isExpandTo3 ||
+          (row.status === "skipped" && Boolean(srcRow?.cells[2]?.text)));
 
-    if (shouldWriteCol2) {
-      const runsMatchText = Boolean(
-        row.targetRuns &&
-          row.targetRuns.length > 0 &&
-          normMatchKey(row.targetRuns.map((r) => r.text).join("")) === normMatchKey(row.targetAfter || ""),
-      );
-      const effectiveBold =
-        row.semantic === "ellipsis" ? Boolean(srcRow?.cells[0]?.hasBold) : isBold;
-      upd.col2 = {
-        ...(runsMatchText ? { runs: row.targetRuns } : {}),
-        text: row.targetAfter,
-        isBlue,
-        isBold: effectiveBold,
-        szHalfPt,
-        rtl,
-        font: typo.fontFamily,
-        ...(pPrSource ? { pPrXml: pPrSource } : {}),
-      };
-      changed = true;
+      if (shouldWriteCol2) {
+        const runsMatchText = Boolean(
+          row.targetRuns &&
+            row.targetRuns.length > 0 &&
+            normMatchKey(row.targetRuns.map((r) => r.text).join("")) === normMatchKey(row.targetAfter || ""),
+        );
+        const effectiveBold =
+          row.semantic === "ellipsis" ? Boolean(srcRow?.cells[0]?.hasBold) : isBold;
+        upd.col2 = {
+          ...(runsMatchText ? { runs: row.targetRuns } : {}),
+          text: row.targetAfter,
+          isBlue,
+          isBold: effectiveBold,
+          szHalfPt,
+          rtl,
+          font: typo.fontFamily,
+          ...(pPrSource ? { pPrXml: pPrSource } : {}),
+        };
+        changed = true;
+      }
     }
 
     if (changed) rowUpdates.push(upd);
     if (row.comment?.trim()) {
       comments.push({
         rowIndex: row.rowIndex,
-        colIndex: 2,
+        colIndex: keepTwo ? 1 : 2,
         text: row.comment.trim(),
       });
     }
   }
 
   return buildUpdatedDocx(result.sourceDocx, rowUpdates, comments, {
-    expandTo3Columns: result.sourceDocx.tableColumnCount === 2,
+    expandTo3Columns: !result.keepTwoColumns && result.sourceDocx.tableColumnCount === 2,
     dropEnglishColumn: Boolean(result.dropEnglishColumn),
   });
 }

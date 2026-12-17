@@ -42,7 +42,7 @@ export function parseDocxDocumentXml(
   const results: ArticleParagraph[] = [];
   const tables = documentXml.match(/<w:tbl\b[\s\S]*?<\/w:tbl>/g) ?? [];
   const isDefaultOrder =
-    zhCol1Based === 1 && enCol1Based === 2 && targetCol1Based === 3;
+    zhCol1Based === 1 && enCol1Based === 2 && (targetCol1Based === 3 || targetCol1Based === 2);
 
   if (tables.length > 0) {
     for (const tbl of tables) {
@@ -56,13 +56,29 @@ export function parseDocxDocumentXml(
           cells.length >= 4 &&
           /^(?:\d{1,4}[.、)）]?|序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim()) &&
           /[\u4e00-\u9fff]/.test(cells[1] ?? "") &&
-          (cells[3] ?? "").trim()
+          (cells[targetCol1Based === 2 ? 2 : 3] ?? "").trim()
         ) {
           if (/^(?:序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim())) continue;
           results.push({
             chinese: cells[1] ?? "",
             english: cells[2] ?? "",
-            target: cells[3] ?? "",
+            target: (targetCol1Based === 2 ? cells[2] : cells[3]) ?? "",
+          });
+          continue;
+        }
+        if (
+          isDefaultOrder &&
+          cells.length === 3 &&
+          /^(?:\d{1,4}[.、)）]?|序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim()) &&
+          /[\u4e00-\u9fff]/.test(cells[1] ?? "") &&
+          (cells[2] ?? "").trim()
+        ) {
+          if (/^(?:序号|编号|段落|No\.?)$/i.test((cells[0] ?? "").trim())) continue;
+          const c2 = cells[2] ?? "";
+          results.push({
+            chinese: cells[1] ?? "",
+            english: /^[A-Za-z“"‘'(\[0-9]/.test(c2.trim()) ? c2 : "",
+            target: c2,
           });
           continue;
         }
@@ -72,7 +88,12 @@ export function parseDocxDocumentXml(
         if (target) {
           results.push({ chinese: zh, english: en, target });
         } else if (cells.length === 2 && cells[1]) {
-          results.push({ chinese: cells[0], english: "", target: cells[1] });
+          const c1 = cells[1] ?? "";
+          results.push({
+            chinese: cells[0],
+            english: /^[A-Za-z“"‘'(\[0-9]/.test(c1.trim()) ? c1 : "",
+            target: c1,
+          });
         }
       }
     }

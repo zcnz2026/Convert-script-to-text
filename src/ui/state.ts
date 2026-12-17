@@ -35,6 +35,7 @@ export interface QuickLangOverride {
 import type {
   ExtractScriptureMode,
   ReportKind,
+  TrilingualUpdateColumnScope,
   TrilingualUpdateMode,
   WorkflowId,
   WorkflowRowStatus,
@@ -56,6 +57,7 @@ export interface LoadedDocxSource {
 export interface AppState {
   activeTab: WorkflowId;
   targetLanguage: string;
+  lastForeignLanguage: string;
   auth: OAuthSessionInfo;
   geminiEnabled: boolean;
   geminiModel: string;
@@ -79,7 +81,8 @@ export interface AppState {
   s2aTemplateDocx: LoadedDocxSource | null;
   s2aDropEnglishColumn: boolean;
 
-  // Tab 2: 三语更新 (2 distinct options)
+  // Tab 2: 多语/三语更新 (4 column scopes × 2 content modes)
+  tuColumnScope: TrilingualUpdateColumnScope;
   tuMode: TrilingualUpdateMode;
   tuOldDocx: LoadedDocxSource | null;
   tuBaseDocx: LoadedDocxSource | null;
@@ -123,6 +126,8 @@ const STORAGE_KEY = "script_organizer_prefs_v1";
 
 function loadSavedPrefs(): Partial<{
   targetLanguage: string;
+  lastForeignLanguage: string;
+  tuColumnScope: TrilingualUpdateColumnScope;
   geminiEnabled: boolean;
   geminiModel: string;
   geminiRotation: KeyRotationStrategy;
@@ -148,6 +153,11 @@ const saved = loadSavedPrefs();
 export const store: AppState = {
   activeTab: "script-to-article",
   targetLanguage: resolvePunctuationRule(saved.targetLanguage || "越南语").langName,
+  lastForeignLanguage:
+    saved.lastForeignLanguage ||
+    (saved.targetLanguage && resolvePunctuationRule(saved.targetLanguage).langCode !== "en"
+      ? resolvePunctuationRule(saved.targetLanguage).langName
+      : "越南语"),
   auth: {
     hasClientJson: false,
     authorized: false,
@@ -183,6 +193,7 @@ export const store: AppState = {
   s2aTemplateDocx: null,
   s2aDropEnglishColumn: false,
 
+  tuColumnScope: saved.tuColumnScope || "zh_en_target",
   tuMode: "scripture_only",
   tuOldDocx: null,
   tuBaseDocx: null,
@@ -225,6 +236,8 @@ export function savePrefsToStorage(): void {
       STORAGE_KEY,
       JSON.stringify({
         targetLanguage: store.targetLanguage,
+        lastForeignLanguage: store.lastForeignLanguage,
+        tuColumnScope: store.tuColumnScope,
         geminiEnabled: store.geminiEnabled,
         geminiModel: store.geminiModel,
         geminiRotation: store.geminiRotation,

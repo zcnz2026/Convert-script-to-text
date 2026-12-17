@@ -145,7 +145,9 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
 
   const filterCategoryCol = findCol([/筛选|^filter$/i], 10);
   const needExtractFallback = filterCategoryCol === 11 ? -1 : 11;
-  const NOT_OLD_DRAFT_RE = /改前|修改前|初稿|原稿|old|before/i;
+  const NOT_OLD_DRAFT_RE = /改前|修改前|初稿|原稿|old|before|旧/i;
+  const NON_TARGET_META_RE = /^(?:note|说明|备注|送翻备注|给录制|筛选|筛选列|filter|需要摘|复合声|断行|#)$/i;
+  const rawTargetFallback = 6 < hdr.length && !NON_TARGET_META_RE.test(hdr[6] || "") ? 6 : -1;
 
   const columnMap: ScriptColumnMap = {
     line: findCol([/^line$/i, /^行/], 0),
@@ -162,7 +164,7 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
         /^(?:法语|西语|西班牙语|葡语|葡萄牙语|德语|俄语|韩语|日语|越语|越南语|印尼语|泰语|意语|意大利语|阿语|阿拉伯语|波兰语|乌语|乌克兰语|菲语|菲律宾语|荷语|荷兰语|罗语|罗马尼亚语|保语|保加利亚语|希语|希腊语|土语|土耳其语|缅语|缅甸语|柬语|高棉语|老挝语|尼泊尔语|印地语)/,
         /^(?:french|spanish|portuguese|german|russian|korean|japanese|vietnamese|indonesian|thai|italian|arabic|polish|ukrainian|tagalog|filipino|dutch|romanian|bulgarian|greek|turkish|burmese|khmer|lao|nepali|hindi)$/i,
       ],
-      6,
+      rawTargetFallback,
       NOT_OLD_DRAFT_RE,
     ),
     note: findCol([/^note$/i, /^说明$/], -1),

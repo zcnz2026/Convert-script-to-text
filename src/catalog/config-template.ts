@@ -700,6 +700,7 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
       const preserveInner = base.preserveInnerQuotes || rawSingleOpen.includes("不要修改") || rawSingleOpen.includes("保持");
       const noAdjDouble = base.noAdjacentDoubleQuotes || rawSingleOpen.includes("挨一起");
 
+      const isEn = base.langCode === "en";
       const isFr = base.langCode === "fr";
       const isIt = base.langCode === "it";
       const isUk = base.langCode === "uk";
@@ -717,12 +718,12 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
         langCode: legacyOffset ? cellStr(gRules, r, 0) || base.langCode : base.langCode,
         langName,
         aliases: aliases.includes(langName) ? aliases : [langName, ...aliases],
-        doubleOpen: isIt && parsedDoubleOpen === '"' ? "“" : parsedDoubleOpen,
-        doubleClose: isIt && parsedDoubleClose === '"' ? "”" : parsedDoubleClose,
+        doubleOpen: (isIt || isEn) && parsedDoubleOpen === '"' ? "“" : parsedDoubleOpen,
+        doubleClose: (isIt || isEn) && parsedDoubleClose === '"' ? "”" : parsedDoubleClose,
         singleOpen:
           isFr && parsedSingleOpen === '"'
             ? "“"
-            : isIt && parsedSingleOpen === "'"
+            : (isIt || isEn) && parsedSingleOpen === "'"
               ? "‘"
               : isUk && (parsedSingleOpen === '"' || parsedSingleOpen === "'")
                 ? "‘"
@@ -730,28 +731,28 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
         singleClose:
           isFr && parsedSingleClose === '"'
             ? "”"
-            : isIt && parsedSingleClose === "'"
+            : (isIt || isEn) && parsedSingleClose === "'"
               ? "’"
               : isUk && (parsedSingleClose === '"' || parsedSingleClose === "'")
                 ? "’"
                 : parsedSingleClose,
-        ...(hasTertiaryCols || isUk || isIt
+        ...(hasTertiaryCols || isUk || isIt || isEn
           ? {
               tertiaryOpen:
                 isUk && (parsedTertOpen === "'" || parsedTertOpen === '"' || !hasTertiaryCols)
                   ? "“"
-                  : isIt && (parsedTertOpen === '"' || !hasTertiaryCols)
+                  : (isIt || isEn) && (parsedTertOpen === '"' || !hasTertiaryCols)
                     ? "“"
                     : parsedTertOpen,
               tertiaryClose:
                 isUk && (parsedTertClose === "'" || parsedTertClose === '"' || !hasTertiaryCols)
                   ? "”"
-                  : isIt && (parsedTertClose === '"' || !hasTertiaryCols)
+                  : (isIt || isEn) && (parsedTertClose === '"' || !hasTertiaryCols)
                     ? "”"
                     : parsedTertClose,
             }
           : {}),
-        apostrophe: (isFr || isIt || isUk) && parsedApo === "'" ? "’" : parsedApo,
+        apostrophe: (isEn || isFr || isIt || isUk) && parsedApo === "'" ? "’" : parsedApo,
         ellipsis: cellStr(gRules, r, cEllipsis) || base.ellipsis,
         commaInsideQuote: rawComma ? /^(true|1|是|yes)$/i.test(rawComma) : base.commaInsideQuote,
         periodMode:

@@ -888,5 +888,169 @@ describe("Trilingual Update 3-column canonical sync & intra-sentence semicolon e
     expect(row.chineseAfter).toContain("神说父母只是在孩子未成年期间尽到抚养义务。");
     expect(row.targetAfter).toContain("Seule la connaissance de ses propres opinions erronées");
     expect(row.targetAfter).toContain("remplissent seulement leur obligation tant que les enfants sont mineurs.");
+
+    // 4. columnScope === "en_target": 3-column doc updates ONLY English + Target while keeping Chinese Col 0 strictly untouched!
+    const enTargetRes = runTrilingualUpdate({
+      mode: "dialogue_and_scripture",
+      columnScope: "en_target",
+      langName: "法语",
+      rule: frRule,
+      oldTrilingualDocx: oldDocx,
+      zhEnBaseDocx: oldDocx,
+      newScriptDoc: newScript,
+      catalog,
+    });
+    expect(enTargetRes.rows[1].chineseAfter).toBeUndefined();
+    expect(enTargetRes.rows[1].englishAfter).toContain("Parents aren’t their children’s slaves");
+    expect(enTargetRes.rows[1].targetAfter).toContain("Seule la connaissance de ses propres opinions erronées");
+    const enTargetDocx = await parseRichDocx(await exportWorkflowResultToDocx(enTargetRes));
+    expect(enTargetDocx.tableColumnCount).toBe(3);
+    expect(enTargetDocx.rows[1].cells[0].text).toBe(oldDocx.rows[1].cells[0].text);
+    expect(enTargetDocx.rows[1].cells[1].text).toContain("Parents aren’t their children’s slaves");
+    expect(enTargetDocx.rows[1].cells[2].text).toContain("Seule la connaissance de ses propres opinions erronées");
+  });
+
+  it("supports 2-column 中英 single-file updates in both en_only (lock Chinese, update English) and zh_en (update both Chinese & English) scopes and exports 2-column Word", async () => {
+    const enc = new TextEncoder();
+    const make2ColDocx = async (rowsSpec: Array<{ c0: DocxRun[]; c1: DocxRun[] }>): Promise<RichDocxDocument> => {
+      const xml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+        `<w:body><w:tbl><w:tblGrid><w:gridCol w:w="7200"/><w:gridCol w:w="7200"/></w:tblGrid>` +
+        rowsSpec
+          .map(() => `<w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr>`)
+          .join("") +
+        `</w:tbl></w:body></w:document>`;
+      const empty = await parseRichDocx(
+        await packZipEntries(
+          new Map([
+            ["word/document.xml", enc.encode(xml)],
+            ["[Content_Types].xml", enc.encode(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`)],
+            ["word/_rels/document.xml.rels", enc.encode(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`)],
+          ]),
+          true,
+        ),
+      );
+      return parseRichDocx(
+        await buildUpdatedDocx(
+          empty,
+          rowsSpec.map((r, rowIndex) => ({ rowIndex, col0: { runs: r.c0 }, col1: { runs: r.c1 } })),
+          [],
+          { expandTo3Columns: false },
+        ),
+      );
+    };
+
+    const old2ColDocx = await make2ColDocx([
+      {
+        c0: [{ text: "4　如何放手让儿女学会独立", color: "0000FF", bold: true }],
+        c1: [{ text: "4. How to Let Go", color: "0000FF", bold: true }],
+      },
+      {
+        c0: [
+          { text: "后来，我看到神的话：" },
+          { text: "“", color: "0000FF" },
+          { text: "父母对子女只是尽到旧版责任。", color: "0000FF", bold: true },
+          { text: "”", color: "0000FF" },
+          { text: "《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》", color: "0000FF", szHalfPt: 21 },
+          { text: "神说父母只是在孩子未成年期间尽到责任。" },
+        ],
+        c1: [
+          { text: "Later, I read God’s words: " },
+          { text: "“", color: "0000FF" },
+          { text: "Parents only fulfill their old draft duty toward children", color: "0000FF", bold: true },
+          { text: "” ", color: "0000FF" },
+          { text: "(The Word, Vol. 3. The Discourses of Christ of the Last Days. Only by Recognizing One’s Own Misguided Views Can One Truly Transform)", color: "0000FF", szHalfPt: 21 },
+          { text: ". God says parents only fulfill their duty while children are minors." },
+        ],
+      },
+    ]);
+    expect(old2ColDocx.tableColumnCount).toBe(2);
+
+    // Verify 2-column English single-article Google Doc XML parsing (`中文 | 英文`)
+    const enSingleDocXml =
+      `<w:document><w:body><w:tbl>` +
+      `<w:tr><w:tc><w:p><w:r><w:t>前面未引用句。父母对子女只是尽到新版抚养义务。后面未引用句。</w:t></w:r></w:p></w:tc>` +
+      `<w:tc><w:p><w:r><w:t>Preceding unquoted sentence. Parents aren't their children's slaves and only fulfill their updated nurturing obligation toward children. Trailing unquoted sentence.</w:t></w:r></w:p></w:tc></w:tr>` +
+      `</w:tbl></w:body></w:document>`;
+    const enParas = parseDocxDocumentXml(enSingleDocXml, 1, 2, 2);
+    expect(enParas.length).toBe(1);
+    expect(enParas[0].english).toContain("Parents aren't");
+    expect(enParas[0].target).toContain("Parents aren't");
+
+    const enRule = resolvePunctuationRule("英文");
+    const enCatalog: LanguageCatalog = {
+      langName: "英文",
+      rule: enRule,
+      godSaysText: "Almighty God says:",
+      commonFixedTerms: new Map(),
+      citations: [],
+      hymns: [],
+      bibleEntries: [],
+      idioms: [],
+      lordsPrayer: [],
+      rosterEntries: [],
+      articles: [
+        {
+          zhTitle: "认识自己的错误观点才能有真实转变",
+          enTitle: "Only by Knowing One’s Own Wrong Views Can One Truly Transform",
+          targetTitle: "Only by Knowing One’s Own Wrong Views Can One Truly Transform",
+          docUrl: "doc://en_views",
+          zhSubtitleCite: "——《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》",
+          zhBracketCite: "《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》",
+          targetCite: "—The Word, Vol. 3. The Discourses of Christ of the Last Days. Only by Knowing One’s Own Wrong Views Can One Truly Transform",
+          targetBracketCite: "(The Word, Vol. 3. The Discourses of Christ of the Last Days. Only by Knowing One’s Own Wrong Views Can One Truly Transform).",
+        },
+      ],
+      articleDocsCache: new Map([["doc://en_views", enParas]]),
+    };
+
+    // 2-language English script (no 3rd foreign column; Note is col 4)
+    const enScript = gridToScriptDocument("EnScript", [
+      ["Line", "Character", "Chinese", "English", "Note", "筛选列"],
+      ["0", "标题", "如何放手让儿女学会独立", "How to Let Go", "Writer is female", "标题"],
+      ["1", "旁白", "后来，我看到神的话。", "Later, I read God's words.", "", ""],
+      ["2", "朗诵", "“父母对子女只是尽到新版抚养义务。”", '"Parents aren\'t their children\'s slaves and only fulfill their updated nurturing obligation toward children."', "", "卷三　末世基督座谈纪要"],
+      ["3", "旁白", "神说父母只是在孩子未成年期间尽到抚养义务。", "God says parents' role is only to fulfill their obligation while children are minors.", "", ""],
+    ]);
+
+    // Case A: columnScope === "en_only" (only 1 file uploaded, Chinese untouched, ONLY English updated, 2-col export)
+    const enOnlyRes = runTrilingualUpdate({
+      mode: "dialogue_and_scripture",
+      columnScope: "en_only",
+      langName: "英文",
+      rule: enRule,
+      oldTrilingualDocx: old2ColDocx,
+      newScriptDoc: enScript,
+      catalog: enCatalog,
+    });
+    expect(enOnlyRes.keepTwoColumns).toBe(true);
+    expect(enOnlyRes.rows[1].chineseAfter).toBeUndefined();
+    expect(enOnlyRes.rows[1].targetAfter).toBe(
+      "Later, I read God’s words: “Parents aren’t their children’s slaves and only fulfill their updated nurturing obligation toward children” (The Word, Vol. 3. The Discourses of Christ of the Last Days. Only by Knowing One’s Own Wrong Views Can One Truly Transform). God says parents’ role is only to fulfill their obligation while children are minors.",
+    );
+    const enOnlyOut = await parseRichDocx(await exportWorkflowResultToDocx(enOnlyRes));
+    expect(enOnlyOut.tableColumnCount).toBe(2);
+    expect(enOnlyOut.rows[1].cells[0].text).toBe(old2ColDocx.rows[1].cells[0].text);
+    expect(enOnlyOut.rows[1].cells[1].text).toBe(enOnlyRes.rows[1].targetAfter);
+
+    // Case B: columnScope === "zh_en" (only 1 file uploaded, BOTH Chinese & English updated, 2-col export)
+    const zhEnRes = runTrilingualUpdate({
+      mode: "dialogue_and_scripture",
+      columnScope: "zh_en",
+      langName: "英文",
+      rule: enRule,
+      oldTrilingualDocx: old2ColDocx,
+      newScriptDoc: enScript,
+      catalog: enCatalog,
+    });
+    expect(zhEnRes.keepTwoColumns).toBe(true);
+    expect(zhEnRes.rows[1].chineseAfter).toBe(
+      "后来，我看到神的话：“父母对子女只是尽到新版抚养义务。”《话・卷三　末世基督座谈纪要・认识自己的错误观点才能有真实转变》神说父母只是在孩子未成年期间尽到抚养义务。",
+    );
+    const zhEnOut = await parseRichDocx(await exportWorkflowResultToDocx(zhEnRes));
+    expect(zhEnOut.tableColumnCount).toBe(2);
+    expect(zhEnOut.rows[1].cells[0].text).toBe(zhEnRes.rows[1].chineseAfter);
+    expect(zhEnOut.rows[1].cells[1].text).toBe(enOnlyRes.rows[1].targetAfter);
   });
 });

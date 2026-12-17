@@ -1,4 +1,5 @@
 import type { LanguageCatalog } from "../catalog/catalog-types";
+import { resolvePunctuationRule } from "../catalog/lang-presets";
 import type { LanguageSpecialRuleProfile } from "../catalog/special-rules";
 import {
   applyLanguageSpecialCleanup,
@@ -11,6 +12,7 @@ import {
   type DocxRun,
   type DocxStyledSegment,
   type DocxTableRow,
+  type RichDocxDocument,
   extractStyledSegmentsFromRow,
   getRowCommentTexts,
   isBlueColor,
@@ -45,7 +47,7 @@ import type {
 function findMatchingBaseRow(
   zh: string,
   en: string,
-  baseRows: TrilingualUpdateInput["zhEnBaseDocx"]["rows"],
+  baseRows: DocxTableRow[],
   startIdx: number,
 ): { rowIdx: number; score: number } {
   let bestIdx = -1;
@@ -438,12 +440,20 @@ function replaceNarrationGroupsInSourceCell(
       }
 
       if (rkBlue && !rk.bold) {
-        // If we already passed the closing quote/citation and hit a NEW opening quote or speaker prefix, stop!
+        const rkIsCite = isSmallCiteRun(rk);
+        // Any 10.5pt citation run(s) (`《话・卷...》` or multi-run `(The Word... (`, `18`, `))`) after closing quote belong to THIS cluster!
+        if (rkIsCite) {
+          runClusterId[k] = cid;
+          sawCloseOrCite = true;
+          k += 1;
+          continue;
+        }
+        // If we already passed the closing quote/citation and hit a NEW 12pt opening quote or speaker prefix, stop!
         if (sawCloseOrCite && (/[“«《]/.test(rk.text) || /[:：]\s*$/.test(rk.text))) {
           break;
         }
         runClusterId[k] = cid;
-        if (/[”»》]/.test(rk.text) || isSmallCiteRun(rk)) {
+        if (/[”»》]/.test(rk.text)) {
           sawCloseOrCite = true;
         }
         k += 1;
@@ -732,10 +742,56 @@ function buildHymnLyricsStyledRuns(text: string, bodySz: number, font: string): 
 }
 
 export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunResult {
-  const { mode, langName, rule, oldTrilingualDocx, zhEnBaseDocx, newScriptDoc, catalog, specialProfiles = [] } = input;
+  const { mode, specialProfiles = [] } = input;
+  const columnScope = input.columnScope ?? "zh_en_target";
+  const isZhEnScope = columnScope === "zh_en" || columnScope === "en_only";
+  const allowChineseUpdate = columnScope === "zh_en_target" || columnScope === "zh_en";
+
+  const rule = isZhEnScope ? resolvePunctuationRule("英文") : input.rule;
+  const langName = isZhEnScope ? "英文" : input.langName;
+
+  // In 2-column 中英 mode (`zh_en` / `en_only`), `oldTrilingualDocx` is a 2-column (中文 + 英文) doc (only 1 file uploaded!):
+  // mirror `cells[1]` (English) into a virtual `cells[2]` so the full rich-run engine updates English as `targetAfter` / `targetRuns`.
+  const oldTrilingualDocx: RichDocxDocument = isZhEnScope
+    ? {
+        ...input.oldTrilingualDocx,
+        rows: input.oldTrilingualDocx.rows.map((r) => ({
+          ...r,
+          cells: [r.cells[0], r.cells[1], r.cells[1] ?? r.cells[0]].filter(Boolean),
+        })),
+      }
+    : input.oldTrilingualDocx;
+  const zhEnBaseDocx: RichDocxDocument = isZhEnScope
+    ? oldTrilingualDocx
+    : (input.zhEnBaseDocx ?? input.oldTrilingualDocx);
+
+  const newScriptDoc =
+    isZhEnScope && input.newScriptDoc
+      ? {
+          ...input.newScriptDoc,
+          rows: input.newScriptDoc.rows.map((r) => {
+            const cat = `${r.filterCategory || ""} ${r.needExtract || ""}`;
+            const isScriptureCat = /神的话|神话|经文|诗歌|摘自|卷[一二三四五六七八九十\d]|Vol\.\s*\d|《话/i.test(cat);
+            if (isScriptureCat || isScriptureBarrierRow(r)) {
+              return { ...r, targetLanguage: "" };
+            }
+            const rawTgt = (r.targetLanguage || "").trim();
+            const rawEn = (r.english || "").trim();
+            const tgtLooksPureEnglish =
+              Boolean(rawTgt) &&
+              !/[^\u0000-\u007F\u2010-\u2027\u00A0]/.test(rawTgt) &&
+              !rawEn;
+            return {
+              ...r,
+              targetLanguage: tgtLooksPureEnglish ? rawTgt : rawEn || rawTgt,
+            };
+          }),
+        }
+      : input.newScriptDoc;
+  const catalog = input.catalog;
 
   if (mode === "dialogue_and_scripture" && !newScriptDoc) {
-    throw new Error("「完整更新三语台词和神话和摘自」模式必须上传/提供新版剧本表格");
+    throw new Error("「完整更新台词和神话和摘自」模式必须上传/提供新版剧本表格");
   }
 
   const activeScriptRows = newScriptDoc
@@ -1411,20 +1467,54 @@ export function runTrilingualUpdate(input: TrilingualUpdateInput): WorkflowRunRe
     });
   }
 
+  // Enforce columnScope locks:
+  // - If `!allowChineseUpdate` (`en_target` or `en_only`), strictly preserve original Col 0 Chinese untouched!
+  // - If `isZhEnScope` (`zh_en` or `en_only`), `targetAfter`/`targetRuns` IS the updated Col 1 English cell (`keepTwoColumns: true`), so clear redundant `englishAfter`/`englishRuns`.
+  for (const pr of previewRows) {
+    if (!allowChineseUpdate) {
+      delete pr.chineseAfter;
+      delete pr.chineseRuns;
+      if (pr.note.startsWith("台词有改动并已更新（")) {
+        pr.note = pr.note
+          .replace(/中文\/?/g, "")
+          .replace(/\/$/, "")
+          .replace(/台词有改动并已更新（\s*）/, "仅中文有微调（当前设为不更新中文，已保持原样）");
+      }
+    }
+    if (isZhEnScope) {
+      delete pr.englishAfter;
+      delete pr.englishRuns;
+      if (pr.note.includes("外文")) {
+        pr.note = pr.note.replace(/英文\/外文/g, "英文").replace(/外文/g, "英文");
+      }
+    }
+  }
+
+  const scopeLabel =
+    columnScope === "en_target"
+      ? "英外更新（中文不更新）"
+      : columnScope === "zh_en"
+        ? "中英更新（中+英双列）"
+        : columnScope === "en_only"
+          ? "中英稿更新（只更新英文）"
+          : "三语更新（中+英+外）";
+
   return finalizeAndSelfCheckWorkflowResult(
     {
       workflowId: "trilingual-update",
-      title: oldTrilingualDocx.topParagraphs[0] || "三语更新结果",
+      title: input.oldTrilingualDocx.topParagraphs[0] || `${scopeLabel}结果`,
       langName,
       modeLabel:
         mode === "scripture_only"
-          ? "三语更新 · 仅更新三语神话和摘自"
-          : "三语更新 · 完整更新三语台词和神话和摘自",
+          ? `${scopeLabel} · 只更新神话和摘自`
+          : `${scopeLabel} · 完整更新台词和神话和摘自`,
       rows: previewRows,
       stats: computeStats(previewRows),
-      sourceDocx: oldTrilingualDocx,
-      sourceScript: newScriptDoc,
+      sourceDocx: input.oldTrilingualDocx,
+      sourceScript: input.newScriptDoc,
       isRtl: isRtlLanguage(rule),
+      ...(isZhEnScope ? { keepTwoColumns: true } : {}),
+      columnScope,
     },
     rule,
   );
@@ -2174,7 +2264,7 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
               updatedZhCiteMap.set(unit.godIdx, canonZhCite);
             }
             const rawEnTitle = normalizeEnglishProseQuotes((matchedArt.enTitle || "").trim().replace(/\.\s*$/, ""));
-            const curEnCite = (seg.citationEn || "").trim();
+            const curEnCite = (seg.citationEn || oldSlot?.oldCitation || "").trim();
             if (rawEnTitle && curEnCite) {
               let canonEnCite = "";
               if (/^\(The Word,/i.test(rawEnTitle)) {
@@ -2185,6 +2275,9 @@ function updateMixedGodWordsRow(opts: UpdateMixedGodWordsOpts): {
               }
               if (canonEnCite && canonEnCite !== curEnCite) {
                 updatedEnCiteMap.set(unit.godIdx, canonEnCite);
+                if (rule.langCode === "en" && (!isValidTranslatedCite || updatedInlineCite === (oldSlot?.oldCitation || "").replace(/\.\s*$/, "").trim())) {
+                  updatedInlineCite = canonEnCite;
+                }
               }
             }
           }

@@ -146,14 +146,23 @@ function setScriptSource(
   notifyStateChanged();
 }
 
+function findByLangAliases<T>(map: Record<string, T> | undefined, rule: ReturnType<typeof resolvePunctuationRule>, rawLang: string): T | undefined {
+  if (!map) return undefined;
+  for (const key of [rule.langName, rawLang, ...rule.aliases]) {
+    if (map[key]) return map[key];
+  }
+  return undefined;
+}
+
 function getMergedColsForLang(langName: string): Partial<PerLanguageSheetColumnConfig> | undefined {
   const rule = resolvePunctuationRule(langName, store.customRules);
-  const cloudCols =
-    store.cloudConfig?.colsByLang[rule.langName] ||
-    store.cloudConfig?.colsByLang[langName];
-  const qOv = store.quickLangOverrides[rule.langName] || store.quickLangOverrides[langName];
-  if (!cloudCols && !qOv?.cols) return undefined;
-  return { ...(cloudCols ?? {}), ...(qOv?.cols ?? {}) };
+  const cloudCols = findByLangAliases(store.cloudConfig?.colsByLang, rule, langName);
+  const qOv = findByLangAliases(store.quickLangOverrides, rule, langName);
+  const merged: Partial<PerLanguageSheetColumnConfig> = { ...(cloudCols ?? {}), ...(qOv?.cols ?? {}) };
+  if (rule.langCode === "en" && merged.manuscriptTargetColIndex === undefined) {
+    merged.manuscriptTargetColIndex = merged.manuscriptEnColIndex ?? 2;
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 function setProgress(percent: number, label: string): void {
@@ -507,12 +516,8 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
   const buildMergedLinksForCurrentLang = (): LanguageResourceLinks => {
     const rule = resolvePunctuationRule(store.targetLanguage, store.customRules);
     const taskEntry = store.taskMasterLinks[rule.langCode];
-    const cloudLinks =
-      store.cloudConfig?.linksByLang[rule.langName] ||
-      store.cloudConfig?.linksByLang[store.targetLanguage];
-    const qOv =
-      store.quickLangOverrides[rule.langName] ||
-      store.quickLangOverrides[store.targetLanguage];
+    const cloudLinks = findByLangAliases(store.cloudConfig?.linksByLang, rule, store.targetLanguage);
+    const qOv = findByLangAliases(store.quickLangOverrides, rule, store.targetLanguage);
 
     return {
       langName: rule.langName,
@@ -734,35 +739,44 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           dropEnglishColumn: store.s2aDropEnglishColumn,
         });
       } else if (store.activeTab === "trilingual-update") {
-        if (!store.tuOldDocx || !store.tuBaseDocx) {
-          throw new Error("请先选择「旧三语稿」和「中英底稿」Word (.docx)");
+        const isZhEnScope = store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only";
+        if (!store.tuOldDocx) {
+          throw new Error(
+            isZhEnScope
+              ? "请先选择「旧中英稿」Word (.docx)"
+              : "请先选择「旧三语稿」Word (.docx)",
+          );
         }
         if (store.tuMode === "dialogue_and_scripture" && !store.tuNewScript) {
-          throw new Error("「完整更新三语台词和神话和摘自」模式请同时选择新版剧本表格");
+          throw new Error("「完整更新台词和神话和摘自」模式请同时选择新版剧本表格");
         }
+        const effectiveBaseDoc = isZhEnScope
+          ? store.tuOldDocx.doc
+          : (store.tuBaseDocx?.doc ?? store.tuOldDocx.doc);
         setProgress(46, "正在定位并从云端拉取本篇引用的最新单篇文档...");
         await Promise.all([
           preloadMatchingArticlesIntoCatalog(
-            store.tuBaseDocx.doc.rows.map((r) => `${r.cells[0]?.text ?? ""}\n${r.cells[1]?.text ?? ""}`),
+            effectiveBaseDoc.rows.map((r) => `${r.cells[0]?.text ?? ""}\n${r.cells[1]?.text ?? ""}`),
             onDocTick,
           ),
-          preloadMatchingHymnsIntoCatalog(store.tuBaseDocx.doc.rows),
-          fallbackSearchDriveForUncitedQuotes(store.tuBaseDocx.doc.rows),
+          preloadMatchingHymnsIntoCatalog(effectiveBaseDoc.rows),
+          fallbackSearchDriveForUncitedQuotes(effectiveBaseDoc.rows),
         ]);
         setProgress(74, "正在执行单篇局部引用精准对齐摘取...");
         await precomputeAiExcerptsIntoCatalog(
-          collectQuotedPassagesFromDocxRows(store.tuBaseDocx.doc.rows),
+          collectQuotedPassagesFromDocxRows(effectiveBaseDoc.rows),
           catalog,
           rule,
           aiOpts,
         );
-        setProgress(92, "正在更新三语段落、摘自与批注...");
+        setProgress(92, isZhEnScope ? "正在更新中英段落、摘自与批注..." : "正在更新多语段落、摘自与批注...");
         result = runTrilingualUpdate({
           mode: store.tuMode,
+          columnScope: store.tuColumnScope,
           langName: store.targetLanguage,
           rule,
           oldTrilingualDocx: store.tuOldDocx.doc,
-          zhEnBaseDocx: store.tuBaseDocx.doc,
+          zhEnBaseDocx: effectiveBaseDoc,
           newScriptDoc: store.tuNewScript?.scriptDoc,
           catalog,
           specialProfiles: store.specialProfiles,
@@ -1052,6 +1066,20 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
       onSwitchTab: (tab) => {
         store.activeTab = tab;
         store.statusFilter = "all";
+        const isZhEnInTu =
+          tab === "trilingual-update" &&
+          (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only");
+        if (isZhEnInTu && resolvePunctuationRule(store.targetLanguage, store.customRules).langCode !== "en") {
+          store.lastForeignLanguage = store.targetLanguage;
+          store.targetLanguage = "英文";
+        } else if (
+          !isZhEnInTu &&
+          resolvePunctuationRule(store.targetLanguage, store.customRules).langCode === "en" &&
+          store.lastForeignLanguage
+        ) {
+          store.targetLanguage = store.lastForeignLanguage;
+        }
+        savePrefsToStorage();
         notifyStateChanged();
       },
       onCheckUpdate: () => {
@@ -1071,6 +1099,9 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     renderSetupPanel(slotRail, {
       onChangeLanguage: (lang) => {
         store.targetLanguage = lang;
+        if (resolvePunctuationRule(lang, store.customRules).langCode !== "en") {
+          store.lastForeignLanguage = lang;
+        }
         savePrefsToStorage();
         notifyStateChanged();
       },
@@ -1079,12 +1110,17 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
       },
       onUploadScriptFile: async (target, file) => {
         try {
-          // Auto-detect target language from script filename if mentioned (e.g. "28-越语-095...xlsx")
-          const matchedRule = BUILTIN_PUNCTUATION_RULES.find((r) =>
-            r.aliases.some((al) => al.length >= 2 && /[\u4e00-\u9fa5]/.test(al) && file.name.includes(al)),
-          );
+          // Auto-detect target language from script filename if mentioned (unless locked to English in 2-col 中英 mode)
+          const lockedToEn =
+            target === "tu" && (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only");
+          const matchedRule = lockedToEn
+            ? undefined
+            : BUILTIN_PUNCTUATION_RULES.find((r) =>
+                r.aliases.some((al) => al.length >= 2 && /[\u4e00-\u9fa5]/.test(al) && file.name.includes(al)),
+              );
           if (matchedRule && matchedRule.langName !== store.targetLanguage) {
             store.targetLanguage = matchedRule.langName;
+            if (matchedRule.langCode !== "en") store.lastForeignLanguage = matchedRule.langName;
             savePrefsToStorage();
             diagLog.info("语种识别", `已按文件名自动切换目标语种为「${matchedRule.langName}」`);
           }
@@ -1140,6 +1176,19 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         } catch (err) {
           alert(err instanceof Error ? err.message : String(err));
         }
+      },
+      onChangeTuColumnScope: (scope) => {
+        store.tuColumnScope = scope;
+        const nextIsZhEn = scope === "zh_en" || scope === "en_only";
+        const curCode = resolvePunctuationRule(store.targetLanguage, store.customRules).langCode;
+        if (nextIsZhEn && curCode !== "en") {
+          store.lastForeignLanguage = store.targetLanguage;
+          store.targetLanguage = "英文";
+        } else if (!nextIsZhEn && curCode === "en" && store.lastForeignLanguage) {
+          store.targetLanguage = store.lastForeignLanguage;
+        }
+        savePrefsToStorage();
+        notifyStateChanged();
       },
       onChangeTuMode: (mode) => {
         store.tuMode = mode;
@@ -1205,12 +1254,13 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
       if (res.sourceDocx) {
         const bytes = await exportWorkflowResultToDocx(res);
         const safeTitle = (res.title || "整理结果").replace(/[\\/:*?"<>|]/g, "_").slice(0, 60);
+        const suffixLang = res.keepTwoColumns ? "中英" : res.langName;
         downloadBytes(
           bytes,
-          `${safeTitle}_${res.langName}_已整理.docx`,
+          `${safeTitle}_${suffixLang}_已整理.docx`,
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         );
-        diagLog.info("导出Word", `已导出 ${safeTitle}_${res.langName}_已整理.docx`);
+        diagLog.info("导出Word", `已导出 ${safeTitle}_${suffixLang}_已整理.docx`);
       } else if (res.ytbRows) {
         const csvBytes = buildCsvBytes(res.ytbRows);
         downloadBytes(csvBytes, `YTB选段_${res.langName}_已提取.csv`, "text/csv;charset=utf-8");

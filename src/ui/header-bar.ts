@@ -13,7 +13,7 @@ function esc(s: string): string {
 
 const TABS: Array<{ id: WorkflowId; label: string; icon: string }> = [
   { id: "script-to-article", label: "1. 剧转文", icon: icons.columns },
-  { id: "trilingual-update", label: "2. 三语更新", icon: icons.cloudSync },
+  { id: "trilingual-update", label: "2. 三语/中英更新", icon: icons.cloudSync },
   { id: "report-to-article", label: "3. 报道转文", icon: icons.subtitles },
   { id: "extract-scripture", label: "4. 摘神话/圣经", icon: icons.quotes },
 ];

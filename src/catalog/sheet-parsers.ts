@@ -402,7 +402,8 @@ export function parseBibleLibrarySheet(
             const t = (c?.text ?? "").trim();
             return t.length > 0 && !/目录|版本备注|圣经来源|版本来源|版本说明|^备注$|^说明$|修改原因/i.test(t);
           });
-          colTarget = fTarget >= 0 ? fTarget : fEn + 1;
+          const hasDataInNextCol = grid.slice(r + 1, Math.min(grid.length, r + 8)).some((dr) => Boolean((dr?.[fEn + 1]?.text ?? "").trim()));
+          colTarget = fTarget >= 0 ? fTarget : hasDataInNextCol ? fEn + 1 : fEn;
         }
         const fSrc = row.findIndex((c, idx) => {
           if (idx === colRef || idx === colZh || idx === colEn || idx === colTarget) return false;

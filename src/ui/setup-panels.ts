@@ -2,7 +2,12 @@ import type { ProxyVoiceMode } from "../catalog/host-gender-presets";
 import { resolvePunctuationRule } from "../catalog/lang-presets";
 import { getLanguageTypographySpec } from "../catalog/special-rules";
 import { diagLog } from "../platform/diag-log";
-import type { ExtractScriptureMode, ReportKind, TrilingualUpdateMode } from "../workflows/types";
+import type {
+  ExtractScriptureMode,
+  ReportKind,
+  TrilingualUpdateColumnScope,
+  TrilingualUpdateMode,
+} from "../workflows/types";
 import { icons } from "./icons";
 import { getAllLanguageNames, store } from "./state";
 
@@ -21,6 +26,7 @@ export interface SetupPanelCallbacks {
   onFetchScriptUrl: (target: "s2a" | "tu" | "report" | "ytb", url: string) => void;
   onChangeScriptSheet: (target: "s2a" | "tu" | "report" | "ytb", sheetName: string) => void;
   onUploadDocxFile: (target: "s2aTemplate" | "tuOld" | "tuBase" | "reportDocx" | "esDocx", file: File) => void;
+  onChangeTuColumnScope: (scope: TrilingualUpdateColumnScope) => void;
   onChangeTuMode: (mode: TrilingualUpdateMode) => void;
   onChangeReportKind: (kind: ReportKind) => void;
   onChangeHostGender: (gender: "female" | "male" | "auto") => void;
@@ -57,6 +63,7 @@ function renderDocxSlot(
   loadedName?: string,
   rowCount?: number,
   colCount?: number,
+  emptyBadge = "必选",
 ): string {
   const status = loadedName
     ? `已加载：${loadedName}（${rowCount ?? 0} 行 · ${colCount ?? 0} 列）`
@@ -68,7 +75,7 @@ function renderDocxSlot(
       </div>
       <label class="btn btn-block" for="${inputId}" style="justify-content:space-between;">
         <span>${icons.upload} 选择 Word (.docx)</span>
-        <span class="field-hint">${loadedName ? "已就绪" : "必选"}</span>
+        <span class="field-hint">${loadedName ? "已就绪" : esc(emptyBadge)}</span>
       </label>
       <input id="${inputId}" type="file" accept=".docx" hidden />
       <div class="field-hint">${esc(status)}</div>
@@ -161,46 +168,120 @@ export function renderSetupPanel(
     `;
   } else if (store.activeTab === "trilingual-update") {
     const isFull = store.tuMode === "dialogue_and_scripture";
+    const scope = store.tuColumnScope;
+    const isZhEnGroup = scope === "zh_en" || scope === "en_only";
+    const scopeHint =
+      scope === "en_target"
+        ? "3 列三语稿（含中文）：中文列锁定不改动，仅同步更新英文列与外文列。"
+        : scope === "en_only"
+          ? "2 列中英稿（只传一份）：中文列锁定不改动，仅更新英文列，导出 2 列中英 Word。"
+          : scope === "zh_en"
+            ? "2 列中英稿（只传一份）：中文列与英文列同时更新，导出 2 列中英 Word。"
+            : "3 列三语稿：中文、英文、外文三列全部同步到最新单篇/剧本，导出 3 列三语 Word。";
     tabSpecificHtml = `
       <div class="rail-section">
-        <h2 class="section-heading">2. 三语更新类型</h2>
+        <h2 class="section-heading">2. 更新范围与类型</h2>
         <div class="field-group">
-          <div class="segmented-group" role="group" aria-label="三语更新类型" style="width:100%;">
+          <label class="field-label">更新语种列范围</label>
+          <div class="segmented-group" role="group" aria-label="更新语种列范围" style="width:100%;">
+            <button
+              type="button"
+              class="seg-option"
+              data-tu-scope="zh_en_target"
+              aria-pressed="${scope === "zh_en_target"}"
+              style="flex:1;"
+            >中英外</button>
+            <button
+              type="button"
+              class="seg-option"
+              data-tu-scope="en_target"
+              aria-pressed="${scope === "en_target"}"
+              style="flex:1;"
+            >英外(中文不更)</button>
+            <button
+              type="button"
+              class="seg-option"
+              data-tu-scope="${scope === "zh_en" ? "zh_en" : "en_only"}"
+              data-tu-zh-en-entry="1"
+              aria-pressed="${isZhEnGroup}"
+              style="flex:1;"
+            >中英</button>
+          </div>
+          ${
+            isZhEnGroup
+              ? `
+                <div class="segmented-group" role="group" aria-label="中英稿中文列是否更新" style="width:100%;margin-top:0.35rem;">
+                  <button
+                    type="button"
+                    class="seg-option"
+                    data-tu-scope="en_only"
+                    aria-pressed="${scope === "en_only"}"
+                    style="flex:1;"
+                  >只更新英文(中文不动)</button>
+                  <button
+                    type="button"
+                    class="seg-option"
+                    data-tu-scope="zh_en"
+                    aria-pressed="${scope === "zh_en"}"
+                    style="flex:1;"
+                  >中文+英文一起更</button>
+                </div>
+              `
+              : ""
+          }
+          <div class="field-hint">${esc(scopeHint)}</div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">更新内容类型</label>
+          <div class="segmented-group" role="group" aria-label="更新内容类型" style="width:100%;">
             <button
               type="button"
               class="seg-option"
               data-tu-mode="scripture_only"
               aria-pressed="${!isFull}"
               style="flex:1;"
-            >只更新三语神话和摘自</button>
+            >只更新神话和摘自</button>
             <button
               type="button"
               class="seg-option"
               data-tu-mode="dialogue_and_scripture"
               aria-pressed="${isFull}"
               style="flex:1;"
-            >完整更新三语台词和神话和摘自</button>
+            >完整更新台词和神话和摘自</button>
           </div>
           <div class="field-hint">${
             isFull
-              ? "将先对照新剧本更新变动的三语台词（黑字），再更新三语神话、经文与摘自。"
-              : "仅更新三语蓝色神话、诗歌、经文及摘自；台词保持旧稿不变。"
+              ? "先对照新剧本更新变动的台词（黑字），再更新蓝色神话、经文、诗歌与摘自。"
+              : "仅更新蓝色神话、诗歌、经文及摘自；台词保持旧稿不变。"
           }</div>
         </div>
-        ${renderDocxSlot(
-          "file-tu-old-docx",
-          "旧三语稿 Word（3 列）",
-          store.tuOldDocx?.fileName,
-          store.tuOldDocx?.doc.rows.length,
-          store.tuOldDocx?.doc.tableColumnCount,
-        )}
-        ${renderDocxSlot(
-          "file-tu-base-docx",
-          "中英底稿 Word（用于核查截取/改主语）",
-          store.tuBaseDocx?.fileName,
-          store.tuBaseDocx?.doc.rows.length,
-          store.tuBaseDocx?.doc.tableColumnCount,
-        )}
+        ${
+          isZhEnGroup
+            ? renderDocxSlot(
+                "file-tu-old-docx",
+                "旧中英稿 Word（2 列 · 只传一份）",
+                store.tuOldDocx?.fileName,
+                store.tuOldDocx?.doc.rows.length,
+                store.tuOldDocx?.doc.tableColumnCount,
+              )
+            : `
+                ${renderDocxSlot(
+                  "file-tu-old-docx",
+                  "旧三语稿 Word（3 列）",
+                  store.tuOldDocx?.fileName,
+                  store.tuOldDocx?.doc.rows.length,
+                  store.tuOldDocx?.doc.tableColumnCount,
+                )}
+                ${renderDocxSlot(
+                  "file-tu-base-docx",
+                  "中英底稿 Word（用于核查截取/改主语）",
+                  store.tuBaseDocx?.fileName,
+                  store.tuBaseDocx?.doc.rows.length,
+                  store.tuBaseDocx?.doc.tableColumnCount,
+                  "建议/可选",
+                )}
+              `
+        }
         ${
           isFull
             ? renderScriptSlot(
@@ -304,14 +385,18 @@ export function renderSetupPanel(
 
   const logEntries = diagLog.getEntries().slice(-30);
 
+  const isLockedToEnInTu =
+    store.activeTab === "trilingual-update" &&
+    (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only");
+
   container.innerHTML = `
     <aside class="setup-rail">
       <div class="rail-section">
         <div class="field-label-row">
-          <label class="field-label" for="select-target-lang">目标语种</label>
+          <label class="field-label" for="select-target-lang">${isLockedToEnInTu ? "资料库语种（中英模式）" : "目标语种"}</label>
           <span class="field-hint">引号 ${esc(rule.doubleOpen)}…${esc(rule.doubleClose)}</span>
         </div>
-        <select id="select-target-lang" class="select-input">
+        <select id="select-target-lang" class="select-input" ${isLockedToEnInTu ? "disabled" : ""}>
           ${langs
             .map(
               (l) =>
@@ -436,6 +521,11 @@ export function renderSetupPanel(
   }
 
   // Bind mode switchers
+  container.querySelectorAll<HTMLButtonElement>("[data-tu-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      callbacks.onChangeTuColumnScope(btn.dataset.tuScope as TrilingualUpdateColumnScope);
+    });
+  });
   container.querySelectorAll<HTMLButtonElement>("[data-tu-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       callbacks.onChangeTuMode(btn.dataset.tuMode as TrilingualUpdateMode);
