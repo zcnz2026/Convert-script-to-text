@@ -13,7 +13,8 @@ export type WorkflowId =
   | "script-to-article"
   | "trilingual-update"
   | "report-to-article"
-  | "extract-scripture";
+  | "extract-scripture"
+  | "handoff-extract";
 
 export type TrilingualUpdateMode = "scripture_only" | "dialogue_and_scripture";
 

@@ -3,6 +3,7 @@ import {
   precomputeAiExcerptsIntoCatalog,
   repairFlaggedRowsWithAi,
 } from "../ai/excerpt-extractor";
+import { resolveDefaultHandoffPrefix } from "../catalog/handoff-presets";
 import { stripLeadingHymnNumber } from "../catalog/citation-parsers";
 import { CloudCatalogLoader } from "../catalog/cloud-loader";
 import { BUILTIN_PUNCTUATION_RULES, resolvePunctuationRule } from "../catalog/lang-presets";
@@ -18,6 +19,12 @@ import {
   readXlsxAllSheets,
 } from "../docx/script-table-reader";
 import { GoogleDocsClient } from "../google/docs-client";
+import {
+  deliverHandoffWorkbookToDriveFolder,
+  exportGoogleSheetTemplateAsXlsx,
+  fetchRichHandoffScriptFromGoogleSheet,
+  parseGoogleDriveFolderId,
+} from "../google/drive-handoff-client";
 import { GoogleSheetsClient } from "../google/sheets-client";
 import { parseGoogleResourceUrl } from "../google/url-parser";
 import { hostBridge } from "../platform/bridge";
@@ -26,12 +33,24 @@ import { findArticleInCatalog, normMatchKey } from "../engine/text-matcher";
 import type { LanguageResourceLinks } from "../types/domain";
 import type { PerLanguageSheetColumnConfig } from "../types/schema-config";
 import { runExtractScriptureDoc, runExtractScriptureYtb } from "../workflows/extract-scripture";
+import {
+  type HandoffBatchRunResult,
+  type HandoffGeneratedWorkbook,
+  buildMergedHandoffWorkbookBytes,
+  generateHandoffWorkbookForLanguage,
+  scanSourceScriptForHandoff,
+} from "../workflows/handoff-extract";
 import { runReportToArticle } from "../workflows/report-to-article";
 import { runScriptToArticle } from "../workflows/script-to-article";
-import { exportWorkflowResultToDocx } from "../workflows/shared-helpers";
+import { computeStats, exportWorkflowResultToDocx } from "../workflows/shared-helpers";
 import { runTrilingualUpdate } from "../workflows/trilingual-update";
-import { computeStats } from "../workflows/shared-helpers";
 import type { WorkflowRunResult } from "../workflows/types";
+import {
+  buildBuiltinFallbackHandoffTemplateXlsx,
+  packMultipleFilesIntoZip,
+  parseRichHandoffScriptXlsx,
+} from "../xlsx/handoff-xlsx";
+import { renderHandoffStage } from "./handoff-stage";
 import { renderHeaderBar } from "./header-bar";
 import { renderPreviewStage } from "./preview-stage";
 import { openSettingsDialog } from "./settings-dialog";
@@ -174,10 +193,12 @@ function setProgress(percent: number, label: string): void {
 async function preloadMatchingArticlesIntoCatalog(
   hints: string[],
   onTick?: (done: number, total: number) => void,
+  langOverride?: string,
 ): Promise<void> {
-  const catalog = store.catalogsByLang[store.targetLanguage];
+  const targetLang = langOverride || store.targetLanguage;
+  const catalog = store.catalogsByLang[targetLang];
   if (!catalog) return;
-  const langCols = getMergedColsForLang(store.targetLanguage);
+  const langCols = getMergedColsForLang(targetLang);
   const urlsToFetch = new Set<string>();
   const unmatchedProbes = new Set<string>();
   const emptyLinkTitles = new Set<string>();
@@ -513,11 +534,11 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     }
   };
 
-  const buildMergedLinksForCurrentLang = (): LanguageResourceLinks => {
-    const rule = resolvePunctuationRule(store.targetLanguage, store.customRules);
+  const buildMergedLinksForLang = (langName: string): LanguageResourceLinks => {
+    const rule = resolvePunctuationRule(langName, store.customRules);
     const taskEntry = store.taskMasterLinks[rule.langCode];
-    const cloudLinks = findByLangAliases(store.cloudConfig?.linksByLang, rule, store.targetLanguage);
-    const qOv = findByLangAliases(store.quickLangOverrides, rule, store.targetLanguage);
+    const cloudLinks = findByLangAliases(store.cloudConfig?.linksByLang, rule, langName);
+    const qOv = findByLangAliases(store.quickLangOverrides, rule, langName);
 
     return {
       langName: rule.langName,
@@ -542,35 +563,46 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
       godSaysUrl: cloudLinks?.godSaysUrl || "",
       lordsPrayerUrl: cloudLinks?.lordsPrayerUrl || "",
       rosterSheetUrl: cloudLinks?.rosterSheetUrl || "",
+      handoffLangPrefix: qOv?.handoffLangPrefix || cloudLinks?.handoffLangPrefix,
+      handoffTemplateUrl: qOv?.handoffTemplateUrl || cloudLinks?.handoffTemplateUrl,
+      handoffSpecialProxyNote: cloudLinks?.handoffSpecialProxyNote,
     };
   };
+
+  const buildMergedLinksForCurrentLang = (): LanguageResourceLinks =>
+    buildMergedLinksForLang(store.targetLanguage);
 
   const hasAnyCloudUrl = (lk: LanguageResourceLinks): boolean =>
     Boolean(
       lk.articleCatalogUrl ||
         lk.specialCitationsUrl ||
         lk.bibleSheetUrl ||
+        lk.idiomSheetUrl ||
         lk.wordHymnDirUrl ||
         lk.churchHymnDirUrl ||
-        lk.hymnSheetUrl,
+        lk.hymnSheetUrl ||
+        lk.fellowshipDocUrl,
     );
 
-  const fetchFreshLanguageCatalogInternal = async (
+  const fetchFreshLanguageCatalogForLang = async (
+    langName: string,
     progressStart = 18,
     progressEnd = 45,
+    clearAllLoaderCaches = true,
   ): Promise<void> => {
-    const rule = resolvePunctuationRule(store.targetLanguage, store.customRules);
-    const mergedLinks = buildMergedLinksForCurrentLang();
+    const rule = resolvePunctuationRule(langName, store.customRules);
+    const mergedLinks = buildMergedLinksForLang(langName);
 
     if (!hasAnyCloudUrl(mergedLinks)) {
-      diagLog.warn("语料加载", `尚未配置「${rule.langName}」的资料链接（请在右上角「设置与云端库」逐项填入或连接云端配置表）`);
+      diagLog.warn("语料加载", `尚未配置「${rule.langName}」的资料链接（可在右上角「设置与云端库」逐项填入或连接云端配置表）`);
       return;
     }
 
-    catalogLoader.clearCaches();
-    delete store.catalogsByLang[store.targetLanguage];
+    if (clearAllLoaderCaches) catalogLoader.clearCaches();
+    delete store.catalogsByLang[langName];
+    delete store.catalogsByLang[rule.langName];
 
-    const langCols = getMergedColsForLang(store.targetLanguage);
+    const langCols = getMergedColsForLang(langName);
     setProgress(progressStart, `正在从云端实时拉取「${rule.langName}」最新资料表...`);
 
     const cat = await catalogLoader.buildLanguageCatalog(mergedLinks, rule, {
@@ -587,22 +619,28 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
       const parsedFellow = parseGoogleResourceUrl(fellowUrl, "doc");
       if (parsedFellow) {
         try {
-          setProgress(progressEnd, "正在拉取最新《零散片段/神的交通》文档...");
+          setProgress(progressEnd, `正在拉取「${rule.langName}」最新《零散片段/神的交通》文档...`);
           const paras = await catalogLoader.loadArticleManuscript(fellowUrl, langCols);
           cat.fellowshipDocsCache = cat.fellowshipDocsCache ?? new Map();
           cat.fellowshipDocsCache.set(fellowUrl, paras);
         } catch (err) {
-          diagLog.warn("零散片段", `G列《神的交通/零散片段》拉取失败: ${err instanceof Error ? err.message : String(err)}`);
+          diagLog.warn("零散片段", `《神的交通/零散片段》拉取失败: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
 
-    store.catalogsByLang[store.targetLanguage] = cat;
+    store.catalogsByLang[langName] = cat;
+    store.catalogsByLang[rule.langName] = cat;
     diagLog.info(
       "语料加载",
-      `[${rule.langName}] 已实时拉取最新云端库：目录 ${cat.articles.length} 篇 / 圣经 ${cat.bibleEntries.length} 条 / 备选网 ${cat.onlineBibleEntries?.length ?? 0} 条 / 诗歌 ${cat.hymns.length} 首`,
+      `[${rule.langName}] 已实时拉取最新云端库：目录 ${cat.articles.length} 篇 / 俗语 ${cat.idioms.length} 条 / 圣经 ${cat.bibleEntries.length} 条 / 诗歌 ${cat.hymns.length} 首`,
     );
   };
+
+  const fetchFreshLanguageCatalogInternal = async (
+    progressStart = 18,
+    progressEnd = 45,
+  ): Promise<void> => fetchFreshLanguageCatalogForLang(store.targetLanguage, progressStart, progressEnd, true);
 
   const loadTargetLanguageCatalog = async () => {
     try {
@@ -673,6 +711,156 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
             "已配置云端配置表链接，但尚未完成 Google 账号登录授权，请点右上角「设置与云端库」点击「登录 Google 账号」",
           );
         }
+      }
+
+      // Dedicated multi-script × multi-language batch workflow for Tab 5: 送翻摘内容
+      if (store.activeTab === "handoff-extract") {
+        // Auto-fetch any pasted Google Sheet URLs if user didn't click "批量拉取" first
+        if (store.hoSources.length === 0 && store.hoSourceUrlsText.trim()) {
+          const urls = store.hoSourceUrlsText
+            .split(/\r?\n/)
+            .map((u) => u.trim())
+            .filter(Boolean);
+          for (let i = 0; i < urls.length; i += 1) {
+            setProgress(10 + Math.round((4 * (i + 1)) / urls.length), `正在从云端拉取第 ${i + 1}/${urls.length} 份中英源剧本...`);
+            const richSrc = await fetchRichHandoffScriptFromGoogleSheet(urls[i], () =>
+              hostBridge.getValidAccessToken(),
+            );
+            store.hoSources.push(richSrc);
+          }
+        }
+        if (store.hoSources.length === 0) {
+          throw new Error("请先在左侧导入至少 1 份中英源剧本 (.xlsx 或 Google 表格链接)");
+        }
+        if (store.hoSelectedLangs.length === 0) {
+          throw new Error("请至少勾选 1 个目标语系");
+        }
+
+        setProgress(16, `正在扫描 ${store.hoSources.length} 份源剧本的局部蓝字与特殊代讲行...`);
+        const scannedSources = store.hoSources.map((src) => scanSourceScriptForHandoff(src));
+        const allArticleHints = [...new Set(scannedSources.flatMap((sc) => sc.articleHints))];
+        const allPassagesForAi = scannedSources.flatMap((sc) => sc.passagesForAi);
+
+        const langsToRun = [...store.hoSelectedLangs];
+        const generatedWorkbooks: HandoffGeneratedWorkbook[] = [];
+        const langSlice = 80 / Math.max(1, langsToRun.length);
+
+        for (let li = 0; li < langsToRun.length; li += 1) {
+          const langName = langsToRun[li];
+          const lRule = resolvePunctuationRule(langName, store.customRules);
+          const lLinks = buildMergedLinksForLang(langName);
+          const basePct = 18 + li * langSlice;
+
+          if (hasAnyCloudUrl(lLinks)) {
+            if (store.auth.authorized) {
+              await fetchFreshLanguageCatalogForLang(
+                langName,
+                basePct,
+                basePct + langSlice * 0.45,
+                li === 0,
+              );
+            } else {
+              diagLog.warn(
+                "未登录授权",
+                `已配置「${lRule.langName}」云端资料链接，但尚未登录 Google 账号，仅使用内置特殊代讲模版。`,
+              );
+            }
+          }
+
+          const lCat = store.catalogsByLang[langName] || store.catalogsByLang[lRule.langName];
+          if (lCat && allArticleHints.length > 0 && store.auth.authorized) {
+            await preloadMatchingArticlesIntoCatalog(
+              allArticleHints,
+              (d, t) => {
+                setProgress(
+                  basePct + langSlice * 0.45 + (langSlice * 0.25 * d) / Math.max(1, t),
+                  `[${lRule.langName}] 正在拉取引用单篇 (${d}/${t})...`,
+                );
+              },
+              langName,
+            );
+          }
+
+          if (lCat && allPassagesForAi.length > 0) {
+            await precomputeAiExcerptsIntoCatalog(allPassagesForAi, lCat, lRule, {
+              enabled: store.geminiEnabled,
+              hasKeys: store.geminiSummary.count > 0,
+              model: store.geminiModel,
+              rotation: store.geminiRotation,
+              onProgress: (d, t) => {
+                setProgress(
+                  basePct + langSlice * 0.7 + (langSlice * 0.15 * d) / Math.max(1, t),
+                  `[${lRule.langName}] Gemini AI 半句/分句对齐 (${d}/${t})...`,
+                );
+              },
+            });
+          }
+
+          const langPrefix =
+            lLinks.handoffLangPrefix?.trim() || resolveDefaultHandoffPrefix(lRule.langName);
+
+          let tplBytes: Uint8Array | undefined = store.hoLocalTemplatesByLang[langName]?.bytes;
+          if (!tplBytes && lLinks.handoffTemplateUrl && store.auth.authorized) {
+            try {
+              setProgress(basePct + langSlice * 0.88, `[${lRule.langName}] 正在获取云端送翻模版...`);
+              tplBytes = await exportGoogleSheetTemplateAsXlsx(lLinks.handoffTemplateUrl, () =>
+                hostBridge.getValidAccessToken(),
+              );
+            } catch (tplErr) {
+              diagLog.warn(
+                "送翻模版",
+                `[${lRule.langName}] 云端送翻模版导出失败，自动回退内置标准送翻模版: ${tplErr instanceof Error ? tplErr.message : String(tplErr)}`,
+              );
+            }
+          }
+          if (!tplBytes) {
+            tplBytes = await buildBuiltinFallbackHandoffTemplateXlsx(langPrefix);
+          }
+
+          for (const sc of scannedSources) {
+            const wb = await generateHandoffWorkbookForLanguage({
+              scanned: sc,
+              target: {
+                langName: lRule.langName,
+                rule: lRule,
+                langPrefix,
+                templateXlsxBytes: tplBytes,
+                templateCloudUrl: store.hoLocalTemplatesByLang[langName]
+                  ? undefined
+                  : lLinks.handoffTemplateUrl,
+                specialProxyOverride: lLinks.handoffSpecialProxyNote,
+                catalog: lCat,
+                specialProfiles: store.specialProfiles,
+              },
+              dateYmd: store.hoDateYmd,
+            });
+            generatedWorkbooks.push(wb);
+          }
+        }
+
+        const batchRes: HandoffBatchRunResult = {
+          dateYmd: store.hoDateYmd,
+          workbooks: generatedWorkbooks,
+        };
+        store.hoBatchResult = batchRes;
+        if (
+          !store.hoActiveWorkbookKey ||
+          !generatedWorkbooks.some((w) => w.key === store.hoActiveWorkbookKey)
+        ) {
+          store.hoActiveWorkbookKey = generatedWorkbooks[0]?.key || "";
+        }
+
+        const hitSum = generatedWorkbooks.reduce((s, w) => s + w.stats.matchedCount, 0);
+        const warnSum = generatedWorkbooks.reduce(
+          (s, w) => s + w.stats.warningCount + w.stats.missingCount,
+          0,
+        );
+        setProgress(100, "送翻摘内容批量生成完成！");
+        diagLog.info(
+          "送翻摘内容",
+          `完成：${scannedSources.length} 篇 × ${langsToRun.length} 语系 = ${generatedWorkbooks.length} 份送翻表 | 已摘取 ${hitSum} 处 | 需核对 ${warnSum} 处`,
+        );
+        return;
       }
 
       // 4. Always reload target language sheets fresh from cloud on every run
@@ -1214,12 +1402,234 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         store.esMode = mode;
         notifyStateChanged();
       },
+      onUploadHandoffSources: async (files) => {
+        try {
+          let added = 0;
+          for (let i = 0; i < files.length; i += 1) {
+            const f = files[i];
+            const bytes = new Uint8Array(await f.arrayBuffer());
+            const parsed = await parseRichHandoffScriptXlsx(bytes, f.name);
+            store.hoSources.push(parsed);
+            added += 1;
+          }
+          diagLog.info("送翻源剧本", `已导入 ${added} 份中英源剧本（当前共 ${store.hoSources.length} 份）`);
+          notifyStateChanged();
+        } catch (err) {
+          alert(err instanceof Error ? err.message : String(err));
+        }
+      },
+      onFetchHandoffSourceUrls: async (urlsText) => {
+        store.hoSourceUrlsText = urlsText;
+        const urls = urlsText
+          .split(/\r?\n/)
+          .map((u) => u.trim())
+          .filter(Boolean);
+        if (urls.length === 0) return;
+        if (!store.auth.authorized) {
+          alert("拉取在线 Google 源剧本需要先在右上角「设置与云端库」登录 Google 账号授权（或直接上传本地 .xlsx）。");
+          return;
+        }
+        try {
+          store.busy = true;
+          notifyStateChanged();
+          for (let i = 0; i < urls.length; i += 1) {
+            setProgress(Math.round(((i + 1) * 90) / urls.length), `正在拉取第 ${i + 1}/${urls.length} 份在线源剧本...`);
+            const parsed = await fetchRichHandoffScriptFromGoogleSheet(urls[i], () =>
+              hostBridge.getValidAccessToken(),
+            );
+            store.hoSources.push(parsed);
+          }
+          store.hoSourceUrlsText = "";
+          diagLog.info("送翻源剧本", `已从 Google 表格拉取 ${urls.length} 份源剧本`);
+        } catch (err) {
+          alert(err instanceof Error ? err.message : String(err));
+        } finally {
+          store.busy = false;
+          notifyStateChanged();
+        }
+      },
+      onRemoveHandoffSource: (scriptId) => {
+        store.hoSources = store.hoSources.filter((s) => s.id !== scriptId);
+        notifyStateChanged();
+      },
+      onClearHandoffSources: () => {
+        store.hoSources = [];
+        notifyStateChanged();
+      },
+      onToggleHandoffLang: (langName, checked) => {
+        if (checked) {
+          if (!store.hoSelectedLangs.includes(langName)) {
+            store.hoSelectedLangs = [...store.hoSelectedLangs, langName];
+          }
+        } else {
+          store.hoSelectedLangs = store.hoSelectedLangs.filter((l) => l !== langName);
+        }
+        savePrefsToStorage();
+        notifyStateChanged();
+      },
+      onSetAllHandoffLangs: (selectAll) => {
+        store.hoSelectedLangs = selectAll ? store.hoSelectedLangs : [];
+        savePrefsToStorage();
+        notifyStateChanged();
+      },
+      onChangeHandoffLangSearch: (q) => {
+        store.hoLangSearch = q;
+        notifyStateChanged();
+      },
+      onUploadHandoffTemplate: async (langName, file) => {
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          store.hoLocalTemplatesByLang[langName] = { fileName: file.name, bytes };
+          if (!store.hoSelectedLangs.includes(langName)) {
+            store.hoSelectedLangs = [...store.hoSelectedLangs, langName];
+            savePrefsToStorage();
+          }
+          diagLog.info("送翻模版", `已为「${langName}」上传本地送翻模版：${file.name}`);
+          notifyStateChanged();
+        } catch (err) {
+          alert(err instanceof Error ? err.message : String(err));
+        }
+      },
+      onClearHandoffTemplate: (langName) => {
+        delete store.hoLocalTemplatesByLang[langName];
+        notifyStateChanged();
+      },
+      onChangeHandoffDate: (ymd) => {
+        if (/^\d{8}$/.test(ymd)) {
+          store.hoDateYmd = ymd;
+          notifyStateChanged();
+        }
+      },
       onRunActiveWorkflow: () => {
         void runActiveWorkflow();
       },
     });
 
     const renderPreview = () => {
+      if (store.activeTab === "handoff-extract") {
+        renderHandoffStage(slotStage, {
+          onSelectWorkbook: (key) => {
+            store.hoActiveWorkbookKey = key;
+            renderPreview();
+          },
+          onToggleShowAllRows: (showAll) => {
+            store.hoShowAllRows = showAll;
+            renderPreview();
+          },
+          onChangeSearch: (q) => {
+            store.searchText = q;
+            renderPreview();
+          },
+          onChangeDriveFolderUrl: (url) => {
+            store.hoDriveFolderUrl = url;
+            savePrefsToStorage();
+          },
+          onEditWorkbookNote: (wbKey, rowIndex, newNote) => {
+            const wb = store.hoBatchResult?.workbooks.find((w) => w.key === wbKey);
+            if (!wb) return;
+            wb.updatedNotesByRowIndex.set(rowIndex, newNote);
+            const er = wb.evaluatedRows.find((r) => r.rowIndex === rowIndex);
+            if (er) {
+              er.noteAfter = newNote;
+            }
+          },
+          onDownloadSingleXlsx: async (wb) => {
+            try {
+              const bytes = await buildMergedHandoffWorkbookBytes(wb);
+              downloadBytes(
+                bytes,
+                wb.localFileName,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              );
+              diagLog.info("导出送翻表", `已导出 ${wb.localFileName}`);
+            } catch (err) {
+              alert(err instanceof Error ? err.message : String(err));
+            }
+          },
+          onDownloadAllZip: async (batch) => {
+            try {
+              store.busy = true;
+              setProgress(15, `正在打包 ${batch.workbooks.length} 份送翻表格...`);
+              const entries: Array<{ fileName: string; bytes: Uint8Array }> = [];
+              const usedNames = new Set<string>();
+              for (let i = 0; i < batch.workbooks.length; i += 1) {
+                const wb = batch.workbooks[i];
+                setProgress(
+                  15 + Math.round((75 * (i + 1)) / batch.workbooks.length),
+                  `正在合并生成 (${i + 1}/${batch.workbooks.length}) ${wb.localFileName}...`,
+                );
+                const bytes = await buildMergedHandoffWorkbookBytes(wb);
+                let safeName = wb.localFileName;
+                if (usedNames.has(safeName)) {
+                  safeName = safeName.replace(/\.xlsx$/i, `_${i + 1}.xlsx`);
+                }
+                usedNames.add(safeName);
+                entries.push({ fileName: safeName, bytes });
+              }
+              const zipBytes = await packMultipleFilesIntoZip(entries);
+              const zipName = `送翻摘内容批量导出_${batch.dateYmd}_${entries.length}份.zip`;
+              downloadBytes(zipBytes, zipName, "application/zip");
+              setProgress(100, "打包导出完成！");
+              diagLog.info("批量打包导出", `已导出 ${zipName}`);
+            } catch (err) {
+              alert(err instanceof Error ? err.message : String(err));
+            } finally {
+              store.busy = false;
+              notifyStateChanged();
+            }
+          },
+          onDeliverToDriveFolder: async (workbooks, folderUrl) => {
+            const folderId = parseGoogleDriveFolderId(folderUrl);
+            if (!folderId) {
+              alert("请先粘贴有效的目标 Google Drive 云端文件夹链接（例如 https://drive.google.com/drive/folders/...）");
+              return;
+            }
+            if (!store.auth.authorized) {
+              alert("生成到 Google 云端文件夹需要先点右上角「设置与云端库 → 登录 Google 账号」完成授权。");
+              return;
+            }
+            store.hoDriveFolderUrl = folderUrl;
+            savePrefsToStorage();
+            try {
+              store.busy = true;
+              notifyStateChanged();
+              let okCount = 0;
+              for (let i = 0; i < workbooks.length; i += 1) {
+                const wb = workbooks[i];
+                setProgress(
+                  Math.round(((i + 0.5) * 95) / workbooks.length),
+                  `正在向云端文件夹生成 (${i + 1}/${workbooks.length}): ${wb.cloudTitle}...`,
+                );
+                const mergedBytes = wb.templateCloudUrl
+                  ? undefined
+                  : await buildMergedHandoffWorkbookBytes(wb);
+                const delivered = await deliverHandoffWorkbookToDriveFolder({
+                  folderId,
+                  outputTitle: wb.cloudTitle,
+                  sourceScript: wb.sourceScript,
+                  updatedNotesByRowIndex: wb.updatedNotesByRowIndex,
+                  templateSpreadsheetUrl: wb.templateCloudUrl,
+                  mergedXlsxBytes: mergedBytes,
+                  getToken: () => hostBridge.getValidAccessToken(),
+                });
+                wb.deliveredCloudUrl = delivered.webViewUrl;
+                okCount += 1;
+                diagLog.info("云端文件夹交付", `已生成: ${delivered.title}`);
+              }
+              setProgress(100, `已成功生成 ${okCount} 份云端送翻表格！`);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              diagLog.error("云端文件夹交付", msg);
+              alert(msg);
+            } finally {
+              store.busy = false;
+              notifyStateChanged();
+            }
+          },
+        });
+        return;
+      }
+
       renderPreviewStage(slotStage, {
         onChangeFilter: (f) => {
           store.statusFilter = f;

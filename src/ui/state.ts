@@ -1,3 +1,4 @@
+import { getTodayYmd } from "../catalog/handoff-presets";
 import type { LanguageCatalog } from "../catalog/catalog-types";
 import {
   BUILTIN_SPEAKER_LABEL_PRESETS,
@@ -30,8 +31,11 @@ export interface QuickLangOverride {
   digitsSheetUrl?: string;
   fellowshipDocUrl?: string;
   hymnSheetUrl?: string;
+  handoffLangPrefix?: string;
+  handoffTemplateUrl?: string;
   cols?: Partial<PerLanguageSheetColumnConfig>;
 }
+import type { HandoffBatchRunResult } from "../workflows/handoff-extract";
 import type {
   ExtractScriptureMode,
   ReportKind,
@@ -41,6 +45,7 @@ import type {
   WorkflowRowStatus,
   WorkflowRunResult,
 } from "../workflows/types";
+import type { RichHandoffSourceScript } from "../xlsx/handoff-xlsx";
 
 export interface LoadedScriptSource {
   fileName: string;
@@ -105,6 +110,18 @@ export interface AppState {
   esYtbSheets: ParsedSheetTab[];
   esYtbSelectedSheet: string;
 
+  // Tab 5: 送翻摘内容（多剧本 × 多语系矩阵）
+  hoSources: RichHandoffSourceScript[];
+  hoSourceUrlsText: string;
+  hoSelectedLangs: string[];
+  hoLangSearch: string;
+  hoLocalTemplatesByLang: Record<string, { fileName: string; bytes: Uint8Array }>;
+  hoDateYmd: string;
+  hoDriveFolderUrl: string;
+  hoActiveWorkbookKey: string;
+  hoShowAllRows: boolean;
+  hoBatchResult: HandoffBatchRunResult | null;
+
   // App auto-update state
   updateChecking: boolean;
   updateInstalling: boolean;
@@ -138,6 +155,8 @@ function loadSavedPrefs(): Partial<{
   themeMode: "system" | "light" | "dark";
   speakerPresets: SpeakerLabelPreset[];
   specialProfiles: LanguageSpecialRuleProfile[];
+  hoSelectedLangs: string[];
+  hoDriveFolderUrl: string;
 }> {
   if (typeof localStorage === "undefined") return {};
   try {
@@ -217,6 +236,20 @@ export const store: AppState = {
   esYtbSheets: [],
   esYtbSelectedSheet: "",
 
+  hoSources: [],
+  hoSourceUrlsText: "",
+  hoSelectedLangs:
+    saved.hoSelectedLangs && saved.hoSelectedLangs.length > 0
+      ? saved.hoSelectedLangs
+      : ["乌克兰语"],
+  hoLangSearch: "",
+  hoLocalTemplatesByLang: {},
+  hoDateYmd: getTodayYmd(),
+  hoDriveFolderUrl: saved.hoDriveFolderUrl || "",
+  hoActiveWorkbookKey: "",
+  hoShowAllRows: false,
+  hoBatchResult: null,
+
   updateChecking: false,
   updateInstalling: false,
   updateProgressPct: 0,
@@ -251,6 +284,8 @@ export function savePrefsToStorage(): void {
         themeMode: store.themeMode,
         speakerPresets: store.speakerPresets,
         specialProfiles: store.specialProfiles,
+        hoSelectedLangs: store.hoSelectedLangs,
+        hoDriveFolderUrl: store.hoDriveFolderUrl,
       }),
     );
   } catch {

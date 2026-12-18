@@ -1,5 +1,6 @@
 import type { RichSheetGrid } from "./catalog-types";
 import { buildStyledXlsxWorkbook, type StyledSheetTab } from "./config-xlsx-writer";
+import { resolveDefaultHandoffPrefix } from "./handoff-presets";
 import { BUILTIN_PUNCTUATION_RULES, resolvePunctuationRule } from "./lang-presets";
 import type {
   BibleCitationMode,
@@ -179,7 +180,7 @@ export function buildConfigTemplateXlsx(current?: Partial<CloudWorkspaceConfig>)
 
   const linksTab: StyledSheetTab = {
     title: CONFIG_TEMPLATE_SHEET_NAMES.links,
-    colWidths: [18, 38, 36, 34, 34, 34, 34, 30, 30, 30, 34],
+    colWidths: [18, 38, 36, 34, 34, 34, 34, 30, 30, 30, 34, 18, 36],
     rows: [
       {
         style: 1,
@@ -195,6 +196,8 @@ export function buildConfigTemplateXlsx(current?: Partial<CloudWorkspaceConfig>)
           "8. 天主教圣经（选填）",
           "9. 数字、字母表（选填）",
           "10. 零散片段/神的交通Word（选填）",
+          "11. 送翻语系前缀（如 EN-UA）",
+          "12. 送翻模版表格链接（选填）",
         ],
       },
       {
@@ -211,6 +214,8 @@ export function buildConfigTemplateXlsx(current?: Partial<CloudWorkspaceConfig>)
           "https://docs.google.com/spreadsheets/d/表格ID/edit#gid=天主教圣经ID",
           "https://docs.google.com/spreadsheets/d/表格ID/edit#gid=数字字母ID",
           "https://docs.google.com/document/d/零散片段文档ID/edit",
+          "EN-VN",
+          "https://docs.google.com/spreadsheets/d/越南语送翻模版表格ID/edit",
         ],
       },
       ...langs.map((l) => {
@@ -229,12 +234,14 @@ export function buildConfigTemplateXlsx(current?: Partial<CloudWorkspaceConfig>)
             lk?.catholicBibleUrl ?? "",
             lk?.digitsSheetUrl ?? "",
             lk?.fellowshipDocUrl ?? "",
+            lk?.handoffLangPrefix ?? resolveDefaultHandoffPrefix(l),
+            lk?.handoffTemplateUrl ?? "",
           ],
         };
       }),
       ...populatedSharedRows.map((item) => ({
         style: 3,
-        cells: [item.label, sharedSheets[item.field] ?? "", "", "", "", "", "", "", "", "", item.note],
+        cells: [item.label, sharedSheets[item.field] ?? "", "", "", "", "", "", "", "", "", item.note, "", ""],
       })),
     ],
   };
@@ -592,6 +599,8 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
         const cathBibUrl = cellUrl(gLinks, r, 8);
         const digitsUrl = cellUrl(gLinks, r, 9);
         const fellowUrl = cellUrl(gLinks, r, 10);
+        const handoffPrefix = cellStr(gLinks, r, 11);
+        const handoffTplUrl = cellUrl(gLinks, r, 12);
 
         linksByLang[langName] = {
           langName,
@@ -606,6 +615,8 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
           ...(cathBibUrl.startsWith("http") ? { catholicBibleUrl: cathBibUrl } : {}),
           ...(digitsUrl.startsWith("http") ? { digitsSheetUrl: digitsUrl } : {}),
           ...(fellowUrl.startsWith("http") ? { fellowshipDocUrl: fellowUrl } : {}),
+          ...(handoffPrefix ? { handoffLangPrefix: handoffPrefix } : {}),
+          ...(handoffTplUrl.startsWith("http") ? { handoffTemplateUrl: handoffTplUrl } : {}),
           punctuationDocUrl: "",
           commonTermsUrl: "",
           godSaysUrl: "",

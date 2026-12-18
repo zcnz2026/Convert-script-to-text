@@ -601,7 +601,7 @@ function threePointProbeParagraphs(
   return hit ? hit.paragraph : null;
 }
 
-function cropTrilingualParagraphToQuoteBoundaries(
+export function cropTrilingualParagraphToQuoteBoundaries(
   fullTarget: string,
   fullEn: string,
   fullZh: string,

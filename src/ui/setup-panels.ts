@@ -1,3 +1,4 @@
+import { resolveDefaultHandoffPrefix } from "../catalog/handoff-presets";
 import type { ProxyVoiceMode } from "../catalog/host-gender-presets";
 import { resolvePunctuationRule } from "../catalog/lang-presets";
 import { getLanguageTypographySpec } from "../catalog/special-rules";
@@ -33,6 +34,16 @@ export interface SetupPanelCallbacks {
   onChangeProxyMode: (mode: ProxyVoiceMode) => void;
   onToggleDropEnglish: (drop: boolean) => void;
   onChangeEsMode: (mode: ExtractScriptureMode) => void;
+  onUploadHandoffSources: (files: FileList) => void;
+  onFetchHandoffSourceUrls: (urlsText: string) => void;
+  onRemoveHandoffSource: (scriptId: string) => void;
+  onClearHandoffSources: () => void;
+  onToggleHandoffLang: (langName: string, checked: boolean) => void;
+  onSetAllHandoffLangs: (selectAll: boolean) => void;
+  onChangeHandoffLangSearch: (q: string) => void;
+  onUploadHandoffTemplate: (langName: string, file: File) => void;
+  onClearHandoffTemplate: (langName: string) => void;
+  onChangeHandoffDate: (ymd: string) => void;
   onRunActiveWorkflow: () => void;
 }
 
@@ -344,7 +355,7 @@ export function renderSetupPanel(
         )}
       </div>
     `;
-  } else {
+  } else if (store.activeTab === "extract-scripture") {
     const isYtb = store.esMode === "ytb_excerpts";
     tabSpecificHtml = `
       <div class="rail-section">
@@ -381,6 +392,155 @@ export function renderSetupPanel(
         }
       </div>
     `;
+  } else {
+    const candidateLangs = langs.filter((l) => resolvePunctuationRule(l, store.customRules).langCode !== "en");
+    const qSearch = store.hoLangSearch.trim().toLowerCase();
+    const visibleLangs = qSearch
+      ? candidateLangs.filter((l) => {
+          const r = resolvePunctuationRule(l, store.customRules);
+          const pfx = resolveDefaultHandoffPrefix(l).toLowerCase();
+          return (
+            l.toLowerCase().includes(qSearch) ||
+            r.langCode.toLowerCase().includes(qSearch) ||
+            pfx.includes(qSearch)
+          );
+        })
+      : candidateLangs;
+
+    tabSpecificHtml = `
+      <div class="rail-section">
+        <div class="field-label-row">
+          <h2 class="section-heading" style="margin:0;">① 中英源剧本（可批量导入多份）</h2>
+          ${
+            store.hoSources.length > 0
+              ? `<button type="button" id="btn-ho-clear-sources" class="btn btn-compact" style="font-size:0.74rem;">清空 (${store.hoSources.length})</button>`
+              : ""
+          }
+        </div>
+        <div class="field-group">
+          <label class="btn btn-block" for="file-ho-sources" style="justify-content:center;">
+            ${icons.upload} 批量选择中英剧本 (.xlsx 可多选)
+          </label>
+          <input id="file-ho-sources" type="file" accept=".xlsx" multiple hidden />
+        </div>
+        <div class="field-group">
+          <textarea
+            id="url-ho-sources"
+            class="text-area"
+            rows="2"
+            placeholder="或每行粘贴一个中英源剧本 Google 表格链接..."
+            style="font-size:0.78rem;min-block-size:52px;"
+          >${esc(store.hoSourceUrlsText)}</textarea>
+          <button type="button" id="btn-ho-fetch-urls" class="btn btn-compact" style="align-self:flex-end;">
+            ${icons.cloudSync} 批量拉取在线源剧本
+          </button>
+        </div>
+        ${
+          store.hoSources.length === 0
+            ? `<div class="field-hint">尚未导入源剧本（支持同时导入多篇中英剧本批量处理）。</div>`
+            : `<div style="display:flex;flex-direction:column;gap:0.35rem;max-block-size:150px;overflow-y:auto;">
+                ${store.hoSources
+                  .map(
+                    (src) => `
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:0.4rem;padding:0.35rem 0.5rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-size:0.76rem;background:var(--surface-subtle);">
+                        <div style="min-inline-size:0;flex:1;">
+                          <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(src.f3EnglishTitle || src.sourceName)}">
+                            ${esc(src.e3ChineseTitle || src.sourceName)}
+                          </div>
+                          <div class="field-hint" style="font-size:0.71rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                            ${esc(src.f3EnglishTitle || src.sheetName)} · ${esc(src.h1Text || `${src.rows.length}行`)}
+                          </div>
+                        </div>
+                        <button type="button" class="seg-option" data-ho-del-src="${esc(src.id)}" title="移除该剧本" style="padding:0.15rem 0.35rem;">${icons.close}</button>
+                      </div>
+                    `,
+                  )
+                  .join("")}
+              </div>`
+        }
+      </div>
+
+      <div class="rail-section">
+        <div class="field-label-row">
+          <h2 class="section-heading" style="margin:0;">② 目标语系与送翻模版（已选 ${store.hoSelectedLangs.length}）</h2>
+          <div style="display:flex;gap:0.25rem;">
+            <button type="button" id="btn-ho-lang-clear" class="btn btn-compact" style="font-size:0.72rem;padding:0.15rem 0.4rem;">全不选</button>
+          </div>
+        </div>
+        <div class="col-grid-2" style="gap:0.4rem;">
+          <div class="field-group">
+            <label class="field-label" for="input-ho-date">命名日期 (YYYYMMDD)</label>
+            <input
+              id="input-ho-date"
+              type="text"
+              class="text-input mono-input"
+              maxlength="8"
+              value="${esc(store.hoDateYmd)}"
+              placeholder="20261219"
+            />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="input-ho-lang-search">筛选语种 / 前缀</label>
+            <input
+              id="input-ho-lang-search"
+              type="search"
+              class="text-input"
+              value="${esc(store.hoLangSearch)}"
+              placeholder="如 乌 / UA / 法..."
+            />
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:0.28rem;max-block-size:240px;overflow-y:auto;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:0.35rem;">
+          ${visibleLangs
+            .map((l) => {
+              const r = resolvePunctuationRule(l, store.customRules);
+              const checked = store.hoSelectedLangs.includes(l);
+              const ov = store.quickLangOverrides[r.langName] || store.quickLangOverrides[l];
+              const cl = store.cloudConfig?.linksByLang?.[r.langName] || store.cloudConfig?.linksByLang?.[l];
+              const prefix =
+                ov?.handoffLangPrefix?.trim() ||
+                cl?.handoffLangPrefix?.trim() ||
+                resolveDefaultHandoffPrefix(l);
+              const localTpl = store.hoLocalTemplatesByLang[l];
+              const cloudTplUrl = ov?.handoffTemplateUrl?.trim() || cl?.handoffTemplateUrl?.trim() || "";
+              const tplBadge = localTpl
+                ? `本地模版`
+                : cloudTplUrl
+                  ? `云端模版`
+                  : `标准模版`;
+              const tplInputId = `file-ho-tpl-${r.langCode}`;
+              return `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:0.35rem;padding:0.25rem 0.35rem;border-radius:var(--radius-sm);background:${checked ? "var(--surface-subtle)" : "transparent"};font-size:0.78rem;">
+                  <label style="display:flex;align-items:center;gap:0.4rem;cursor:pointer;min-inline-size:0;flex:1;">
+                    <input type="checkbox" data-ho-lang="${esc(l)}" ${checked ? "checked" : ""} />
+                    <span style="font-weight:${checked ? "600" : "400"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(l)}</span>
+                    <code style="font-size:0.7rem;color:var(--text-secondary);">${esc(prefix)}</code>
+                  </label>
+                  <div style="display:flex;align-items:center;gap:0.2rem;flex-shrink:0;">
+                    <label
+                      for="${esc(tplInputId)}"
+                      class="btn btn-compact"
+                      style="font-size:0.69rem;padding:0.1rem 0.35rem;"
+                      title="${localTpl ? `已上传本地模版: ${esc(localTpl.fileName)}（点击更换）` : cloudTplUrl ? "已配置云端送翻模版（点击可临时上传本地 .xlsx 覆盖）" : "未配自定义模版时使用内置标准送翻模版（点击可上传该语系送翻模版 .xlsx）"}"
+                    >${esc(tplBadge)}</label>
+                    <input id="${esc(tplInputId)}" type="file" accept=".xlsx" data-ho-tpl-file="${esc(l)}" hidden />
+                    ${
+                      localTpl
+                        ? `<button type="button" class="seg-option" data-ho-clear-tpl="${esc(l)}" title="移除本地模版" style="padding:0.05rem 0.25rem;font-size:0.7rem;">×</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+        <div class="field-hint" style="font-size:0.73rem;">
+          自动跳过 <code>No need to translate</code> 行，仅提取需翻译行中的局部蓝字（俗语/撒但毒素/神话/经文/诗歌）及特殊代讲字幕，保留原英文提示换行追加到 <code>H</code> 列。
+        </div>
+      </div>
+    `;
   }
 
   const logEntries = diagLog.getEntries().slice(-30);
@@ -389,8 +549,17 @@ export function renderSetupPanel(
     store.activeTab === "trilingual-update" &&
     (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only");
 
+  const isHandoffTab = store.activeTab === "handoff-extract";
+  const ctaLabel = isHandoffTab
+    ? `开始批量摘内容（${store.hoSources.length} 篇 × ${store.hoSelectedLangs.length} 语系）`
+    : "开始执行整理（每次实时拉取云端）";
+
   container.innerHTML = `
     <aside class="setup-rail">
+      ${
+        isHandoffTab
+          ? ""
+          : `
       <div class="rail-section">
         <div class="field-label-row">
           <label class="field-label" for="select-target-lang">${isLockedToEnInTu ? "资料库语种（中英模式）" : "目标语种"}</label>
@@ -431,6 +600,8 @@ export function renderSetupPanel(
           }</span>
         </div>
       </div>
+          `
+      }
 
       ${tabSpecificHtml}
 
@@ -455,7 +626,7 @@ export function renderSetupPanel(
           id="btn-run-workflow"
           class="btn btn-primary btn-block"
           ${store.busy ? "disabled" : ""}
-        >${icons.play} ${store.busy ? `正在处理 (${store.progressPercent}%)...` : "开始执行整理（每次实时拉取云端）"}</button>
+        >${icons.play} ${store.busy ? `正在处理 (${store.progressPercent}%)...` : esc(ctaLabel)}</button>
       </div>
 
       <section class="live-log-panel" aria-label="运行日志">
@@ -552,6 +723,53 @@ export function renderSetupPanel(
   container.querySelectorAll<HTMLButtonElement>("[data-es-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       callbacks.onChangeEsMode(btn.dataset.esMode as ExtractScriptureMode);
+    });
+  });
+
+  // Bind Tab 5: 送翻摘内容 controls
+  container.querySelector<HTMLInputElement>("#file-ho-sources")?.addEventListener("change", (e) => {
+    const files = (e.target as HTMLInputElement).files;
+    if (files && files.length > 0) callbacks.onUploadHandoffSources(files);
+  });
+  container.querySelector<HTMLButtonElement>("#btn-ho-fetch-urls")?.addEventListener("click", () => {
+    const ta = container.querySelector<HTMLTextAreaElement>("#url-ho-sources");
+    if (ta) callbacks.onFetchHandoffSourceUrls(ta.value);
+  });
+  container.querySelector<HTMLButtonElement>("#btn-ho-clear-sources")?.addEventListener("click", () => {
+    callbacks.onClearHandoffSources();
+  });
+  container.querySelectorAll<HTMLButtonElement>("[data-ho-del-src]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.hoDelSrc;
+      if (id) callbacks.onRemoveHandoffSource(id);
+    });
+  });
+  container.querySelectorAll<HTMLInputElement>("[data-ho-lang]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const lang = chk.dataset.hoLang;
+      if (lang) callbacks.onToggleHandoffLang(lang, chk.checked);
+    });
+  });
+  container.querySelector<HTMLButtonElement>("#btn-ho-lang-clear")?.addEventListener("click", () => {
+    callbacks.onSetAllHandoffLangs(false);
+  });
+  container.querySelector<HTMLInputElement>("#input-ho-lang-search")?.addEventListener("input", (e) => {
+    callbacks.onChangeHandoffLangSearch((e.target as HTMLInputElement).value);
+  });
+  container.querySelector<HTMLInputElement>("#input-ho-date")?.addEventListener("change", (e) => {
+    callbacks.onChangeHandoffDate((e.target as HTMLInputElement).value.trim());
+  });
+  container.querySelectorAll<HTMLInputElement>("[data-ho-tpl-file]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const lang = inp.dataset.hoTplFile;
+      const f = inp.files?.[0];
+      if (lang && f) callbacks.onUploadHandoffTemplate(lang, f);
+    });
+  });
+  container.querySelectorAll<HTMLButtonElement>("[data-ho-clear-tpl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lang = btn.dataset.hoClearTpl;
+      if (lang) callbacks.onClearHandoffTemplate(lang);
     });
   });
 }
