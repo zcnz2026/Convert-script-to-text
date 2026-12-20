@@ -38,5 +38,8 @@ export const icons = {
   subtitles: wrap(
     `<rect x="2.5" y="4" width="15" height="12" rx="1.8"/><path d="M5.5 10.5h4.2M11.5 10.5h3M5.5 13.2h6.5M13.5 13.2h1"/>`,
   ),
+  partMerge: wrap(
+    `<path d="M10 3 16.5 6.3 10 9.6 3.5 6.3 10 3Z"/><path d="m3.5 10 6.5 3.3L16.5 10"/><path d="m3.5 13.7 6.5 3.3 6.5-3.3"/>`,
+  ),
   chevronRight: wrap(`<path d="m7.5 5.5 4.5 4.5-4.5 4.5"/>`),
 };

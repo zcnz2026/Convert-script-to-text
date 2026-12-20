@@ -14,7 +14,8 @@ export type WorkflowId =
   | "trilingual-update"
   | "report-to-article"
   | "extract-scripture"
-  | "handoff-extract";
+  | "handoff-extract"
+  | "part-merge";
 
 export type TrilingualUpdateMode = "scripture_only" | "dialogue_and_scripture";
 

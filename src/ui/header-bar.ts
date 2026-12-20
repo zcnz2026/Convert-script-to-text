@@ -17,6 +17,7 @@ const TABS: Array<{ id: WorkflowId; label: string; icon: string }> = [
   { id: "report-to-article", label: "3. 报道转文", icon: icons.subtitles },
   { id: "extract-scripture", label: "4. 摘神话/圣经", icon: icons.quotes },
   { id: "handoff-extract", label: "5. 送翻摘内容", icon: icons.tableGrid },
+  { id: "part-merge", label: "6. 分part稿合并/拆分", icon: icons.partMerge },
 ];
 
 export function renderHeaderBar(

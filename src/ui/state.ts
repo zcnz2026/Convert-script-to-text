@@ -1,4 +1,8 @@
 import { getTodayYmd } from "../catalog/handoff-presets";
+import {
+  mergeWithDefaultPartMergeLanguages,
+  type PartMergeLangEntry,
+} from "../catalog/part-merge-langs";
 import type { LanguageCatalog } from "../catalog/catalog-types";
 import {
   BUILTIN_SPEAKER_LABEL_PRESETS,
@@ -36,6 +40,7 @@ export interface QuickLangOverride {
   cols?: Partial<PerLanguageSheetColumnConfig>;
 }
 import type { HandoffBatchRunResult } from "../workflows/handoff-extract";
+import type { PartInputDoc, PartOutputMode, PartQuoteMode } from "../workflows/part-merge";
 import type {
   ExtractScriptureMode,
   ReportKind,
@@ -122,6 +127,34 @@ export interface AppState {
   hoShowAllRows: boolean;
   hoBatchResult: HandoffBatchRunResult | null;
 
+  // Tab 6: 分part稿整理/合并 & 批量拆part
+  pmSubTab: "merge" | "split";
+  pmFiles: PartInputDoc[];
+  pmManualOrder: boolean;
+  pmForceMergeByFolder: boolean;
+  pmOutputDir: string;
+  pmLangCode: string;
+  pmLockLang: boolean;
+  pmTriPrefix: string;
+  pmDateYmd: string;
+  pmQuoteMode: PartQuoteMode;
+  pmOutputMode: PartOutputMode;
+  pmExportMonolingual: boolean;
+  pmDeleteComments: boolean;
+  pmEnableAi: boolean;
+  pmSyncRed: boolean;
+  pmLanguages: PartMergeLangEntry[];
+  pmRecentLangs: string[];
+  pmSplitWholeFiles: PartInputDoc[];
+  pmSplitRefFiles: PartInputDoc[];
+  pmSplitRefDir: string;
+  pmSplitOutDir: string;
+  pmSplitDateYmd: string;
+  pmRunning: boolean;
+  pmProgressPct: number;
+  pmStageText: string;
+  pmLogs: string[];
+
   // App auto-update state
   updateChecking: boolean;
   updateInstalling: boolean;
@@ -157,6 +190,21 @@ function loadSavedPrefs(): Partial<{
   specialProfiles: LanguageSpecialRuleProfile[];
   hoSelectedLangs: string[];
   hoDriveFolderUrl: string;
+  pmSubTab: "merge" | "split";
+  pmOutputDir: string;
+  pmLangCode: string;
+  pmLockLang: boolean;
+  pmTriPrefix: string;
+  pmQuoteMode: PartQuoteMode;
+  pmOutputMode: PartOutputMode;
+  pmExportMonolingual: boolean;
+  pmDeleteComments: boolean;
+  pmEnableAi: boolean;
+  pmSyncRed: boolean;
+  pmLanguages: PartMergeLangEntry[];
+  pmRecentLangs: string[];
+  pmSplitRefDir: string;
+  pmSplitOutDir: string;
 }> {
   if (typeof localStorage === "undefined") return {};
   try {
@@ -250,6 +298,35 @@ export const store: AppState = {
   hoShowAllRows: false,
   hoBatchResult: null,
 
+  pmSubTab: saved.pmSubTab === "split" ? "split" : "merge",
+  pmFiles: [],
+  pmManualOrder: false,
+  pmForceMergeByFolder: false,
+  pmOutputDir: saved.pmOutputDir || "",
+  pmLangCode: saved.pmLangCode || "AUTO",
+  pmLockLang: saved.pmLockLang ?? false,
+  pmTriPrefix: saved.pmTriPrefix || "",
+  pmDateYmd: getTodayYmd(),
+  pmQuoteMode: saved.pmQuoteMode || "auto",
+  pmOutputMode: saved.pmOutputMode || "merged_only",
+  pmExportMonolingual: saved.pmExportMonolingual ?? true,
+  pmDeleteComments: saved.pmDeleteComments ?? false,
+  pmEnableAi: saved.pmEnableAi ?? true,
+  pmSyncRed: saved.pmSyncRed ?? true,
+  pmLanguages: mergeWithDefaultPartMergeLanguages(saved.pmLanguages),
+  pmRecentLangs: Array.isArray(saved.pmRecentLangs) ? saved.pmRecentLangs : [],
+  pmSplitWholeFiles: [],
+  pmSplitRefFiles: [],
+  pmSplitRefDir: saved.pmSplitRefDir || "",
+  pmSplitOutDir: saved.pmSplitOutDir || "",
+  pmSplitDateYmd: getTodayYmd(),
+  pmRunning: false,
+  pmProgressPct: 0,
+  pmStageText: "状态: 就绪（拖入分篇文件夹或含多 Part 表格的 .docx 稿件后点击执行）",
+  pmLogs: [
+    "提示: 支持多份分篇文档 (Part 1..N) 按序整理/合并，也支持单个文档内包含多段 Part 标题与表格自动合并统一列宽。",
+  ],
+
   updateChecking: false,
   updateInstalling: false,
   updateProgressPct: 0,
@@ -286,6 +363,21 @@ export function savePrefsToStorage(): void {
         specialProfiles: store.specialProfiles,
         hoSelectedLangs: store.hoSelectedLangs,
         hoDriveFolderUrl: store.hoDriveFolderUrl,
+        pmSubTab: store.pmSubTab,
+        pmOutputDir: store.pmOutputDir,
+        pmLangCode: store.pmLangCode,
+        pmLockLang: store.pmLockLang,
+        pmTriPrefix: store.pmTriPrefix,
+        pmQuoteMode: store.pmQuoteMode,
+        pmOutputMode: store.pmOutputMode,
+        pmExportMonolingual: store.pmExportMonolingual,
+        pmDeleteComments: store.pmDeleteComments,
+        pmEnableAi: store.pmEnableAi,
+        pmSyncRed: store.pmSyncRed,
+        pmLanguages: store.pmLanguages,
+        pmRecentLangs: store.pmRecentLangs,
+        pmSplitRefDir: store.pmSplitRefDir,
+        pmSplitOutDir: store.pmSplitOutDir,
       }),
     );
   } catch {

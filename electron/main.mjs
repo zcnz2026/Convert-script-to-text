@@ -31,6 +31,38 @@ if (!gotTheLock) {
         onRequestQuit: () => {
           app.quit();
         },
+        nativeDialogs: {
+          pickDocxFiles: async ({ title, defaultDir } = {}) => {
+            const opts = {
+              title: title || "选择 Word 文档 (.docx)",
+              ...(defaultDir ? { defaultPath: defaultDir } : {}),
+              properties: ["openFile", "multiSelections"],
+              filters: [{ name: "Word 文档 (*.docx)", extensions: ["docx"] }],
+            };
+            const res = mainWindow
+              ? await dialog.showOpenDialog(mainWindow, opts)
+              : await dialog.showOpenDialog(opts);
+            return res.canceled ? [] : res.filePaths;
+          },
+          pickFolder: async ({ title, defaultDir } = {}) => {
+            const opts = {
+              title: title || "选择文件夹",
+              ...(defaultDir ? { defaultPath: defaultDir } : {}),
+              properties: ["openDirectory", "createDirectory"],
+            };
+            const res = mainWindow
+              ? await dialog.showOpenDialog(mainWindow, opts)
+              : await dialog.showOpenDialog(opts);
+            return res.canceled || !res.filePaths[0] ? "" : res.filePaths[0];
+          },
+          openLocalPath: async (targetPath) => {
+            const errMsg = await shell.openPath(targetPath);
+            if (errMsg) {
+              throw new Error(errMsg);
+            }
+            return { ok: true };
+          },
+        },
       });
       httpServer = server;
 
@@ -44,6 +76,7 @@ if (!gotTheLock) {
         backgroundColor: "#f8fafc",
         icon: path.resolve(__dirname, "..", "build", "icon.png"),
         webPreferences: {
+          preload: path.resolve(__dirname, "preload.cjs"),
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,

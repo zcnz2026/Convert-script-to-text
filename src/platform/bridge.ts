@@ -55,6 +55,41 @@ export interface AppUpdateProgress {
   error: string;
 }
 
+export interface LocalScannedDocxItem {
+  filePath: string;
+  fileName: string;
+  parentDir: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+declare global {
+  interface Window {
+    workbenchFileBridge?: {
+      getPathForFile?: (file: File) => string;
+    };
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, i + CHUNK);
+    parts.push(String.fromCharCode(...sub));
+  }
+  return btoa(parts.join(""));
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
 export const hostBridge = {
   initSessionToken(): void {
     getLocalSessionToken();
@@ -268,5 +303,56 @@ export const hostBridge = {
     } catch {
       // non-fatal cache write failure
     }
+  },
+
+  getDroppedFilePath(file: File): string {
+    if (typeof window === "undefined") return "";
+    try {
+      const fromBridge = window.workbenchFileBridge?.getPathForFile?.(file);
+      if (fromBridge) return fromBridge;
+      const legacyPath = (file as File & { path?: string }).path;
+      return legacyPath || "";
+    } catch {
+      return "";
+    }
+  },
+
+  pickLocalDocxFiles(opts: { title?: string; defaultDir?: string } = {}): Promise<string[]> {
+    return callHost<string[]>("pick_local_docx_files", opts);
+  },
+
+  pickLocalFolder(opts: { title?: string; defaultDir?: string } = {}): Promise<string> {
+    return callHost<string>("pick_local_folder", opts);
+  },
+
+  scanLocalDocxPaths(
+    paths: string[],
+    excludeMergedOutputs = false,
+  ): Promise<{ files: LocalScannedDocxItem[]; firstDir: string }> {
+    return callHost<{ files: LocalScannedDocxItem[]; firstDir: string }>("scan_local_docx_paths", {
+      paths,
+      excludeMergedOutputs,
+    });
+  },
+
+  async readLocalDocxBytes(filePath: string): Promise<Uint8Array> {
+    const b64 = await callHost<string>("read_local_docx_base64", { filePath });
+    return base64ToUint8(b64);
+  },
+
+  writeLocalOutputFile(
+    outputDir: string,
+    relativePath: string,
+    bytes: Uint8Array,
+  ): Promise<{ savedPath: string }> {
+    return callHost<{ savedPath: string }>("write_local_output_file", {
+      outputDir,
+      relativePath,
+      base64: uint8ToBase64(bytes),
+    });
+  },
+
+  openLocalPath(targetPath: string, createIfMissing = false): Promise<{ ok: boolean }> {
+    return callHost<{ ok: boolean }>("open_local_path", { targetPath, createIfMissing });
   },
 };

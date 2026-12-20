@@ -89,6 +89,200 @@ async function callSingleGeminiKey(apiKey, { model, systemInstruction, userPromp
 }
 
 let quitForUpdateHandler = null;
+let nativeDialogHooks = null;
+
+function runPowerShellSta(scriptText) {
+  return new Promise((resolve, reject) => {
+    const encoded = Buffer.from(scriptText, "utf16le").toString("base64");
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Sta", "-EncodedCommand", encoded],
+      { windowsHide: true },
+    );
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      const stdout = Buffer.concat(outChunks).toString("utf8").trim();
+      if (code !== 0 && !stdout) {
+        const stderr = Buffer.concat(errChunks).toString("utf8").trim();
+        reject(new Error(stderr || `系统文件选择框退出码 ${code}`));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+function runOsascript(scriptText) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("osascript", ["-e", scriptText]);
+    const outChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        resolve("");
+        return;
+      }
+      resolve(Buffer.concat(outChunks).toString("utf8").trim());
+    });
+  });
+}
+
+async function fallbackPickDocxFiles({ title, defaultDir } = {}) {
+  const safeTitle = String(title || "选择 Word 文档 (.docx)").replace(/'/g, "''");
+  const safeDir = defaultDir && fs.existsSync(defaultDir) ? String(defaultDir).replace(/'/g, "''") : "";
+  if (process.platform === "win32") {
+    const ps = [
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      "Add-Type -AssemblyName System.Windows.Forms",
+      "$top = New-Object System.Windows.Forms.Form",
+      "$top.TopMost = $true",
+      "$dlg = New-Object System.Windows.Forms.OpenFileDialog",
+      `$dlg.Title = '${safeTitle}'`,
+      "$dlg.Filter = 'Word 文档 (*.docx)|*.docx'",
+      "$dlg.Multiselect = $true",
+      safeDir ? `$dlg.InitialDirectory = '${safeDir}'` : "",
+      "if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) {",
+      "  $dlg.FileNames | ConvertTo-Json -Compress",
+      "} else { '[]' }",
+      "$top.Dispose()",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const out = await runPowerShellSta(ps);
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    return Array.isArray(parsed) ? parsed : parsed ? [String(parsed)] : [];
+  }
+  if (process.platform === "darwin") {
+    const osa = [
+      `set chosen to choose file with prompt "${safeTitle.replace(/"/g, '\\"')}" of type {"org.openxmlformats.wordprocessingml.document", "docx"} with multiple selections allowed`,
+      "set outList to {}",
+      "repeat with f in chosen",
+      "  set end of outList to POSIX path of f",
+      "end repeat",
+      "set AppleScript's text item delimiters to linefeed",
+      "return outList as text",
+    ].join("\n");
+    const out = await runOsascript(osa);
+    return out ? out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) : [];
+  }
+  return [];
+}
+
+async function fallbackPickFolder({ title, defaultDir } = {}) {
+  const safeTitle = String(title || "选择文件夹").replace(/'/g, "''");
+  const safeDir = defaultDir && fs.existsSync(defaultDir) ? String(defaultDir).replace(/'/g, "''") : "";
+  if (process.platform === "win32") {
+    const ps = [
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      "Add-Type -AssemblyName System.Windows.Forms",
+      "$top = New-Object System.Windows.Forms.Form",
+      "$top.TopMost = $true",
+      "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
+      `$dlg.Description = '${safeTitle}'`,
+      "$dlg.ShowNewFolderButton = $true",
+      safeDir ? `$dlg.SelectedPath = '${safeDir}'` : "",
+      "if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) {",
+      "  Write-Output $dlg.SelectedPath",
+      "}",
+      "$top.Dispose()",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return await runPowerShellSta(ps);
+  }
+  if (process.platform === "darwin") {
+    const osa = `POSIX path of (choose folder with prompt "${safeTitle.replace(/"/g, '\\"')}")`;
+    return await runOsascript(osa);
+  }
+  return "";
+}
+
+function isMergedOutputFileName(fileName) {
+  const base = path.basename(fileName);
+  const stem = base.toLowerCase().endsWith(".docx") ? base.slice(0, -5) : base;
+  if (stem.includes("外文单语稿")) return true;
+  if (/[\s\-—–_]三语稿(?:[\s\-—–_]*20\d{6})?$/.test(stem)) {
+    const hasPart =
+      /(?:[Pp]art|[Pp]t\.?)\s*0*\d{1,3}|第\s*0*\d{1,3}\s*(?:部分|分篇)|-\s*0*\d{1,2}\s*[\-—–_]\s*三语稿/.test(
+        stem,
+      );
+    return !hasPart;
+  }
+  return false;
+}
+
+function scanLocalDocxInputs(rawPaths, excludeMergedOutputs = false) {
+  const files = [];
+  const seen = new Set();
+  let firstDir = "";
+
+  const walkDir = (dirPath) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const ent of entries) {
+      if (!ent.name || ent.name.startsWith("~$") || ent.name.startsWith(".")) continue;
+      if (ent.name === "node_modules") continue;
+      const full = path.join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        walkDir(full);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith(".docx")) {
+        if (excludeMergedOutputs && isMergedOutputFileName(ent.name)) continue;
+        const normKey = process.platform === "win32" ? full.toLowerCase() : full;
+        if (seen.has(normKey)) continue;
+        seen.add(normKey);
+        const st = fs.statSync(full);
+        files.push({
+          filePath: full,
+          fileName: ent.name,
+          parentDir: path.dirname(full),
+          sizeBytes: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      }
+    }
+  };
+
+  for (const item of Array.isArray(rawPaths) ? rawPaths : []) {
+    const pStr = String(item || "").trim();
+    if (!pStr) continue;
+    const resolved = path.resolve(pStr);
+    if (!fs.existsSync(resolved)) continue;
+    const st = fs.statSync(resolved);
+    if (st.isDirectory()) {
+      if (!firstDir) firstDir = resolved;
+      walkDir(resolved);
+    } else if (
+      st.isFile() &&
+      resolved.toLowerCase().endsWith(".docx") &&
+      !path.basename(resolved).startsWith("~$")
+    ) {
+      if (!firstDir) firstDir = path.dirname(resolved);
+      const normKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      if (seen.has(normKey)) continue;
+      seen.add(normKey);
+      files.push({
+        filePath: resolved,
+        fileName: path.basename(resolved),
+        parentDir: path.dirname(resolved),
+        sizeBytes: st.size,
+        mtimeMs: st.mtimeMs,
+      });
+    }
+  }
+
+  return { files, firstDir };
+}
 
 async function dispatchApi(cmd, body) {
   if (cmd === "check_update") {
@@ -261,6 +455,99 @@ async function dispatchApi(cmd, body) {
     fs.appendFileSync(path.join(logDir, "workbench.log"), `${safeLine}\n`, "utf8");
     return { ok: true };
   }
+  if (cmd === "pick_local_docx_files") {
+    if (nativeDialogHooks && typeof nativeDialogHooks.pickDocxFiles === "function") {
+      return nativeDialogHooks.pickDocxFiles({
+        title: body.title,
+        defaultDir: body.defaultDir,
+      });
+    }
+    return fallbackPickDocxFiles({ title: body.title, defaultDir: body.defaultDir });
+  }
+  if (cmd === "pick_local_folder") {
+    if (nativeDialogHooks && typeof nativeDialogHooks.pickFolder === "function") {
+      return nativeDialogHooks.pickFolder({
+        title: body.title,
+        defaultDir: body.defaultDir,
+      });
+    }
+    return fallbackPickFolder({ title: body.title, defaultDir: body.defaultDir });
+  }
+  if (cmd === "scan_local_docx_paths") {
+    return scanLocalDocxInputs(body.paths, Boolean(body.excludeMergedOutputs));
+  }
+  if (cmd === "read_local_docx_base64") {
+    const fp = path.resolve(String(body.filePath || "").trim());
+    if (!fp.toLowerCase().endsWith(".docx") || !fs.existsSync(fp)) {
+      throw new Error(`找不到本地 Word 文档：${fp}`);
+    }
+    const st = fs.statSync(fp);
+    if (!st.isFile() || st.size > 96 * 1024 * 1024) {
+      throw new Error(`文档无效或超过 96MB 体积上限：${fp}`);
+    }
+    return fs.readFileSync(fp).toString("base64");
+  }
+  if (cmd === "write_local_output_file") {
+    const rawOutDir = String(body.outputDir || "").trim();
+    const rawRel = String(body.relativePath || "").trim();
+    const b64 = String(body.base64 || "");
+    if (!rawOutDir || !rawRel) {
+      throw new Error("输出保存目录或目标文件名不能为空");
+    }
+    const outDir = path.resolve(rawOutDir);
+    const targetPath = path.resolve(outDir, rawRel);
+    const relCheck = path.relative(outDir, targetPath);
+    if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+      throw new Error(`非法的输出相对路径：${rawRel}`);
+    }
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const buf = Buffer.from(b64, "base64");
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmpPath, buf);
+    try {
+      fs.renameSync(tmpPath, targetPath);
+    } catch {
+      try {
+        fs.writeFileSync(targetPath, buf);
+      } finally {
+        if (fs.existsSync(tmpPath)) {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return { savedPath: targetPath };
+  }
+  if (cmd === "open_local_path") {
+    const rawTarget = String(body.targetPath || "").trim();
+    if (!rawTarget) {
+      throw new Error("目录路径为空");
+    }
+    const resolved = path.resolve(rawTarget);
+    let openDir = resolved;
+    if (fs.existsSync(resolved)) {
+      openDir = fs.statSync(resolved).isDirectory() ? resolved : path.dirname(resolved);
+    } else if (body.createIfMissing) {
+      fs.mkdirSync(resolved, { recursive: true });
+      openDir = resolved;
+    } else {
+      throw new Error(`目录不存在：${resolved}`);
+    }
+    if (nativeDialogHooks && typeof nativeDialogHooks.openLocalPath === "function") {
+      return nativeDialogHooks.openLocalPath(openDir);
+    }
+    if (process.platform === "win32") {
+      spawn("explorer.exe", [openDir], { detached: true, stdio: "ignore" }).unref();
+    } else if (process.platform === "darwin") {
+      spawn("open", [openDir], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      spawn("xdg-open", [openDir], { detached: true, stdio: "ignore" }).unref();
+    }
+    return { ok: true };
+  }
   throw new Error(`未知接口命令: ${cmd}`);
 }
 
@@ -294,7 +581,7 @@ function launchNativeLikeWindow(url) {
   openExternalUrl(url);
 }
 
-const MAX_API_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_API_BODY_BYTES = 128 * 1024 * 1024;
 
 function isTokenEqual(a, b) {
   const ba = Buffer.from(String(a || ""), "utf8");
@@ -341,6 +628,9 @@ function listenWithPreferredPorts(server, candidatePorts) {
 export async function startWorkbenchServer(opts = {}) {
   if (typeof opts.onRequestQuit === "function") {
     quitForUpdateHandler = opts.onRequestQuit;
+  }
+  if (opts.nativeDialogs && typeof opts.nativeDialogs === "object") {
+    nativeDialogHooks = opts.nativeDialogs;
   }
   const isDev = Boolean(opts.isDev ?? process.argv.includes("--dev"));
   const openBrowser = Boolean(opts.openBrowser ?? !process.argv.includes("--no-open"));

@@ -52,6 +52,7 @@ import {
 } from "../xlsx/handoff-xlsx";
 import { renderHandoffStage } from "./handoff-stage";
 import { renderHeaderBar } from "./header-bar";
+import { renderPartMergeWorkspace } from "./part-merge-view";
 import { renderPreviewStage } from "./preview-stage";
 import { openSettingsDialog } from "./settings-dialog";
 import { renderSetupPanel } from "./setup-panels";
@@ -398,23 +399,31 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
       <div id="slot-header"></div>
       <div id="slot-update-banner"></div>
       <main class="workbench-tabpanel-host">
-        <div class="workbench-grid">
+        <div id="workbench-grid" class="workbench-grid">
           <div id="slot-rail"></div>
           <div id="slot-stage"></div>
         </div>
+        <div id="slot-part-merge" class="part-merge-full-host" hidden></div>
       </main>
       <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="dlg-settings-title" closedby="any"></dialog>
+      <dialog id="pm-lang-dialog" class="dialog-wide" aria-labelledby="dlg-pm-lang-title" closedby="any"></dialog>
     </div>
   `;
 
   const slotHeader = root.querySelector<HTMLElement>("#slot-header")!;
   const slotUpdateBanner = root.querySelector<HTMLElement>("#slot-update-banner")!;
+  const workbenchGrid = root.querySelector<HTMLElement>("#workbench-grid")!;
   const slotRail = root.querySelector<HTMLElement>("#slot-rail")!;
   const slotStage = root.querySelector<HTMLElement>("#slot-stage")!;
+  const slotPartMerge = root.querySelector<HTMLElement>("#slot-part-merge")!;
   const settingsDlg = root.querySelector<HTMLDialogElement>("#settings-dialog")!;
+  const pmLangDlg = root.querySelector<HTMLDialogElement>("#pm-lang-dialog")!;
 
   settingsDlg.addEventListener("close", () => {
     settingsDlg.returnValue = "";
+  });
+  pmLangDlg.addEventListener("close", () => {
+    pmLangDlg.returnValue = "";
   });
 
   if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -427,20 +436,22 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         ev.clientY > rect.bottom
       );
     };
-    let pressedOutside = false;
-    settingsDlg.addEventListener("pointerdown", (ev) => {
-      if (ev.target === settingsDlg) {
-        pressedOutside = isOutsideDialog(ev, settingsDlg);
-      } else {
+    for (const targetDlg of [settingsDlg, pmLangDlg]) {
+      let pressedOutside = false;
+      targetDlg.addEventListener("pointerdown", (ev) => {
+        if (ev.target === targetDlg) {
+          pressedOutside = isOutsideDialog(ev, targetDlg);
+        } else {
+          pressedOutside = false;
+        }
+      });
+      targetDlg.addEventListener("pointerup", (ev) => {
+        if (pressedOutside && ev.target === targetDlg && isOutsideDialog(ev, targetDlg)) {
+          targetDlg.close();
+        }
         pressedOutside = false;
-      }
-    });
-    settingsDlg.addEventListener("pointerup", (ev) => {
-      if (pressedOutside && ev.target === settingsDlg && isOutsideDialog(ev, settingsDlg)) {
-        settingsDlg.close();
-      }
-      pressedOutside = false;
-    });
+      });
+    }
   }
 
   try {
@@ -1283,6 +1294,14 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     });
 
     renderUpdateBanner();
+
+    const isPartMergeTab = store.activeTab === "part-merge";
+    workbenchGrid.hidden = isPartMergeTab;
+    slotPartMerge.hidden = !isPartMergeTab;
+    if (isPartMergeTab) {
+      renderPartMergeWorkspace(slotPartMerge, pmLangDlg);
+      return;
+    }
 
     renderSetupPanel(slotRail, {
       onChangeLanguage: (lang) => {
