@@ -29,6 +29,6 @@ npm start
 # 打包 Windows 安装包与便携版 (.exe)
 npm run dist:win
 
-# 打包 macOS 安装镜像 (.dmg / .zip，后续按需启用)
+# 打包 macOS 苹果安装镜像 (.dmg / .zip，同时生成 Apple Silicon arm64 与 Intel x64)
 npm run dist:mac
 ```

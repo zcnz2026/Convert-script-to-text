@@ -953,7 +953,8 @@ export function renderPartMergeWorkspace(
       addedCnt += 1;
     }
     if (suggestedBaseDir && !store.pmSplitOutDir.trim()) {
-      const defaultOut = `${suggestedBaseDir.replace(/[\\/]+$/, "")}\\拆part输出`;
+      const sep = suggestedBaseDir.includes("\\") ? "\\" : "/";
+      const defaultOut = `${suggestedBaseDir.replace(/[\\/]+$/, "")}${sep}拆part输出`;
       store.pmSplitOutDir = defaultOut;
       inputSplitOutDir.value = defaultOut;
       savePrefsToStorage();

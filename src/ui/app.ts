@@ -1187,6 +1187,13 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         notifyStateChanged();
         return;
       }
+      if (res.action === "opened-installer") {
+        store.updateInstalling = false;
+        store.updateProgressPct = 100;
+        store.updateStatusText = `已下载并打开 v${res.version || ""} 苹果安装镜像，请将应用拖入 Applications 替换后重新打开`;
+        notifyStateChanged();
+        return;
+      }
       store.updateInstalling = false;
       notifyStateChanged();
     } catch (err) {

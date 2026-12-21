@@ -8,6 +8,40 @@ const __dirname = path.dirname(__filename);
 
 let mainWindow = null;
 let httpServer = null;
+let serverLaunchUrl = "";
+
+async function createMainWindow(url) {
+  mainWindow = new BrowserWindow({
+    width: 1420,
+    height: 880,
+    minWidth: 1024,
+    minHeight: 680,
+    title: `剧本整理工作台 v${app.getVersion()}`,
+    autoHideMenuBar: true,
+    backgroundColor: "#f8fafc",
+    icon: path.resolve(__dirname, "..", "build", "icon.png"),
+    webPreferences: {
+      preload: path.resolve(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    if (/^https?:\/\//i.test(targetUrl) && !targetUrl.startsWith("http://127.0.0.1:")) {
+      shell.openExternal(targetUrl);
+      return { action: "deny" };
+    }
+    return { action: "allow" };
+  });
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+
+  await mainWindow.loadURL(url);
+}
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -65,43 +99,20 @@ if (!gotTheLock) {
         },
       });
       httpServer = server;
-
-      mainWindow = new BrowserWindow({
-        width: 1420,
-        height: 880,
-        minWidth: 1024,
-        minHeight: 680,
-        title: `剧本整理工作台 v${app.getVersion()}`,
-        autoHideMenuBar: true,
-        backgroundColor: "#f8fafc",
-        icon: path.resolve(__dirname, "..", "build", "icon.png"),
-        webPreferences: {
-          preload: path.resolve(__dirname, "preload.cjs"),
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-        },
-      });
-
-      mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
-        if (/^https?:\/\//i.test(targetUrl) && !targetUrl.startsWith("http://127.0.0.1:")) {
-          shell.openExternal(targetUrl);
-          return { action: "deny" };
-        }
-        return { action: "allow" };
-      });
-
-      await mainWindow.loadURL(url);
-
-      mainWindow.on("closed", () => {
-        mainWindow = null;
-      });
+      serverLaunchUrl = url;
+      await createMainWindow(url);
     } catch (err) {
       dialog.showErrorBox(
         "剧本整理工作台启动失败",
         err instanceof Error ? err.stack || err.message : String(err),
       );
       app.quit();
+    }
+  });
+
+  app.on("activate", () => {
+    if (!mainWindow && serverLaunchUrl) {
+      void createMainWindow(serverLaunchUrl);
     }
   });
 
