@@ -8,5 +8,5 @@ fi
 if [ ! -f "dist/index.html" ]; then
   npm run build
 fi
-echo "正在启动「剧本整理工作台」（关闭此终端窗口将停止后台本地桥接服务）..."
+echo "正在启动「剧本转文章」（关闭此终端窗口将停止后台本地桥接服务）..."
 node server/main.mjs

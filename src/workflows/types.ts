@@ -14,7 +14,6 @@ export type WorkflowId =
   | "trilingual-update"
   | "report-to-article"
   | "extract-scripture"
-  | "handoff-extract"
   | "part-merge";
 
 export type TrilingualUpdateMode = "scripture_only" | "dialogue_and_scripture";
@@ -29,6 +28,8 @@ export type TrilingualUpdateColumnScope =
 export type ReportKind = "interview" | "church_life" | "persecution";
 
 export type ExtractScriptureMode = "fellowship_doc" | "ytb_excerpts";
+
+export type ExtractScripturePlacementMode = "column3" | "comment_only";
 
 export type WorkflowRowStatus = "matched" | "warning" | "missing" | "skipped";
 
@@ -48,6 +49,7 @@ export interface WorkflowRowPreview {
   matchedScriptLines?: string[];
   note: string;
   comment?: string;
+  commentRuns?: DocxRun[];
 }
 
 export interface WorkflowRunStats {
@@ -74,6 +76,7 @@ export interface WorkflowRunResult {
   dropEnglishColumn?: boolean;
   keepTwoColumns?: boolean;
   columnScope?: TrilingualUpdateColumnScope;
+  placementMode?: ExtractScripturePlacementMode;
 }
 
 export interface ScriptToArticleInput {
@@ -89,12 +92,14 @@ export interface ScriptToArticleInput {
 export interface TrilingualUpdateInput {
   mode: TrilingualUpdateMode;
   columnScope?: TrilingualUpdateColumnScope;
+  updateBible?: boolean;
   langName: string;
   rule: PunctuationRule;
   oldTrilingualDocx: RichDocxDocument;
   zhEnBaseDocx?: RichDocxDocument;
   newScriptDoc?: ExtendedScriptDocument;
   catalog?: LanguageCatalog;
+  enHtmlCatalog?: LanguageCatalog;
   specialProfiles?: LanguageSpecialRuleProfile[];
 }
 
@@ -113,6 +118,7 @@ export interface ReportToArticleInput {
 
 export interface ExtractScriptureDocInput {
   mode: "fellowship_doc";
+  placementMode?: ExtractScripturePlacementMode;
   langName: string;
   rule: PunctuationRule;
   baseDocx: RichDocxDocument;

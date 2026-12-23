@@ -5,7 +5,7 @@
   "type": "module",
   "main": "electron/main.mjs",
   "author": "zcnz2026",
-  "description": "剧本整理工作台 — 多语种剧转文、三语/中英更新、报道转文、摘神话摘圣经、送翻摘内容、分part稿合并/拆分桌面工作台",
+  "description": "剧本转文章 — 多语种剧转文、三语/中英更新、报道转文、摘神话摘圣经、分part稿合并/拆分桌面工作台",
   "scripts": {
     "dev": "node server/main.mjs --dev",
     "start": "npm run build && node server/main.mjs",
@@ -31,7 +31,7 @@
   },
   "build": {
     "appId": "com.zcnz2026.convert-script-to-text",
-    "productName": "剧本整理工作台",
+    "productName": "剧本转文章",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -66,7 +66,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "剧本整理工作台",
+      "shortcutName": "剧本转文章",
       "artifactName": "ConvertScriptToText-Setup-${version}.${ext}"
     },
     "portable": {

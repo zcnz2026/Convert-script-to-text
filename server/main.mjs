@@ -713,7 +713,7 @@ export async function startWorkbenchServer(opts = {}) {
   const candidatePorts = envPort > 0 ? [envPort] : [17860, 17861, 17862, 17863, 0];
   const addr = await listenWithPreferredPorts(server, candidatePorts);
   const launchUrl = `http://127.0.0.1:${addr.port}/?wb_token=${SESSION_TOKEN}`;
-  console.log(`剧本整理工作台已启动: ${launchUrl}`);
+  console.log(`剧本转文章已启动: ${launchUrl}`);
   if (openBrowser) {
     launchNativeLikeWindow(launchUrl);
   }

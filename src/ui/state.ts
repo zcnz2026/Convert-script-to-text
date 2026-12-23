@@ -1,4 +1,3 @@
-import { getTodayYmd } from "../catalog/handoff-presets";
 import {
   mergeWithDefaultPartMergeLanguages,
   type PartMergeLangEntry,
@@ -35,11 +34,8 @@ export interface QuickLangOverride {
   digitsSheetUrl?: string;
   fellowshipDocUrl?: string;
   hymnSheetUrl?: string;
-  handoffLangPrefix?: string;
-  handoffTemplateUrl?: string;
   cols?: Partial<PerLanguageSheetColumnConfig>;
 }
-import type { HandoffBatchRunResult } from "../workflows/handoff-extract";
 import type { PartInputDoc, PartOutputMode, PartQuoteMode } from "../workflows/part-merge";
 import type {
   ExtractScriptureMode,
@@ -50,7 +46,14 @@ import type {
   WorkflowRowStatus,
   WorkflowRunResult,
 } from "../workflows/types";
-import type { RichHandoffSourceScript } from "../xlsx/handoff-xlsx";
+
+function getTodayYmd(): string {
+  const now = new Date();
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  return `${yyyy}${mm}${dd}`;
+}
 
 export interface LoadedScriptSource {
   fileName: string;
@@ -115,19 +118,7 @@ export interface AppState {
   esYtbSheets: ParsedSheetTab[];
   esYtbSelectedSheet: string;
 
-  // Tab 5: 送翻摘内容（多剧本 × 多语系矩阵）
-  hoSources: RichHandoffSourceScript[];
-  hoSourceUrlsText: string;
-  hoSelectedLangs: string[];
-  hoLangSearch: string;
-  hoLocalTemplatesByLang: Record<string, { fileName: string; bytes: Uint8Array }>;
-  hoDateYmd: string;
-  hoDriveFolderUrl: string;
-  hoActiveWorkbookKey: string;
-  hoShowAllRows: boolean;
-  hoBatchResult: HandoffBatchRunResult | null;
-
-  // Tab 6: 分part稿整理/合并 & 批量拆part
+  // Tab 5: 分part稿整理/合并 & 批量拆part
   pmSubTab: "merge" | "split";
   pmFiles: PartInputDoc[];
   pmManualOrder: boolean;
@@ -188,8 +179,6 @@ function loadSavedPrefs(): Partial<{
   themeMode: "system" | "light" | "dark";
   speakerPresets: SpeakerLabelPreset[];
   specialProfiles: LanguageSpecialRuleProfile[];
-  hoSelectedLangs: string[];
-  hoDriveFolderUrl: string;
   pmSubTab: "merge" | "split";
   pmOutputDir: string;
   pmLangCode: string;
@@ -284,20 +273,6 @@ export const store: AppState = {
   esYtbSheets: [],
   esYtbSelectedSheet: "",
 
-  hoSources: [],
-  hoSourceUrlsText: "",
-  hoSelectedLangs:
-    saved.hoSelectedLangs && saved.hoSelectedLangs.length > 0
-      ? saved.hoSelectedLangs
-      : ["乌克兰语"],
-  hoLangSearch: "",
-  hoLocalTemplatesByLang: {},
-  hoDateYmd: getTodayYmd(),
-  hoDriveFolderUrl: saved.hoDriveFolderUrl || "",
-  hoActiveWorkbookKey: "",
-  hoShowAllRows: false,
-  hoBatchResult: null,
-
   pmSubTab: saved.pmSubTab === "split" ? "split" : "merge",
   pmFiles: [],
   pmManualOrder: false,
@@ -361,8 +336,6 @@ export function savePrefsToStorage(): void {
         themeMode: store.themeMode,
         speakerPresets: store.speakerPresets,
         specialProfiles: store.specialProfiles,
-        hoSelectedLangs: store.hoSelectedLangs,
-        hoDriveFolderUrl: store.hoDriveFolderUrl,
         pmSubTab: store.pmSubTab,
         pmOutputDir: store.pmOutputDir,
         pmLangCode: store.pmLangCode,

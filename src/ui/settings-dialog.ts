@@ -1,6 +1,5 @@
 import { SUPPORTED_GEMINI_MODELS } from "../ai/excerpt-extractor";
 import { buildConfigTemplateXlsx } from "../catalog/config-template";
-import { resolveDefaultHandoffPrefix } from "../catalog/handoff-presets";
 import { parseSpeakerPresetsCsv } from "../catalog/host-gender-presets";
 import { BUILTIN_PUNCTUATION_RULES, resolvePunctuationRule } from "../catalog/lang-presets";
 import {
@@ -65,11 +64,6 @@ const TEMPLATE_GUIDE_ROWS: Array<[string, string, string]> = [
     "6~10. 选填子表（俗语/圣经网/天主教/数字/零散片段）",
     "模板「1_资料表链接」G ~ K 列",
     "按需选填：G 列俗语表（两张表可用英文分号 ; 隔开）、H 列圣经网备选、I 列天主教圣经、J 列数字字母表、K 列零散片段/神的交通文档。",
-  ],
-  [
-    "11~12. 送翻摘内容配置（语系前缀 / 送翻模版）",
-    "模板「1_资料表链接」L ~ M 列",
-    "选填：L 列送翻语系前缀（如 EN-UA、EN-VN，留空自动按内置语种代码带出），M 列该语系对应的「送翻模版」Google 表格链接（供「5. 送翻摘内容」自动复制合并并生成文件）。",
   ],
   [
     "第 2 页「2_表内列位置定位」",
@@ -224,7 +218,7 @@ export function openSettingsDialog(
           </div>
         </div>
         <details class="compact-details">
-          <summary style="font-size:var(--text-sm);color:var(--text-secondary);">展开选填项（6. 俗语表 / 7~10. 备选库 / 11~12. 送翻语系前缀与送翻模版）</summary>
+          <summary style="font-size:var(--text-sm);color:var(--text-secondary);">展开选填项（6. 俗语表 / 7~10. 备选库）</summary>
           <div class="compact-details-body" style="padding-top:0.5rem;gap:0.55rem;">
             <div class="col-grid-2">
               <div class="field-group">
@@ -248,16 +242,6 @@ export function openSettingsDialog(
               <div class="field-group">
                 <label class="field-label" for="input-q-digits-url">9. 数字、字母表</label>
                 <input type="text" id="input-q-digits-url" class="text-input" placeholder="选填 (#gid=...)" value="${esc(qOv.digitsSheetUrl ?? "")}" />
-              </div>
-            </div>
-            <div class="col-grid-2">
-              <div class="field-group">
-                <label class="field-label" for="input-q-handoff-prefix">11. 送翻语系前缀（如 EN-UA）</label>
-                <input type="text" id="input-q-handoff-prefix" class="text-input mono-input" placeholder="默认 ${esc(resolveDefaultHandoffPrefix(rule.langName))}" value="${esc(qOv.handoffLangPrefix ?? "")}" />
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="input-q-handoff-tpl-url">12. 送翻模版 Google 表格链接（选填）</label>
-                <input type="text" id="input-q-handoff-tpl-url" class="text-input" placeholder="选填：粘贴该语系送翻模版 Google 表格链接" value="${esc(qOv.handoffTemplateUrl ?? "")}" />
               </div>
             </div>
           </div>
@@ -317,7 +301,7 @@ export function openSettingsDialog(
           <button type="button" id="btn-guide-dl-template" class="btn btn-primary btn-compact">${icons.download} 下载标准配置表模板 (.xlsx)</button>
         </div>
         <div class="field-hint" style="line-height:1.65;">
-          1. 点击右上角下载 <code>剧本整理工作台_云端总配置模板.xlsx</code>，上传到你们的 Google 云端硬盘，<strong>右键 → 打开方式 → Google 表格</strong>（在浏览器顶部若看到绿标 <code>.XLSX</code>，点「文件 → 另存为 Google 表格」拿到标准在线链接）。<br/>
+          1. 点击右上角下载 <code>剧本转文章_云端总配置模板.xlsx</code>，上传到你们的 Google 云端硬盘，<strong>右键 → 打开方式 → Google 表格</strong>（在浏览器顶部若看到绿标 <code>.XLSX</code>，点「文件 → 另存为 Google 表格」拿到标准在线链接）。<br/>
           2. 打开第 1 个工作表 <strong><code>1_资料表链接</code></strong>：既可以直接在最上面两行填 <code>《任务表格》</code> 和 <code>《2026报道类剧本筛选列》</code> 链接，也可以在下方对应语种行填各语种的 <code>《XX语整理书籍相关资料》</code> 链接。<br/>
           3. 第 2 个工作表 <strong><code>2_表内列位置定位</code></strong> 与第 3 个工作表 <strong><code>3_标点规则</code></strong> <strong>平时完全不用改</strong>（工作台会自动识别越语 <code>I/L/M/N/O/R/S</code>、英语 <code>F~L/P/Q</code> 等表头列位，也内置了 36 语种标点与官方字体）；只有某语种表格无表头或列位极特殊时才需在 <code>2_表内列位置定位</code> 加一行覆盖。
         </div>
@@ -501,7 +485,7 @@ export function openSettingsDialog(
       const bytes = buildConfigTemplateXlsx(store.cloudConfig ?? undefined);
       triggerDownload(
         bytes,
-        "剧本整理工作台_云端总配置模板.xlsx",
+        "剧本转文章_云端总配置模板.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       );
     };
@@ -649,8 +633,6 @@ export function openSettingsDialog(
           catholicBibleUrl: val("#input-q-catholic-url") || undefined,
           digitsSheetUrl: val("#input-q-digits-url") || undefined,
           fellowshipDocUrl: val("#input-q-fellow-url") || undefined,
-          handoffLangPrefix: val("#input-q-handoff-prefix") || undefined,
-          handoffTemplateUrl: val("#input-q-handoff-tpl-url") || undefined,
         };
         if (JSON.stringify(nextOv) !== JSON.stringify(prev)) {
           store.quickLangOverrides[rule.langName] = nextOv;
@@ -722,8 +704,6 @@ export function openSettingsDialog(
         catholicBibleUrl: val("#input-q-catholic-url") || undefined,
         digitsSheetUrl: val("#input-q-digits-url") || undefined,
         fellowshipDocUrl: val("#input-q-fellow-url") || undefined,
-        handoffLangPrefix: val("#input-q-handoff-prefix") || undefined,
-        handoffTemplateUrl: val("#input-q-handoff-tpl-url") || undefined,
       };
       savePrefsToStorage();
       await actions.onSyncCurrentLang();

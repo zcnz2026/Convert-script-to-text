@@ -16,7 +16,7 @@ async function createMainWindow(url) {
     height: 880,
     minWidth: 1024,
     minHeight: 680,
-    title: `剧本整理工作台 v${app.getVersion()}`,
+    title: `剧本转文章 v${app.getVersion()}`,
     autoHideMenuBar: true,
     backgroundColor: "#f8fafc",
     icon: path.resolve(__dirname, "..", "build", "icon.png"),
@@ -103,7 +103,7 @@ if (!gotTheLock) {
       await createMainWindow(url);
     } catch (err) {
       dialog.showErrorBox(
-        "剧本整理工作台启动失败",
+        "剧本转文章启动失败",
         err instanceof Error ? err.stack || err.message : String(err),
       );
       app.quit();

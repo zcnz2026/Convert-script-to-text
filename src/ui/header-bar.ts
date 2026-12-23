@@ -16,8 +16,7 @@ const TABS: Array<{ id: WorkflowId; label: string; icon: string }> = [
   { id: "trilingual-update", label: "2. 三语/中英更新", icon: icons.cloudSync },
   { id: "report-to-article", label: "3. 报道转文", icon: icons.subtitles },
   { id: "extract-scripture", label: "4. 摘神话/圣经", icon: icons.quotes },
-  { id: "handoff-extract", label: "5. 送翻摘内容", icon: icons.tableGrid },
-  { id: "part-merge", label: "6. 分part稿合并/拆分", icon: icons.partMerge },
+  { id: "part-merge", label: "5. 分part稿合并/拆分", icon: icons.partMerge },
 ];
 
 export function renderHeaderBar(
@@ -56,11 +55,11 @@ export function renderHeaderBar(
     <header class="topbar">
       <div class="brand-group">
         <img src="/app-icon.svg" alt="" class="brand-logo" width="24" height="24" />
-        <h1 class="brand-title">剧本整理工作台</h1>
+        <h1 class="brand-title">剧本转文章</h1>
         <span class="version-link">v${esc(currentVer)}</span>
       </div>
 
-      <div class="tablist-scroller main-tablist" role="tablist" aria-label="剧本整理功能切换">
+      <div class="tablist-scroller main-tablist" role="tablist" aria-label="剧本转文章功能切换">
         ${TABS.map((t) => {
           const active = store.activeTab === t.id;
           return `

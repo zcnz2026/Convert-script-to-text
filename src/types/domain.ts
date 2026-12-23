@@ -57,9 +57,6 @@ export interface LanguageResourceLinks {
   fellowshipDocUrl?: string;
   catholicBibleUrl?: string;
   onlineBibleBackupUrl?: string;
-  handoffLangPrefix?: string;
-  handoffTemplateUrl?: string;
-  handoffSpecialProxyNote?: string;
   quoteRuleRaw?: string;
   endingRuleRaw?: string;
   bibleRuleRaw?: string;
