@@ -50,13 +50,21 @@ import {
   packMultipleFilesIntoZip,
   parseRichHandoffScriptXlsx,
 } from "../xlsx/handoff-xlsx";
+import { renderBatchWorkspace } from "./batch-workspace";
 import { renderHandoffStage } from "./handoff-stage";
 import { renderHeaderBar } from "./header-bar";
 import { renderPartMergeWorkspace } from "./part-merge-view";
 import { renderPreviewStage } from "./preview-stage";
 import { openSettingsDialog } from "./settings-dialog";
 import { renderSetupPanel } from "./setup-panels";
-import { type LoadedScriptSource, notifyStateChanged, savePrefsToStorage, store, subscribeState } from "./state";
+import {
+  type BatchWorkflowTabId,
+  type LoadedScriptSource,
+  notifyStateChanged,
+  savePrefsToStorage,
+  store,
+  subscribeState,
+} from "./state";
 
 const sheetsClient = new GoogleSheetsClient(() => hostBridge.getValidAccessToken());
 const docsClient = new GoogleDocsClient(() => hostBridge.getValidAccessToken());
@@ -403,10 +411,12 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           <div id="slot-rail"></div>
           <div id="slot-stage"></div>
         </div>
+        <div id="slot-batch" class="batch-full-host" hidden></div>
         <div id="slot-part-merge" class="part-merge-full-host" hidden></div>
       </main>
       <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="dlg-settings-title" closedby="any"></dialog>
       <dialog id="pm-lang-dialog" class="dialog-wide" aria-labelledby="dlg-pm-lang-title" closedby="any"></dialog>
+      <dialog id="job-log-dialog" class="dialog-wide" aria-labelledby="dlg-job-log-title" closedby="any"></dialog>
     </div>
   `;
 
@@ -415,15 +425,21 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
   const workbenchGrid = root.querySelector<HTMLElement>("#workbench-grid")!;
   const slotRail = root.querySelector<HTMLElement>("#slot-rail")!;
   const slotStage = root.querySelector<HTMLElement>("#slot-stage")!;
+  const slotBatch = root.querySelector<HTMLElement>("#slot-batch")!;
   const slotPartMerge = root.querySelector<HTMLElement>("#slot-part-merge")!;
   const settingsDlg = root.querySelector<HTMLDialogElement>("#settings-dialog")!;
   const pmLangDlg = root.querySelector<HTMLDialogElement>("#pm-lang-dialog")!;
+  const jobLogDlg = root.querySelector<HTMLDialogElement>("#job-log-dialog")!;
 
   settingsDlg.addEventListener("close", () => {
     settingsDlg.returnValue = "";
   });
   pmLangDlg.addEventListener("close", () => {
     pmLangDlg.returnValue = "";
+  });
+  jobLogDlg.addEventListener("close", () => {
+    jobLogDlg.returnValue = "";
+    store.activeLogDialogJobId = "";
   });
 
   if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -436,7 +452,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         ev.clientY > rect.bottom
       );
     };
-    for (const targetDlg of [settingsDlg, pmLangDlg]) {
+    for (const targetDlg of [settingsDlg, pmLangDlg, jobLogDlg]) {
       let pressedOutside = false;
       targetDlg.addEventListener("pointerdown", (ev) => {
         if (ev.target === targetDlg) {
@@ -1215,7 +1231,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     const cleanNoteLine = (info.releaseNotes || "")
       .split(/\r?\n/)
       .map((l) => l.replace(/^[#*\-\s]+/, "").trim())
-      .find((l) => l.length > 0 && !/^剧本整理工作台/.test(l)) || "支持免手动下载一键自动升级并重启";
+      .find((l) => l.length > 0 && !/^(?:剧本整理工作台|剧本转文章)/.test(l)) || "支持免手动下载一键自动升级并重启";
 
     slotUpdateBanner.innerHTML = `
       <div class="update-banner" role="status" aria-live="polite">
@@ -1303,10 +1319,30 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     renderUpdateBanner();
 
     const isPartMergeTab = store.activeTab === "part-merge";
-    workbenchGrid.hidden = isPartMergeTab;
+    const isBatchTab =
+      store.activeTab === "script-to-article" ||
+      store.activeTab === "trilingual-update" ||
+      store.activeTab === "report-to-article" ||
+      store.activeTab === "extract-scripture";
+
+    workbenchGrid.hidden = isPartMergeTab || isBatchTab;
+    slotBatch.hidden = !isBatchTab;
     slotPartMerge.hidden = !isPartMergeTab;
+
     if (isPartMergeTab) {
       renderPartMergeWorkspace(slotPartMerge, pmLangDlg);
+      return;
+    }
+
+    if (isBatchTab) {
+      renderBatchWorkspace(slotBatch, jobLogDlg, store.activeTab as BatchWorkflowTabId, {
+        sheetsClient,
+        docsClient,
+        catalogLoader,
+        buildMergedLinksForLang,
+        getMergedColsForLang,
+        fetchGoogleSheetTabs,
+      });
       return;
     }
 

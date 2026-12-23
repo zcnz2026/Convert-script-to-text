@@ -1,4 +1,5 @@
 import { readXlsxAllSheets } from "../docx/script-table-reader";
+import { stripEnglishPluralMarkers } from "./local-en-html-library";
 import { normalizeLangKey, resolvePunctuationRule } from "./lang-presets";
 
 export interface LanguageTypographySpec {
@@ -454,7 +455,7 @@ export function applyLanguageSpecialCleanup(
 
   if (code === "en") {
     const sentinel = "\uE001";
-    let s = out
+    let s = stripEnglishPluralMarkers(out)
       .replace(/([\p{L}\p{N}])['ʼ]([\p{L}\p{N}])/gu, `$1${sentinel}$2`)
       .replace(/([sS])'(?=[\s,.;:!?)”"\]]|$)/g, `$1${sentinel}`);
     let dOpen = true;
@@ -519,10 +520,47 @@ export function applyLanguageSpecialCleanup(
     }
     out = out.replace(/„{2,}/g, "„").replace(/“{2,}/g, "“");
   } else if (code === "th") {
+    out = out.replace(/@/g, "");
     if (ctx.isTitle) {
-      out = out.replace(/\/\/|@/g, "").trim();
+      out = out.replace(/\/\//g, "").trim();
+    }
+    let dOpen = true;
+    out = out.replace(/"/g, () => {
+      const q = dOpen ? "“" : "”";
+      dOpen = !dOpen;
+      return q;
+    });
+    if (out.includes("'")) {
+      let sOpen = true;
+      out = out.replace(/'/g, () => {
+        const q = sOpen ? "‘" : "’";
+        sOpen = !sOpen;
+        return q;
+      });
     }
     out = out.replace(/ {3,}/g, "  ");
+  } else if (code === "es" || code === "tl" || code === "vi" || code === "nl") {
+    const sentinel = "\uE001";
+    let s = out.replace(/([\p{L}\p{N}])['ʼ]([\p{L}\p{N}])/gu, `$1${sentinel}$2`);
+    if (code === "tl") {
+      // Preserve Tagalog word-initial apostrophe ('di, 'yon, 'to, 'pag) as left single quote ‘
+      s = s.replace(/(^|[\s“"(])['ʼ](?=(?:di|yon|yun|to|yan|pag|ko|mo|nya)\b)/gi, "$1‘");
+    }
+    let dOpen = true;
+    s = s.replace(/"/g, () => {
+      const q = dOpen ? "“" : "”";
+      dOpen = !dOpen;
+      return q;
+    });
+    if (s.includes("'")) {
+      let sOpen = true;
+      s = s.replace(/'/g, () => {
+        const q = sOpen ? "‘" : "’";
+        sOpen = !sOpen;
+        return q;
+      });
+    }
+    out = s.split(sentinel).join("’").replace(/:\s*(?=“)/g, ": ");
   } else if (code === "ne") {
     if (ctx.isTitle) {
       out = out.replace(/\s*(?:\/\/|@)\s*/g, " ").replace(/\s{2,}/g, " ").trim();
@@ -584,7 +622,10 @@ export function applyLanguageSpecialCleanup(
 
   // Strip video-subtitle line-break marker "//" (never touching URLs like "https://") across all languages
   if (!ctx.isGodWords && /(?<!:)\/\//.test(out)) {
-    out = out.replace(/(?<!:)\s*\/\/\s*/g, code === "th" || code === "ja" ? "" : " ").replace(/ {2,}/g, " ").trim();
+    out = out
+      .replace(/(?<!:)\s*\/\/\s*/g, code === "th" || code === "ja" ? "" : " ")
+      .replace(code === "th" ? / {3,}/g : / {2,}/g, code === "th" ? "  " : " ")
+      .trim();
   }
 
   return out;

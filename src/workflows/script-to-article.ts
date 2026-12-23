@@ -34,7 +34,7 @@ import type {
   WorkflowRunResult,
 } from "./types";
 
-const NO_SPACE_LANGS = new Set(["ja", "zh", "th", "lo", "km", "my"]);
+const NO_SPACE_LANGS = new Set(["ja", "zh", "km", "my"]);
 
 const LOCAL_GOD_SAYS_PREFIX: Record<string, { almighty: string; god: string; jesus: string }> = {
   en: { almighty: "Almighty God says:", god: "God says:", jesus: "The Lord Jesus says:" },
@@ -64,6 +64,12 @@ const LOCAL_GOD_SAYS_PREFIX: Record<string, { almighty: string; god: string; jes
   },
   ja: { almighty: "全能神は言われた。", god: "神は言われた。", jesus: "主イエスは言われた。" },
   th: { almighty: "พระเจ้าผู้ทรงมหิทธิฤทธิ์ตรัสว่า", god: "พระเจ้าตรัสว่า", jesus: "พระเยซูเจ้าตรัสว่า" },
+  hy: { almighty: "Ամենակարող Աստված ասում է.", god: "Աստված ասում է.", jesus: "Տեր Հիսուսն ասում է." },
+  lo: {
+    almighty: "ພຣະເຈົ້າອົງຊົງລິດທານຸພາບສູງສຸດຊົງກ່າວວ່າ:",
+    god: "ພຣະເຈົ້າຊົງກ່າວວ່າ:",
+    jesus: "ອົງພຣະເຢຊູເຈົ້າຊົງກ່າວວ່າ:",
+  },
 };
 
 function extractEpisodeNumberPrefix(zhTitle: string, enTitle: string): { zhPrefix: string; enPrefix: string } {
@@ -145,6 +151,21 @@ function resolveGodSaysOpeningPrefix(
   return `${speaker} ${openQ}`;
 }
 
+function collectKnownSpeakerPrefixes(
+  catalog: LanguageCatalog | undefined,
+  rule: PunctuationRule,
+): string[] {
+  const localSet = LOCAL_GOD_SAYS_PREFIX[rule.langCode] ?? LOCAL_GOD_SAYS_PREFIX.en;
+  return [
+    catalog?.godSaysText || "",
+    catalog?.commonFixedTerms.get("神说：") || "",
+    catalog?.commonFixedTerms.get("主耶稣说：") || "",
+    localSet.almighty,
+    localSet.god,
+    localSet.jesus,
+  ].filter(Boolean);
+}
+
 function stripLeadingPrefixAndQuotes(text: string, extraPrefixes: string[] = []): string {
   let s = (text || "").trim();
   for (const ep of extraPrefixes) {
@@ -156,7 +177,7 @@ function stripLeadingPrefixAndQuotes(text: string, extraPrefixes: string[] = [])
   }
   s = s
     .replace(
-      /^(?:(?:全能神说|神说|主耶稣说|耶和华说|Almighty God says|God says|The Lord Jesus says|Jehovah says)\s*[:：]\s*|(?:전능하신\s*하나님(?:께서|이)|하나님(?:께서|이)|주\s*예수님(?:께서|이))\s*말씀하셨(?:습니다|다)\.?\s*)/iu,
+      /^(?:(?:全能神说|神说|主耶稣说|耶和华说|Almighty God says|God says|The Lord Jesus says|Jehovah says)\s*[:：]\s*|(?:Ամենակարող\s+Աստված|Աստված|Տեր\s+Հիսուսն?)\s+ասում\s+է\s*[.։:]\s*|(?:전능하신\s*하나님(?:께서|이)|하나님(?:께서|이)|주\s*예수님(?:께서|이))\s*말씀하셨(?:습니다|다)\.?\s*)/iu,
       "",
     )
     .trim();
@@ -907,7 +928,11 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
               cursor = nextCursor;
               matchedNarrationCount += 1;
               allLines.push(...span.rows.map((r) => r.line || String(r.rowIndex)));
-              const rawDialogue = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+              const rawDialogue = joinTargetParts(
+                span.rows.map((r) => r.targetLanguage),
+                rule,
+                span.rows.map((r) => r.english),
+              );
               const cleaned = applyLanguageSpecialCleanup(rawDialogue, rule.langCode);
               const segRuns = buildNarrationRunsWithBlueIdioms(
                 cleaned,
@@ -962,13 +987,30 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 /\d+\s*[,:：]\s*\d+/.test(rawCiteCandidate),
             );
 
+            const knownPrefixes = collectKnownSpeakerPrefixes(catalog, rule);
             if (scriptOverride.hasTranslation) {
               godBodyText = stripLeadingPrefixAndQuotes(
                 applyLanguageSpecialCleanup(scriptOverride.text, rule.langCode, { isGodWords: true }),
+                knownPrefixes,
               );
-              rowHasWarning = true;
-              notes.push("检测到剧本含该段神的话/截取译文，已保留并标注批注");
-              comments.push("剧本存在神话译文（疑涉半句截取或改动），请核对单篇原文及引号边界");
+              if (isInlineBibleBlock) {
+                const bibRes = catalog
+                  ? lookupBibleInCatalog(
+                      `${blk.bodyZh || ""} ${blk.citationZh || ""}`.trim(),
+                      `${blk.bodyEn || ""} ${blk.citationEn || ""}`.trim(),
+                      catalog,
+                      specialProfiles,
+                    )
+                  : null;
+                citeText = bibRes?.targetCitationRef || blk.citationEn || blk.citationZh || "";
+                rowHasWarning = true;
+                notes.push("检测到剧本含该段圣经经文（疑涉截取），已参照英文补充章节出处");
+                comments.push("此处圣经经文存在截取或微调，已参照英文补充章节出处，请核对经文截取范围与书卷译名");
+              } else {
+                rowHasWarning = true;
+                notes.push("检测到剧本含该段神的话/截取译文，已保留并标注批注");
+                comments.push("剧本存在神话译文（疑涉半句截取或改动），请核对单篇原文及引号边界");
+              }
             } else if (isInlineBibleBlock) {
               if (catalog) {
                 const bibRes = lookupBibleInCatalog(
@@ -978,14 +1020,14 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                   specialProfiles,
                 );
                 if (bibRes.found && bibRes.targetText) {
-                  godBodyText = stripLeadingPrefixAndQuotes(bibRes.targetText);
-                  citeText = bibRes.targetCitationRef || "";
+                  godBodyText = stripLeadingPrefixAndQuotes(bibRes.targetText, knownPrefixes);
+                  citeText = bibRes.targetCitationRef || blk.citationEn || "";
                   notes.push(bibRes.note);
                   if (bibRes.fromOnlineBible) rowHasWarning = true;
                   if (bibRes.comment) comments.push(bibRes.comment);
                 } else {
                   godBodyText = "[待圣经库补齐经文]";
-                  citeText = `[待核对圣经章节: ${rawCiteCandidate}]`;
+                  citeText = blk.citationEn || `[待核对圣经章节: ${rawCiteCandidate}]`;
                   needsCloudGod = true;
                   rowHasWarning = true;
                   notes.push(bibRes.note);
@@ -993,7 +1035,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 }
               } else {
                 godBodyText = "[待圣经库补齐经文]";
-                citeText = `[待替换圣经章节: ${rawCiteCandidate}]`;
+                citeText = blk.citationEn || `[待替换圣经章节: ${rawCiteCandidate}]`;
                 needsCloudGod = true;
                 rowHasWarning = true;
               }
@@ -1007,11 +1049,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 rawCiteCandidate || undefined,
               );
               if (libRes.found) {
-                godBodyText = stripLeadingPrefixAndQuotes(libRes.targetText, [
-                  catalog.godSaysText || "",
-                  catalog.commonFixedTerms.get("神说：") || "",
-                  catalog.commonFixedTerms.get("主耶稣说：") || "",
-                ]);
+                godBodyText = stripLeadingPrefixAndQuotes(libRes.targetText, knownPrefixes);
                 notes.push(libRes.note);
                 if (libRes.isTruncatedOrModified) rowHasWarning = true;
                 if (libRes.comment) comments.push(libRes.comment);
@@ -1086,12 +1124,17 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
               hasPeriodTrailing &&
               periodChar !== "";
 
+            const escPeriodChar = periodChar ? periodChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+            const trailingPeriodRe = escPeriodChar
+              ? new RegExp(`(?<!\\.)(?:\\.|${escPeriodChar})\\s*$`)
+              : /(?<!\.)\.\s*$/;
+
             if (hasQuoteBody && !godBodyText.startsWith("[待")) {
               godBodyText = (normalizeBlockInnerQuotes([godBodyText], rule)[0] ?? godBodyText).trim();
               godBodyText = applyLanguageSpecialCleanup(godBodyText, rule.langCode, { isGodWords: true }).trim();
               // Move declarative trailing period outside closing quote when period belongs outside or after citation
-              if (!putPeriodInsideQuote && /(?<!\.)\.$/.test(godBodyText)) {
-                godBodyText = godBodyText.slice(0, -1).trim();
+              if (!putPeriodInsideQuote && trailingPeriodRe.test(godBodyText)) {
+                godBodyText = godBodyText.replace(trailingPeriodRe, "").trim();
               } else if (
                 putPeriodInsideQuote &&
                 periodChar &&
@@ -1103,17 +1146,19 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
             }
 
             if (citeText && needsPeriodAfter) {
-              citeText = citeText.replace(/\.\s*$/, "").trim();
+              citeText = citeText.replace(trailingPeriodRe, "").trim();
             }
 
             let closingRunText = closingQuote;
             let trailingAfterCite = "";
             if (citeText) {
-              if (hasQuoteBody && !noSpaceLang) closingRunText += " ";
+              if (hasQuoteBody && !noSpaceLang && rule.langCode !== "ko") closingRunText += " ";
               if (needsPeriodAfter) trailingAfterCite = periodChar;
-              if (hasNextUnit && !noSpaceLang) trailingAfterCite += " ";
+              if (hasNextUnit && !noSpaceLang) {
+                trailingAfterCite += rule.langCode === "th" ? "  " : " ";
+              }
             } else if (hasQuoteBody) {
-              if (needsPeriodAfter && !/[.!?。！？]$/.test(godBodyText)) {
+              if (needsPeriodAfter && !/[.!?。！？।។။։]$/.test(godBodyText)) {
                 closingRunText += periodChar;
               }
               if (hasNextUnit && !noSpaceLang) closingRunText += " ";
@@ -1299,7 +1344,11 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
       nextAnchor: nextRow ? { zh: nextRow.cells[0]?.text ?? "", en: nextRow.cells[1]?.text ?? "" } : undefined,
     });
     if (span.rows.length > 0) cursor = nextCursor;
-    const targetDialogue = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+    const targetDialogue = joinTargetParts(
+      span.rows.map((r) => r.targetLanguage),
+      rule,
+      span.rows.map((r) => r.english),
+    );
     const hasCitationInCatalog = catalog ? Boolean(findArticleInCatalog(catalog.articles, zh, zh, en)) : false;
 
     const cleanedDialogue = applyLanguageSpecialCleanup(targetDialogue, rule.langCode);

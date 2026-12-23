@@ -56,11 +56,11 @@ export function renderHeaderBar(
     <header class="topbar">
       <div class="brand-group">
         <img src="/app-icon.svg" alt="" class="brand-logo" width="24" height="24" />
-        <h1 class="brand-title">剧本整理工作台</h1>
+        <h1 class="brand-title">剧本转文章</h1>
         <span class="version-link">v${esc(currentVer)}</span>
       </div>
 
-      <div class="tablist-scroller main-tablist" role="tablist" aria-label="剧本整理功能切换">
+      <div class="tablist-scroller main-tablist" role="tablist" aria-label="剧本转文章功能切换">
         ${TABS.map((t) => {
           const active = store.activeTab === t.id;
           return `

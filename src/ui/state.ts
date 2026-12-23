@@ -39,18 +39,68 @@ export interface QuickLangOverride {
   handoffTemplateUrl?: string;
   cols?: Partial<PerLanguageSheetColumnConfig>;
 }
+import type { RawBatchCandidateFile } from "../workflows/batch-pairing";
 import type { HandoffBatchRunResult } from "../workflows/handoff-extract";
 import type { PartInputDoc, PartOutputMode, PartQuoteMode } from "../workflows/part-merge";
 import type {
   ExtractScriptureMode,
+  ExtractScripturePlacementMode,
   ReportKind,
   TrilingualUpdateColumnScope,
   TrilingualUpdateMode,
   WorkflowId,
   WorkflowRowStatus,
   WorkflowRunResult,
+  WorkflowRunStats,
 } from "../workflows/types";
 import type { RichHandoffSourceScript } from "../xlsx/handoff-xlsx";
+
+export type BatchWorkflowTabId =
+  | "script-to-article"
+  | "trilingual-update"
+  | "report-to-article"
+  | "extract-scripture";
+
+export type BatchJobStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "stopped"
+  | "done"
+  | "failed";
+
+export interface BatchJobLogEntry {
+  ts: string;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+export interface BatchQueueJob {
+  id: string;
+  tabId: BatchWorkflowTabId;
+  selected: boolean;
+  title: string;
+  langName: string;
+  primaryDir: string;
+  baseDocxFile?: RawBatchCandidateFile;
+  oldDocxFile?: RawBatchCandidateFile;
+  scriptFile?: RawBatchCandidateFile;
+  onlineScriptUrl?: string;
+  selectedSheetName?: string;
+  status: BatchJobStatus;
+  queuePosition?: number;
+  stageCurrent: number;
+  stageTotal: number;
+  stageLabel: string;
+  startedAtMs?: number;
+  elapsedMs: number;
+  errorMsg?: string;
+  stats?: WorkflowRunStats;
+  savedOutputPath?: string;
+  savedDiffPath?: string;
+  logs: BatchJobLogEntry[];
+  abortController?: AbortController;
+}
 
 export interface LoadedScriptSource {
   fileName: string;
@@ -94,6 +144,7 @@ export interface AppState {
   // Tab 2: 多语/三语更新 (4 column scopes × 2 content modes)
   tuColumnScope: TrilingualUpdateColumnScope;
   tuMode: TrilingualUpdateMode;
+  tuUpdateBible: boolean;
   tuOldDocx: LoadedDocxSource | null;
   tuBaseDocx: LoadedDocxSource | null;
   tuScriptUrl: string;
@@ -109,11 +160,24 @@ export interface AppState {
 
   // Tab 4: 摘神话摘圣经章节
   esMode: ExtractScriptureMode;
+  esPlacementMode: ExtractScripturePlacementMode;
   esDocx: LoadedDocxSource | null;
   esYtbUrl: string;
   esYtbFileName: string;
   esYtbSheets: ParsedSheetTab[];
   esYtbSelectedSheet: string;
+
+  // Local English HTML Compilation Library (《话在肉身显现》最新稿)
+  localEnHtmlDir: string;
+  enHtmlCatalog: LanguageCatalog | null;
+  enHtmlLoadedDir: string;
+  enHtmlArticleCount: number;
+
+  // Batch queue state for Tabs 1-4
+  batchConcurrency: number;
+  batchOutputDirs: Partial<Record<BatchWorkflowTabId, string>>;
+  batchJobsByTab: Record<BatchWorkflowTabId, BatchQueueJob[]>;
+  activeLogDialogJobId: string;
 
   // Tab 5: 送翻摘内容（多剧本 × 多语系矩阵）
   hoSources: RichHandoffSourceScript[];
@@ -178,6 +242,11 @@ function loadSavedPrefs(): Partial<{
   targetLanguage: string;
   lastForeignLanguage: string;
   tuColumnScope: TrilingualUpdateColumnScope;
+  tuUpdateBible: boolean;
+  esPlacementMode: ExtractScripturePlacementMode;
+  localEnHtmlDir: string;
+  batchConcurrency: number;
+  batchOutputDirs: Partial<Record<BatchWorkflowTabId, string>>;
   geminiEnabled: boolean;
   geminiModel: string;
   geminiRotation: KeyRotationStrategy;
@@ -265,6 +334,7 @@ export const store: AppState = {
       ? "target_only"
       : (saved.tuColumnScope || "zh_en_target"),
   tuMode: "scripture_only",
+  tuUpdateBible: saved.tuUpdateBible ?? false,
   tuOldDocx: null,
   tuBaseDocx: null,
   tuScriptUrl: "",
@@ -278,11 +348,27 @@ export const store: AppState = {
   reportDocx: null,
 
   esMode: "fellowship_doc",
+  esPlacementMode: saved.esPlacementMode || "column3",
   esDocx: null,
   esYtbUrl: "",
   esYtbFileName: "",
   esYtbSheets: [],
   esYtbSelectedSheet: "",
+
+  localEnHtmlDir: saved.localEnHtmlDir || "",
+  enHtmlCatalog: null,
+  enHtmlLoadedDir: "",
+  enHtmlArticleCount: 0,
+
+  batchConcurrency: saved.batchConcurrency && saved.batchConcurrency >= 1 ? saved.batchConcurrency : 2,
+  batchOutputDirs: saved.batchOutputDirs ?? {},
+  batchJobsByTab: {
+    "script-to-article": [],
+    "trilingual-update": [],
+    "report-to-article": [],
+    "extract-scripture": [],
+  },
+  activeLogDialogJobId: "",
 
   hoSources: [],
   hoSourceUrlsText: "",
@@ -351,6 +437,11 @@ export function savePrefsToStorage(): void {
         targetLanguage: store.targetLanguage,
         lastForeignLanguage: store.lastForeignLanguage,
         tuColumnScope: store.tuColumnScope,
+        tuUpdateBible: store.tuUpdateBible,
+        esPlacementMode: store.esPlacementMode,
+        localEnHtmlDir: store.localEnHtmlDir,
+        batchConcurrency: store.batchConcurrency,
+        batchOutputDirs: store.batchOutputDirs,
         geminiEnabled: store.geminiEnabled,
         geminiModel: store.geminiModel,
         geminiRotation: store.geminiRotation,

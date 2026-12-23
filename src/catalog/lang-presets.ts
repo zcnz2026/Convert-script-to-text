@@ -74,7 +74,7 @@ function r(
 
 export const BUILTIN_PUNCTUATION_RULES: PunctuationRule[] = [
   r("en", "英文", ["英文", "英语", "english", "en"], "“", "”", "‘", "’", "’", "…", true, "inside", { tertiaryOpen: "“", tertiaryClose: "”" }),
-  r("es", "西语", ["西语", "西班牙语", "西班牙", "spanish", "es"], '"', '"', "'", "'", "'", "[…]", false, "outside", { tertiaryOpen: '"', tertiaryClose: '"' }),
+  r("es", "西语", ["西语", "西班牙语", "西班牙", "spanish", "es"], "“", "”", "‘", "’", "’", "[…]", false, "outside", { tertiaryOpen: "“", tertiaryClose: "”" }),
   r("pt", "葡语", ["葡语", "葡萄牙语", "葡萄牙", "portuguese", "pt"], '"', '"', "'", "'", "'", "[…]", false, "sentence_inside_phrase_outside", { tertiaryOpen: '"', tertiaryClose: '"' }),
   r("fr", "法语", ["法语", "法文", "法国", "french", "fr"], "« ", " »", "“", "”", "’", "[…]", false, "sentence_inside_phrase_outside", { tertiaryOpen: "'", tertiaryClose: "'", bibleCitationMode: "period_inside_quote_no_trailing" }),
   r("it", "意大利语", ["意大利语", "意语", "意大利", "italian", "it"], "“", "”", "‘", "’", "’", "[…]", false, "sentence_inside_phrase_outside", { tertiaryOpen: "“", tertiaryClose: "”" }),
@@ -87,7 +87,7 @@ export const BUILTIN_PUNCTUATION_RULES: PunctuationRule[] = [
     exclamQuestionQuotePattern: "?”\n!”",
     notes: "单独一行的神话摘自去掉括号；句点放引号外，问号/叹号后加句点",
   }),
-  r("tl", "菲律宾语", ["菲律宾语", "菲语", "菲律宾", "他加禄语", "tagalog", "filipino", "tl", "fil"], '"', '"', "'", "'", "'", "…", true, "inside", { tertiaryOpen: '"', tertiaryClose: '"' }),
+  r("tl", "菲律宾语", ["菲律宾语", "菲语", "菲律宾", "他加禄语", "tagalog", "filipino", "tl", "fil"], "“", "”", "‘", "’", "’", "…", true, "inside", { tertiaryOpen: "“", tertiaryClose: "”" }),
   r("ne", "尼泊尔语", ["尼泊尔语", "尼泊尔", "nepali", "ne"], "“", "”", "‘", "’", "", "…", true, "inside", {
     tertiaryOpen: "“",
     tertiaryClose: "”",
@@ -126,7 +126,7 @@ export const BUILTIN_PUNCTUATION_RULES: PunctuationRule[] = [
     sentencePeriodChar: "។",
     nonArabicDigits: digitMap(["០", "១", "២", "៣", "៤", "៥", "៦", "៧", "៨", "៩"]),
   }),
-  r("th", "泰语", ["泰语", "泰文", "泰国", "thai", "th"], '"', '"', "'", "'", "", "…", true, "inside", { tertiaryOpen: '"', tertiaryClose: '"', sentencePeriodChar: "" }),
+  r("th", "泰语", ["泰语", "泰文", "泰国", "thai", "th"], "“", "”", "‘", "’", "’", "…", true, "inside", { tertiaryOpen: "“", tertiaryClose: "”", sentencePeriodChar: "" }),
   r("ka", "格鲁吉亚", ["格鲁吉亚", "格鲁吉亚语", "georgian", "ka"], "„", "“", "«", "»", "", "…", false, "outside", { tertiaryOpen: "„", tertiaryClose: "“", periodQuotePattern: ".“", exclamQuestionQuotePattern: "?“\n!“" }),
   r("hy", "亚美尼亚", ["亚美尼亚", "亚美尼亚语", "armenian", "hy"], "«", "»", "", "", "", "…", false, "outside", { periodQuotePattern: "»։", sentencePeriodChar: "։" }),
   r("lo", "老挝语", ["老挝语", "老挝", "老挝文", "lao", "lo"], "“", "”", "‘", "’", "", "...", true, "inside", { tertiaryOpen: "“", tertiaryClose: "”", periodQuotePattern: "”.", exclamQuestionQuotePattern: "?”\n!”" }),

@@ -5,6 +5,7 @@ export interface DocxRun {
   color?: string;
   bold?: boolean;
   italic?: boolean;
+  strike?: boolean;
   szHalfPt?: number;
   font?: string;
 }
@@ -546,7 +547,7 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
         !spans[nextIdx].bold &&
         (spans[nextIdx].isSmallCite ||
           (spans[nextIdx].blue && !/[”"»“❞」』]/u.test(spans[nextIdx].text)) ||
-          /^\s*[（(][^()（）\n]{1,18}[)）]\s*$/u.test(spans[nextIdx].text))
+          /^\s*[（(][^()（）\n]{1,180}[)）]\s*$/u.test(spans[nextIdx].text))
       ) {
         if (spans[nextIdx + 1]?.blue && spans[nextIdx + 1]?.bold && spans[nextIdx + 1].text.trim().length > 0) {
           body += spans[nextIdx].text + spans[nextIdx + 1].text;
@@ -576,7 +577,7 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
         if (!/^[“"«„「『]\s*$/u.test(spans[nextIdx].text)) {
           closing = spans[nextIdx].text;
           nextIdx += 1;
-          const mTrailingParen = /^(\s*[（(][^()（）\n]{1,35}[)）])([\s\S]*)$/u.exec(closing);
+          const mTrailingParen = /^(\s*[（(][^()（）\n]{1,180}[)）])([\s\S]*)$/u.exec(closing);
           if (mTrailingParen) {
             body += mTrailingParen[1];
             closing = mTrailingParen[2];
@@ -645,7 +646,7 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
         !spans[nextIdx].bold &&
         (spans[nextIdx].isSmallCite ||
           (spans[nextIdx].blue && !/[”"»“❞」』]/u.test(spans[nextIdx].text)) ||
-          /^\s*[（(][^()（）\n]{1,18}[)）]\s*$/u.test(spans[nextIdx].text))
+          /^\s*[（(][^()（）\n]{1,180}[)）]\s*$/u.test(spans[nextIdx].text))
       ) {
         if (spans[nextIdx + 1]?.blue && spans[nextIdx + 1]?.bold && spans[nextIdx + 1].text.trim().length > 0) {
           body += spans[nextIdx].text + spans[nextIdx + 1].text;
@@ -674,7 +675,7 @@ function parseSpansIntoSegments(spans: MergedStyleSpan[]): DocxStyledSegment[] {
         if (!/^[“"«„「『]\s*$/u.test(spans[nextIdx].text)) {
           closing = spans[nextIdx].text;
           nextIdx += 1;
-          const mTrailingParen = /^(\s*[（(][^()（）\n]{1,35}[)）])([\s\S]*)$/u.exec(closing);
+          const mTrailingParen = /^(\s*[（(][^()（）\n]{1,180}[)）])([\s\S]*)$/u.exec(closing);
           if (mTrailingParen) {
             body += mTrailingParen[1];
             closing = mTrailingParen[2];

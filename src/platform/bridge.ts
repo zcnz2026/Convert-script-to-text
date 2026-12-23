@@ -63,6 +63,25 @@ export interface LocalScannedDocxItem {
   mtimeMs: number;
 }
 
+export interface LocalScannedBatchItem extends LocalScannedDocxItem {
+  ext: string;
+}
+
+export interface LoadedEnHtmlLibraryPayload {
+  folderPath: string;
+  fileNames: string[];
+  articles: Array<{
+    docUrl: string;
+    volNum: number;
+    zhTitle: string;
+    enTitle: string;
+    zhBracketCite: string;
+    enBracketCite: string;
+    enDashCite: string;
+    paragraphs: Array<{ chinese: string; english: string }>;
+  }>;
+}
+
 declare global {
   interface Window {
     workbenchFileBridge?: {
@@ -321,6 +340,12 @@ export const hostBridge = {
     return callHost<string[]>("pick_local_docx_files", opts);
   },
 
+  pickLocalFiles(
+    opts: { title?: string; defaultDir?: string; extensions?: string[] } = {},
+  ): Promise<string[]> {
+    return callHost<string[]>("pick_local_files", opts);
+  },
+
   pickLocalFolder(opts: { title?: string; defaultDir?: string } = {}): Promise<string> {
     return callHost<string>("pick_local_folder", opts);
   },
@@ -335,9 +360,30 @@ export const hostBridge = {
     });
   },
 
+  scanLocalBatchPaths(
+    paths: string[],
+    allowedExts: string[] = [".docx", ".xlsx", ".csv"],
+    excludeGenerated = true,
+  ): Promise<{ files: LocalScannedBatchItem[]; firstDir: string }> {
+    return callHost<{ files: LocalScannedBatchItem[]; firstDir: string }>("scan_local_batch_paths", {
+      paths,
+      allowedExts,
+      excludeGenerated,
+    });
+  },
+
   async readLocalDocxBytes(filePath: string): Promise<Uint8Array> {
     const b64 = await callHost<string>("read_local_docx_base64", { filePath });
     return base64ToUint8(b64);
+  },
+
+  async readLocalFileBytes(filePath: string): Promise<Uint8Array> {
+    const b64 = await callHost<string>("read_local_file_base64", { filePath });
+    return base64ToUint8(b64);
+  },
+
+  loadLocalEnHtmlLibrary(folderPath: string): Promise<LoadedEnHtmlLibraryPayload> {
+    return callHost<LoadedEnHtmlLibraryPayload>("load_local_en_html_library", { folderPath });
   },
 
   writeLocalOutputFile(
@@ -352,7 +398,15 @@ export const hostBridge = {
     });
   },
 
-  openLocalPath(targetPath: string, createIfMissing = false): Promise<{ ok: boolean }> {
-    return callHost<{ ok: boolean }>("open_local_path", { targetPath, createIfMissing });
+  openLocalPath(
+    targetPath: string,
+    createIfMissing = false,
+    opts?: { openFile?: boolean; revealInFolder?: boolean },
+  ): Promise<{ ok: boolean }> {
+    return callHost<{ ok: boolean }>("open_local_path", {
+      targetPath,
+      createIfMissing,
+      ...(opts ?? {}),
+    });
   },
 };

@@ -115,17 +115,17 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "剧本整理工作台 ${{ github.ref_name }} (Windows & macOS)"
+          name: "剧本转文章 ${{ github.ref_name }} (Windows & macOS)"
           generate_release_notes: true
           body: |
-            ### 剧本整理工作台 ${{ github.ref_name }} — Windows & macOS 桌面版
+            ### 剧本转文章 ${{ github.ref_name }} — Windows & macOS 桌面版
 
             #### 🍎 macOS 苹果电脑版
             - **Apple Silicon 苹果芯片版 (`ConvertScriptToText-*-macOS-arm64.dmg` / `.zip`)**：适用于 M1 / M2 / M3 / M4 系列 Mac。
             - **Intel 芯片版 (`ConvertScriptToText-*-macOS-x64.dmg` / `.zip`)**：适用于旧款 Intel 处理器 Mac。
             - **macOS 首次打开提示**：由于未绑定付费 Apple Developer 证书（采用本地 Ad-hoc 签名），首次拖入 `Applications`（应用程序）后若系统提示“无法验证开发者”或“已损坏，无法打开”，请打开「终端 (Terminal)」执行一次以下命令即可正常使用：
               ```bash
-              sudo xattr -rd com.apple.quarantine "/Applications/剧本整理工作台.app"
+              sudo xattr -rd com.apple.quarantine "/Applications/剧本转文章.app"
               ```
 
             #### 🪟 Windows 电脑版

@@ -23,6 +23,7 @@ import {
   isRtlLanguage,
   joinTargetParts,
 } from "./shared-helpers";
+import type { PunctuationRule } from "../types/domain";
 import type {
   ReportKind,
   ReportToArticleInput,
@@ -99,25 +100,44 @@ function buildScriptSpeakerNameMap(
     }
   };
 
-  // Pass 1: Name-card Caption / bio-intro rows where English first line is "<FirstName> <LastName>" (2-3 capitalized words)
+  const GENERIC_NON_PERSON_CAPTION_RE =
+    /^(?:host|caption|title|highlights|introduction|prayer|closing(?:\s+remarks)?|note|narration|part\s*\d*|europe|asia|africa|oceania|north\s+america|south\s+america|latin\s+america|dance|song|hymn|video|chorus)$/i;
+
+  // Pass 1: Name-card Caption / bio-intro rows where English first line is 1-4 capitalized person name words (e.g. "Cocup", "Wilma Rubino")
   for (const r of scriptRows) {
     const ch = (r.character || "").trim();
     if (!/caption/i.test(ch)) continue;
     const enFirstLine = (r.english || "").split(/\r?\n/)[0].trim();
     const tgtFirstLine = (r.targetLanguage || "").split(/\r?\n/)[0].trim();
     const zhFirstLine = (r.chinese || "").split(/\r?\n/)[0].trim();
-    if (!enFirstLine || !tgtFirstLine) continue;
+    if (!enFirstLine || !tgtFirstLine || GENERIC_NON_PERSON_CAPTION_RE.test(enFirstLine)) continue;
 
-    const fullPersonM = /^([\p{Lu}][\p{L}'’-]{1,18})(?:\s+([\p{Lu}][\p{L}'’-]{1,22})){1,2}$/u.exec(enFirstLine);
+    const fullPersonM = /^([\p{Lu}][\p{L}'’-]{1,20})(?:\s+([\p{Lu}][\p{L}'’-]{1,22})){0,3}$/u.exec(enFirstLine);
     if (fullPersonM) {
+      const enTokens = enFirstLine.split(/\s+/).filter(Boolean);
+      // Guard 1-word captions: must also have a short Chinese name line (<= 10 chars, no sentence punctuation)
+      if (enTokens.length === 1 && (!zhFirstLine || zhFirstLine.length > 10 || /[，。！？：；,.!?:;]/.test(zhFirstLine))) {
+        continue;
+      }
       const enFirst = fullPersonM[1];
-      const tgtTokens = tgtFirstLine.split(/\s+/).filter(Boolean);
-      if (tgtTokens.length >= 1 && tgtTokens.length <= 4) {
-        const cleanFirstToken = tgtTokens[0].replace(/[,،.:：!?"”«»()]/g, "");
+      const cleanFullTgt = tgtFirstLine.replace(/[,،.:：!?"”«»()@]/g, "").trim();
+      const tgtTokens = cleanFullTgt.split(/\s+/).filter(Boolean);
+      if (tgtTokens.length >= 1 && tgtTokens.length <= 5) {
+        const cleanFirstToken = tgtTokens[0];
+        if (cleanFullTgt) {
+          setIfAbsent(enFirstLine, { targetName: cleanFullTgt });
+        }
         if (cleanFirstToken) {
-          setIfAbsent(enFirst, { targetName: cleanFirstToken });
-          setIfAbsent(enFirstLine, { targetName: tgtFirstLine });
-          if (zhFirstLine && zhFirstLine.length <= 12) {
+          setIfAbsent(enFirst, { targetName: enTokens.length === 1 ? cleanFullTgt : cleanFirstToken });
+        }
+        if (zhFirstLine && zhFirstLine.length <= 14) {
+          if (/[・·]/.test(zhFirstLine) || enTokens.length === 1) {
+            setIfAbsent(zhFirstLine, { targetName: cleanFullTgt });
+            const zhFirstPart = zhFirstLine.split(/[・·]/)[0]?.trim();
+            if (zhFirstPart && cleanFirstToken) {
+              setIfAbsent(zhFirstPart, { targetName: cleanFirstToken });
+            }
+          } else if (cleanFirstToken) {
             setIfAbsent(zhFirstLine, { targetName: cleanFirstToken });
           }
         }
@@ -211,6 +231,8 @@ function resolveFixedSectionHeading(
   return null;
 }
 
+const LATIN_SCRIPT_LANG_RE = /^(?:en|es|pt|fr|it|de|nl|pl|ro|hu|sk|hr|id|tl|vi|sw|hmn)$/i;
+
 function applyLocalizedSpeakerLabel(
   targetText: string,
   roleInfo: ReportSpeakerRole,
@@ -218,6 +240,7 @@ function applyLocalizedSpeakerLabel(
   resolvedGender: "female" | "male",
   preset: SpeakerLabelPreset,
   speakerMap: Map<string, ExtractedSpeakerInfo>,
+  langCode: string,
   catalog?: LanguageCatalog,
 ): { text: string; prefixRunText?: string; replacedNote?: string; inferredSpeakerName?: string } {
   let out = (targetText || "").trim();
@@ -294,13 +317,24 @@ function applyLocalizedSpeakerLabel(
     const rosterHit = catalog
       ? findRosterMatch(catalog.rosterEntries, roleInfo.zhSpeakerName, roleInfo.enSpeakerName, true)
       : null;
-    const mapHit =
-      (rosterHit ? { targetName: rosterHit.targetText } : undefined) ??
+    const latinFallback: ExtractedSpeakerInfo | undefined =
+      LATIN_SCRIPT_LANG_RE.test(langCode) &&
+      /^[\p{Lu}][\p{L}\s.'’-]{1,28}$/u.test(roleInfo.enSpeakerName)
+        ? { targetName: roleInfo.enSpeakerName }
+        : undefined;
+    const rosterInfo: ExtractedSpeakerInfo | undefined = rosterHit
+      ? { targetName: rosterHit.targetText }
+      : undefined;
+    const mapHit: ExtractedSpeakerInfo | undefined =
+      rosterInfo ??
       speakerMap.get(normMatchKey(roleInfo.enSpeakerName)) ??
-      speakerMap.get(normMatchKey(roleInfo.zhSpeakerName));
+      speakerMap.get(normMatchKey(roleInfo.zhSpeakerName)) ??
+      latinFallback;
     if (mapHit?.targetName) {
-      const spkLabel = `${mapHit.targetName.replace(/[:：]\s*$/, "")}:`;
-      if (!out.startsWith(mapHit.targetName)) {
+      const cleanSpkName = mapHit.targetName.replace(/[:：]\s*$/, "").trim();
+      const spkLabel = langCode === "fr" ? `${cleanSpkName} :` : `${cleanSpkName}:`;
+      const escSpk = cleanSpkName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (!new RegExp(`^${escSpk}\\s*[:：]`, "iu").test(out)) {
         return {
           text: `${spkLabel} ${out}`.trim(),
           prefixRunText: `${spkLabel} `,
@@ -317,6 +351,10 @@ function applyLocalizedSpeakerLabel(
 
 function convertInlineReportCitationsAndBuildRuns(
   text: string,
+  zhSource: string,
+  enSource: string,
+  rule: PunctuationRule,
+  catalog: LanguageCatalog | undefined,
   prefixRunText: string | undefined,
   prefixIsBlue: boolean,
   bodySz: number,
@@ -327,21 +365,62 @@ function convertInlineReportCitationsAndBuildRuns(
   periodOutsideCitation: boolean,
 ): { text: string; runs?: DocxRun[] } {
   let cleaned = text;
+  const pChar = rule.sentencePeriodChar ?? ".";
+  const isCjkTarget = /^(?:zh|ja|ko)/i.test(rule.langCode);
 
-  // Convert trailing/inline Arabic subtitle citation `". من الكلمة، ...` or `!" من الكلمة، ...` -> `" (الكلمة، ...).`
+  // Collect ordered inline citations from base row (Chinese 《话...》 or English (The Word, Vol. ...))
+  const sourceInlineCites: string[] = [];
+  for (const m of (zhSource || "").matchAll(/《(?:话|跟随羔羊唱新歌)[^》]+》/g)) {
+    sourceInlineCites.push(m[0]);
+  }
+  if (sourceInlineCites.length === 0) {
+    for (const m of (enSource || "").matchAll(/\((?:from\s+)?(?:The Word,\s*Vol\.|Follow the Lamb)[^)]+\)/gi)) {
+      sourceInlineCites.push(m[0]);
+    }
+  }
+  let citeIdx = 0;
+  const resolveBracketCite = (fallbackCiteBody: string): string => {
+    const srcHint = sourceInlineCites[citeIdx] ?? sourceInlineCites[0] ?? "";
+    citeIdx += 1;
+    if (catalog && srcHint) {
+      const fmt = formatArticleCitation(srcHint, "dialogue", catalog, rule, false).replace(/\.\s*$/, "").trim();
+      if (fmt && !fmt.includes("[待") && (isCjkTarget || !/[\u4e00-\u9fa5《》]/.test(fmt))) {
+        return fmt.startsWith("(") || fmt.startsWith("（") ? fmt : `(${fmt})`;
+      }
+    }
+    const cleanBody = fallbackCiteBody.replace(/@|\/\//g, "").replace(/\.\s*$/, "").trim();
+    return `(${cleanBody})`;
+  };
+
+  // 1. Convert trailing/inline Arabic subtitle citation `". من الكلمة، ...` -> `" (الكلمة، ...).`
   cleaned = cleaned.replace(
     /([!"”»])(\.?)\s+من\s+((?:الكلمة|اتبعوا الحمل)[^"\n]+?)(\.?)\s*$/u,
     (_m, closeQ: string, qDot: string, citeBody: string, tailDot: string) => {
       const hadPeriod = Boolean(qDot || tailDot || !/[!?！？]/.test(closeQ));
-      const trailP = periodOutsideCitation && hadPeriod ? "." : "";
-      return `${closeQ} (${citeBody.replace(/\.\s*$/, "").trim()})${trailP}`;
+      const trailP = periodOutsideCitation && hadPeriod && pChar ? pChar : "";
+      return `${closeQ} ${resolveBracketCite(citeBody)}${trailP}`;
     },
   );
-  // Also convert mid-paragraph Arabic subtitle citation `". من الكلمة، ج. X. ... . ` before next sentence
   cleaned = cleaned.replace(
     /([!"”»])(\.?)\s+من\s+(الكلمة،\s*ج\.\s*\d+\.[^.!?\n]+?)\.\s+/gu,
     (_m, closeQ: string, _qDot: string, citeBody: string) =>
-      `${closeQ} (${citeBody.trim()})${periodOutsideCitation ? "." : ""} `,
+      `${closeQ} ${resolveBracketCite(citeBody)}${periodOutsideCitation && pChar ? pChar : ""} `,
+  );
+
+  // 2. Convert multilingual subtitle-"from" citations (Spanish "de La Palabra...", Thai "จาก พระวจนะฯ...", English "from The Word...", French "tiré de La Parole...", Italian "tratto da La Parola...", etc.)
+  const SUBTITLE_FROM_CITE_RE =
+    /(\.?)([”"»“』」])([.。]?)\s*(?:[—–-]\s*)?(?:de\s+(?=La\s+Palabra|Sigue\s+al\s+Cordero)|from\s+(?=The\s+Word|Follow\s+the\s+Lamb)|tiré\s+de\s+(?=La\s+Parole|Suivre\s+l[’']Agneau)|tratto\s+da\s+(?=La\s+Parola|Seguire\s+l[’']Agnello)|aus\s+(?=Das\s+Wort)|uit\s+(?=Het\s+Woord)|จาก\s*(?=พระวจนะ|ติดตามพระเมษโปดก)|trích\s+từ\s+(?=Lời)|mula\s+sa\s+(?=Ang\s+Salita)|dari\s+(?=Firman))([^\n“«"”»]+?)\s*$/gu;
+  cleaned = cleaned.replace(
+    SUBTITLE_FROM_CITE_RE,
+    (_m, preDot: string, closeQ: string, postDot: string, rawCiteBody: string) => {
+      const endsWithTailDot = /\.\s*$/.test(rawCiteBody);
+      const hadPeriod = Boolean(preDot || postDot || endsWithTailDot || pChar);
+      const bracketed = resolveBracketCite(rawCiteBody);
+      const trailP =
+        !rule.periodInsideQuoteNotAfterCitation && hadPeriod && pChar ? pChar : "";
+      const keepInsideDot = rule.periodInsideQuoteNotAfterCitation && preDot ? preDot : "";
+      return `${keepInsideDot}${closeQ} ${bracketed}${trailP}`;
+    },
   );
 
   if (rowIsBlueNonBoldLyric) {
@@ -445,9 +524,14 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
     const existingTarget = row.cells[2]?.text ?? "";
     const semantic = classifyDocxRow(row);
     const prevSem = i > 0 ? classifyDocxRow(zhEnDocx.rows[i - 1]) : "dialogue";
-    const rowBodySz = row.cells[1]?.maxSzHalfPt || typo.bodyHalfPt;
+    const rowBodySz =
+      semantic === "title"
+        ? typo.titleHalfPt
+        : semantic === "author"
+          ? typo.authorHalfPt
+          : typo.bodyHalfPt;
 
-    // 1. Empty rows or internal editorial bookmark rows (🔖 Part 1...) -> skip without moving script cursor!
+    // 1. Empty rows or internal editorial bookmark / Chinese-only outline rows (🔖 Part 1... or 欧洲 / 大洋洲 / 非洲 without English) -> skip without moving script cursor!
     if (!zh.trim() && !en.trim()) {
       previewRows.push({
         rowIndex: i,
@@ -462,7 +546,7 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
       continue;
     }
 
-    if (/^\s*🔖/u.test(zh) || /^\s*🔖/u.test(en)) {
+    if (/^\s*🔖/u.test(zh) || /^\s*🔖/u.test(en) || (zh.trim() && !en.trim() && !existingTarget.trim())) {
       previewRows.push({
         rowIndex: i,
         semantic: "speaker_heading",
@@ -471,7 +555,7 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
         english: en,
         targetBefore: existingTarget,
         targetAfter: "",
-        note: "内部大纲书签行，留空跳过",
+        note: !en.trim() ? "仅中文内部大纲标注行（无英文），留空跳过" : "内部大纲书签行，留空跳过",
       });
       continue;
     }
@@ -543,7 +627,11 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
     const { span, nextCursor } = alignParagraphToScriptRows(zh, en, scriptRows, cursor);
     if (span.rows.length > 0) cursor = nextCursor;
 
-    let assembled = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+    let assembled = joinTargetParts(
+      span.rows.map((r) => r.targetLanguage),
+      rule,
+      span.rows.map((r) => r.english),
+    );
     if (!assembled && existingTarget) {
       assembled = existingTarget;
     }
@@ -578,6 +666,7 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
         resolvedGender,
         preset,
         speakerMap,
+        rule.langCode,
         catalog,
       );
       assembled = applied.text;
@@ -684,6 +773,10 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
     );
     const styled = convertInlineReportCitationsAndBuildRuns(
       assembled,
+      zh,
+      en,
+      rule,
+      catalog,
       prefixRunText,
       prefixIsBlue,
       rowBodySz,
@@ -694,6 +787,18 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
       rule.periodMode === "outside" && !rule.periodInsideQuoteNotAfterCitation,
     );
     assembled = styled.text;
+    const titleRuns: DocxRun[] | undefined =
+      semantic === "title" && assembled
+        ? [
+            {
+              text: assembled,
+              ...(row.cells[1]?.hasBlue || row.cells[0]?.hasBlue ? { color: "0000FF" } : {}),
+              bold: true,
+              szHalfPt: typo.titleHalfPt,
+              font: typo.fontFamily,
+            },
+          ]
+        : undefined;
 
     previewRows.push({
       rowIndex: i,
@@ -703,7 +808,7 @@ export function runReportToArticle(input: ReportToArticleInput): WorkflowRunResu
       english: en,
       targetBefore: existingTarget,
       targetAfter: assembled,
-      ...(styled.runs ? { targetRuns: styled.runs } : {}),
+      ...(titleRuns ? { targetRuns: titleRuns } : styled.runs ? { targetRuns: styled.runs } : {}),
       matchedScriptLines: span.rows.map((r) => r.line || String(r.rowIndex)),
       note: notes.join(" · "),
       ...(comment ? { comment } : {}),

@@ -3,6 +3,7 @@ import { buildConfigTemplateXlsx } from "../catalog/config-template";
 import { resolveDefaultHandoffPrefix } from "../catalog/handoff-presets";
 import { parseSpeakerPresetsCsv } from "../catalog/host-gender-presets";
 import { BUILTIN_PUNCTUATION_RULES, resolvePunctuationRule } from "../catalog/lang-presets";
+import { buildEnglishCatalogFromHtmlData } from "../catalog/local-en-html-library";
 import {
   getLanguageTypographySpec,
   parseSpecialPointsXlsx,
@@ -192,6 +193,30 @@ export function openSettingsDialog(
         <div id="gemini-test-results" class="field-hint"></div>
       </div>
 
+      <div class="method-card">
+        <div class="method-card-head">
+          <div class="method-card-title">
+            ${icons.folderOpen}
+            <span>本地英文《话在肉身显现》最新稿 HTML 文件夹（解决英文无 Google 单篇稿问题）</span>
+          </div>
+          <span class="settings-status-pill ${store.localEnHtmlDir ? "pill-ok" : "pill-muted"}">
+            ${store.localEnHtmlDir ? (store.enHtmlArticleCount > 0 ? `已索引 ${store.enHtmlArticleCount} 篇` : "已指定路径") : "可选配置"}
+          </span>
+        </div>
+        <div class="field-hint">英文没有云端单篇 Google 文档，选择本地存放《话在肉身显现》卷一～卷七 <code>.html / .htm</code> 汇总稿的文件夹后，中英更新、三语同步中英列及英文摘神话将直接从本地最新 HTML 库精准查摘并自动清除 <code>(s)/(pl)</code> 标记。</div>
+        <div class="url-action-row">
+          <input
+            type="text"
+            id="input-local-en-html-dir"
+            class="text-input mono-input"
+            placeholder="选择或粘贴本地《话在肉身显现》最新稿 HTML 文件夹路径..."
+            value="${esc(store.localEnHtmlDir)}"
+          />
+          <button type="button" id="btn-pick-en-html-dir" class="btn">浏览文件夹</button>
+          <button type="button" id="btn-index-en-html-dir" class="btn btn-primary">测试并索引</button>
+        </div>
+      </div>
+
       <div class="method-card method-card-recommended">
         <div class="method-card-head">
           <div class="method-card-title">
@@ -311,13 +336,37 @@ export function openSettingsDialog(
     `;
 
     const guideTabHtml = `
+      <div class="method-card">
+        <div class="method-card-head">
+          <div class="method-card-title">
+            ${icons.folderOpen}
+            <span>本地英文《话在肉身显现》最新稿 HTML 文件夹（解决英文无 Google 单篇稿问题）</span>
+          </div>
+          <span class="settings-status-pill ${store.localEnHtmlDir ? "pill-ok" : "pill-muted"}">
+            ${store.localEnHtmlDir ? (store.enHtmlArticleCount > 0 ? `已索引 ${store.enHtmlArticleCount} 篇` : "已指定路径") : "可选配置"}
+          </span>
+        </div>
+        <div class="field-hint">英文没有云端单篇 Google 文档，选择本地存放《话在肉身显现》卷一～卷七 <code>.html / .htm</code> 汇总稿的文件夹后，中英更新、三语同步中英列及英文摘神话将直接从本地最新 HTML 库精准查摘并自动清除 <code>(s)/(pl)</code> 标记。</div>
+        <div class="url-action-row">
+          <input
+            type="text"
+            id="input-local-en-html-dir"
+            class="text-input mono-input"
+            placeholder="选择或粘贴本地《话在肉身显现》最新稿 HTML 文件夹路径..."
+            value="${esc(store.localEnHtmlDir)}"
+          />
+          <button type="button" id="btn-pick-en-html-dir" class="btn">浏览文件夹</button>
+          <button type="button" id="btn-index-en-html-dir" class="btn btn-primary">测试并索引</button>
+        </div>
+      </div>
+
       <div class="method-card method-card-recommended">
         <div class="method-card-head">
           <div class="method-card-title">「云端总配置表」模板 3 步使用法</div>
           <button type="button" id="btn-guide-dl-template" class="btn btn-primary btn-compact">${icons.download} 下载标准配置表模板 (.xlsx)</button>
         </div>
         <div class="field-hint" style="line-height:1.65;">
-          1. 点击右上角下载 <code>剧本整理工作台_云端总配置模板.xlsx</code>，上传到你们的 Google 云端硬盘，<strong>右键 → 打开方式 → Google 表格</strong>（在浏览器顶部若看到绿标 <code>.XLSX</code>，点「文件 → 另存为 Google 表格」拿到标准在线链接）。<br/>
+          1. 点击右上角下载 <code>剧本转文章_云端总配置模板.xlsx</code>，上传到你们的 Google 云端硬盘，<strong>右键 → 打开方式 → Google 表格</strong>（在浏览器顶部若看到绿标 <code>.XLSX</code>，点「文件 → 另存为 Google 表格」拿到标准在线链接）。<br/>
           2. 打开第 1 个工作表 <strong><code>1_资料表链接</code></strong>：既可以直接在最上面两行填 <code>《任务表格》</code> 和 <code>《2026报道类剧本筛选列》</code> 链接，也可以在下方对应语种行填各语种的 <code>《XX语整理书籍相关资料》</code> 链接。<br/>
           3. 第 2 个工作表 <strong><code>2_表内列位置定位</code></strong> 与第 3 个工作表 <strong><code>3_标点规则</code></strong> <strong>平时完全不用改</strong>（工作台会自动识别越语 <code>I/L/M/N/O/R/S</code>、英语 <code>F~L/P/Q</code> 等表头列位，也内置了 36 语种标点与官方字体）；只有某语种表格无表头或列位极特殊时才需在 <code>2_表内列位置定位</code> 加一行覆盖。
         </div>
@@ -501,12 +550,62 @@ export function openSettingsDialog(
       const bytes = buildConfigTemplateXlsx(store.cloudConfig ?? undefined);
       triggerDownload(
         bytes,
-        "剧本整理工作台_云端总配置模板.xlsx",
+        "剧本转文章_云端总配置模板.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       );
     };
     dialog.querySelector("#btn-download-config-template")?.addEventListener("click", handleDownloadTemplate);
     dialog.querySelector("#btn-guide-dl-template")?.addEventListener("click", handleDownloadTemplate);
+
+    dialog.querySelector<HTMLButtonElement>("#btn-pick-en-html-dir")?.addEventListener("click", async () => {
+      try {
+        const picked = await hostBridge.pickLocalFolder({
+          title: "选择英文《话在肉身显现》最新稿 HTML 文件夹",
+          defaultDir: store.localEnHtmlDir || undefined,
+        });
+        if (!picked) return;
+        store.localEnHtmlDir = picked;
+        store.enHtmlCatalog = null;
+        store.enHtmlLoadedDir = "";
+        savePrefsToStorage();
+        const inp = dialog.querySelector<HTMLInputElement>("#input-local-en-html-dir");
+        if (inp) inp.value = picked;
+        const payload = await hostBridge.loadLocalEnHtmlLibrary(picked);
+        store.enHtmlCatalog = buildEnglishCatalogFromHtmlData(payload);
+        store.enHtmlLoadedDir = picked;
+        store.enHtmlArticleCount = payload.articles.length;
+        diagLog.info("英文HTML库", `已索引本地《话在肉身显现》最新稿：${payload.fileNames.length} 个文件，共 ${payload.articles.length} 篇`);
+        notifyStateChanged();
+        render(`已成功索引本地英文《话在肉身显现》最新稿：共 ${payload.fileNames.length} 个 HTML 文件、${payload.articles.length} 篇！`);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : String(err));
+      }
+    });
+
+    dialog.querySelector<HTMLButtonElement>("#btn-index-en-html-dir")?.addEventListener("click", async () => {
+      const dirVal = dialog.querySelector<HTMLInputElement>("#input-local-en-html-dir")?.value.trim() ?? "";
+      store.localEnHtmlDir = dirVal;
+      store.enHtmlCatalog = null;
+      store.enHtmlLoadedDir = "";
+      store.enHtmlArticleCount = 0;
+      savePrefsToStorage();
+      if (!dirVal) {
+        notifyStateChanged();
+        render("已清空本地英文 HTML 文件夹路径。");
+        return;
+      }
+      try {
+        const payload = await hostBridge.loadLocalEnHtmlLibrary(dirVal);
+        store.enHtmlCatalog = buildEnglishCatalogFromHtmlData(payload);
+        store.enHtmlLoadedDir = dirVal;
+        store.enHtmlArticleCount = payload.articles.length;
+        diagLog.info("英文HTML库", `已索引本地《话在肉身显现》最新稿：${payload.fileNames.length} 个文件，共 ${payload.articles.length} 篇`);
+        notifyStateChanged();
+        render(`已成功索引本地英文《话在肉身显现》最新稿：共 ${payload.fileNames.length} 个 HTML 文件、${payload.articles.length} 篇！`);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : String(err));
+      }
+    });
 
     dialog.querySelector<HTMLInputElement>("#file-oauth-json")?.addEventListener("change", async (e) => {
       const f = (e.target as HTMLInputElement).files?.[0];
@@ -614,6 +713,15 @@ export function openSettingsDialog(
 
     const persistOpenTabInputsIfPresent = async (): Promise<boolean> => {
       let needSyncLang = false;
+
+      const enHtmlInp = dialog.querySelector<HTMLInputElement>("#input-local-en-html-dir");
+      if (enHtmlInp && enHtmlInp.value.trim() !== store.localEnHtmlDir) {
+        store.localEnHtmlDir = enHtmlInp.value.trim();
+        store.enHtmlCatalog = null;
+        store.enHtmlLoadedDir = "";
+        store.enHtmlArticleCount = 0;
+        savePrefsToStorage();
+      }
 
       const geminiKeyInp = dialog.querySelector<HTMLInputElement>("#input-gemini-keys");
       if (geminiKeyInp && geminiKeyInp.value.trim().length >= 16) {
