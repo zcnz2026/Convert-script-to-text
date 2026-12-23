@@ -89,7 +89,24 @@ if (!gotTheLock) {
               : await dialog.showOpenDialog(opts);
             return res.canceled || !res.filePaths[0] ? "" : res.filePaths[0];
           },
-          openLocalPath: async (targetPath) => {
+          pickAnyFiles: async ({ title, defaultDir, extensions } = {}) => {
+            const exts = Array.isArray(extensions) && extensions.length > 0 ? extensions : ["docx", "xlsx", "csv"];
+            const opts = {
+              title: title || "选择文件",
+              ...(defaultDir ? { defaultPath: defaultDir } : {}),
+              properties: ["openFile", "multiSelections"],
+              filters: [{ name: `支持的文件 (${exts.map((e) => `*.${e}`).join(", ")})`, extensions: exts }],
+            };
+            const res = mainWindow
+              ? await dialog.showOpenDialog(mainWindow, opts)
+              : await dialog.showOpenDialog(opts);
+            return res.canceled ? [] : res.filePaths;
+          },
+          openLocalPath: async (targetPath, { revealInFolder = false } = {}) => {
+            if (revealInFolder) {
+              shell.showItemInFolder(targetPath);
+              return { ok: true };
+            }
             const errMsg = await shell.openPath(targetPath);
             if (errMsg) {
               throw new Error(errMsg);

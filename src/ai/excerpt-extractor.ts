@@ -314,6 +314,62 @@ export function isPlausibleExcerptLength(
   return true;
 }
 
+export function runWithAbortAndHeartbeat<T>(
+  work: () => Promise<T>,
+  opts: {
+    signal?: AbortSignal;
+    waitLabel?: string;
+    onHeartbeat?: (elapsedSec: number, message: string) => void;
+  } = {},
+): Promise<T> {
+  const { signal, waitLabel = "模型响应", onHeartbeat } = opts;
+  if (signal?.aborted) {
+    return Promise.reject(new Error("任务已手动停止"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const t0 = Date.now();
+    const timer = onHeartbeat
+      ? setInterval(() => {
+          if (settled) return;
+          const sec = Math.max(1, Math.round((Date.now() - t0) / 1000));
+          onHeartbeat(sec, `正在等待${waitLabel}，已等 ${sec} 秒（仍在运行中，未卡死）...`);
+        }, 15000)
+      : null;
+
+    const cleanup = () => {
+      if (timer) clearInterval(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("任务已手动停止"));
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    work().then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function precomputeAiExcerptsIntoCatalog(
   quotes: Array<{ zh: string; en: string; citationHint?: string }>,
   catalog: LanguageCatalog | undefined,
@@ -324,9 +380,12 @@ export async function precomputeAiExcerptsIntoCatalog(
     model: string;
     rotation?: KeyRotationStrategy;
     runner?: StructuredGeminiRunner;
+    signal?: AbortSignal;
+    onLog?: (level: "info" | "warn" | "error", msg: string) => void;
     onProgress?: (doneBatches: number, totalBatches: number) => void;
   },
 ): Promise<number> {
+  if (opts.signal?.aborted) throw new Error("任务已手动停止");
   if (!catalog || !opts.enabled || !opts.hasKeys || quotes.length === 0) return 0;
   if (catalog.articleDocsCache.size === 0 && (!catalog.fellowshipDocsCache || catalog.fellowshipDocsCache.size === 0)) {
     return 0;
@@ -535,6 +594,7 @@ export async function precomputeAiExcerptsIntoCatalog(
   let doneBatches = 0;
 
   for (let offset = 0; offset < pending.length; offset += BATCH_SIZE) {
+    if (opts.signal?.aborted) throw new Error("任务已手动停止");
     const chunk = pending.slice(offset, offset + BATCH_SIZE);
     const userPrompt = JSON.stringify(
       chunk.map((it) => ({
@@ -550,17 +610,26 @@ export async function precomputeAiExcerptsIntoCatalog(
     );
 
     try {
-      diagLog.info(
-        "Gemini AI 摘取",
-        `正在调用 ${opts.model} 精准对齐截取 ${chunk.length} 段单篇神的话...`,
+      const callMsg = `正在调用 ${opts.model} 精准对齐截取 ${chunk.length} 段单篇神的话 (${doneBatches + 1}/${totalBatches})...`;
+      diagLog.info("Gemini AI 摘取", callMsg);
+      opts.onLog?.("info", callMsg);
+      const resp = await runWithAbortAndHeartbeat(
+        () =>
+          runner<ExcerptBatchResponse>({
+            model: opts.model,
+            rotation: opts.rotation,
+            systemInstruction,
+            userPrompt,
+            jsonSchema: EXCERPT_BATCH_SCHEMA,
+          }),
+        {
+          signal: opts.signal,
+          waitLabel: `${opts.model} 模型响应`,
+          onHeartbeat: (_sec, hbMsg) => {
+            opts.onLog?.("info", hbMsg);
+          },
+        },
       );
-      const resp = await runner<ExcerptBatchResponse>({
-        model: opts.model,
-        rotation: opts.rotation,
-        systemInstruction,
-        userPrompt,
-        jsonSchema: EXCERPT_BATCH_SCHEMA,
-      });
 
       for (const item of chunk) {
         const aiHit = resp?.items?.find((x) => x.id === item.id);
@@ -659,10 +728,12 @@ export async function precomputeAiExcerptsIntoCatalog(
         verifiedTotal += 1;
       }
     } catch (err) {
-      diagLog.warn(
-        "Gemini AI 摘取",
-        `AI 精准截取请求异常（已安全回退规则截取）：${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (opts.signal?.aborted || (err instanceof Error && err.message === "任务已手动停止")) {
+        throw new Error("任务已手动停止");
+      }
+      const warnMsg = `AI 精准截取请求异常（已安全回退规则截取）：${err instanceof Error ? err.message : String(err)}`;
+      diagLog.warn("Gemini AI 摘取", warnMsg);
+      opts.onLog?.("warn", warnMsg);
     }
     doneBatches += 1;
     opts.onProgress?.(doneBatches, totalBatches);
@@ -793,8 +864,11 @@ export async function repairFlaggedRowsWithAi(
     model: string;
     rotation?: KeyRotationStrategy;
     runner?: StructuredGeminiRunner;
+    signal?: AbortSignal;
+    onLog?: (level: "info" | "warn" | "error", msg: string) => void;
   },
 ): Promise<number> {
+  if (opts.signal?.aborted) throw new Error("任务已手动停止");
   if (!opts.enabled || !opts.hasKeys) return 0;
 
   const flagged = result.rows.filter(
@@ -837,14 +911,26 @@ export async function repairFlaggedRowsWithAi(
   );
 
   try {
-    diagLog.info("AI 自检纠偏", `检测到 ${batch.length} 处引号/边界异常，正在对照英文执行 AI 自动纠偏...`);
-    const resp = await runner<RepairFlaggedResponse>({
-      model: opts.model,
-      rotation: opts.rotation,
-      systemInstruction,
-      userPrompt,
-      jsonSchema: REPAIR_FLAGGED_SCHEMA,
-    });
+    const repairCallMsg = `检测到 ${batch.length} 处引号/边界异常，正在对照英文执行 AI 自动纠偏...`;
+    diagLog.info("AI 自检纠偏", repairCallMsg);
+    opts.onLog?.("info", repairCallMsg);
+    const resp = await runWithAbortAndHeartbeat(
+      () =>
+        runner<RepairFlaggedResponse>({
+          model: opts.model,
+          rotation: opts.rotation,
+          systemInstruction,
+          userPrompt,
+          jsonSchema: REPAIR_FLAGGED_SCHEMA,
+        }),
+      {
+        signal: opts.signal,
+        waitLabel: `${opts.model} 自检纠偏响应`,
+        onHeartbeat: (_sec, hbMsg) => {
+          opts.onLog?.("info", hbMsg);
+        },
+      },
+    );
 
     let repairedCount = 0;
     const countCh = (s: string, ch: string) => [...s].filter((c) => c === ch).length;
@@ -968,10 +1054,12 @@ export async function repairFlaggedRowsWithAi(
     }
     return repairedCount;
   } catch (err) {
-    diagLog.warn(
-      "AI 自检纠偏",
-      `AI 自动纠偏未执行（保留原自检提醒供人工核对）：${err instanceof Error ? err.message : String(err)}`,
-    );
+    if (opts.signal?.aborted || (err instanceof Error && err.message === "任务已手动停止")) {
+      throw new Error("任务已手动停止");
+    }
+    const warnMsg = `AI 自动纠偏未执行（保留原自检提醒供人工核对）：${err instanceof Error ? err.message : String(err)}`;
+    diagLog.warn("AI 自检纠偏", warnMsg);
+    opts.onLog?.("warn", warnMsg);
     return 0;
   }
 }

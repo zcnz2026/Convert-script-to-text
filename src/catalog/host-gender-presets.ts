@@ -126,7 +126,69 @@ export const BUILTIN_SPEAKER_LABEL_PRESETS: SpeakerLabelPreset[] = [
   { langCode: "ru", hostFemale: "Ведущая:", hostMale: "Ведущий:", noteTag: "[Примечание]" },
   { langCode: "uk", hostFemale: "Ведуча:", hostMale: "Ведучий:", noteTag: "[Примітка]" },
   { langCode: "de", hostFemale: "Moderatorin:", hostMale: "Moderator:", noteTag: "[Hinweis]" },
-  { langCode: "th", hostFemale: "พิธีกร:", hostMale: "พิธีกร:", noteTag: "[หมายเหตุ]" },
+  {
+    langCode: "nl",
+    hostFemale: "Presentatrice:",
+    hostMale: "Presentator:",
+    noteTag: "[Opmerking]",
+    narrationTag: "Korte video:",
+    highlightsHeading: "Hoogtepunten",
+    introHeading: "Inleiding",
+    prayerHeading: "Gebed",
+    closingHeading: "Slotwoord",
+  },
+  {
+    langCode: "el",
+    hostFemale: "Παρουσιάστρια:",
+    hostMale: "Παρουσιαστής:",
+    noteTag: "[Σημείωση]",
+    narrationTag: "Σύντομο βίντεο:",
+    highlightsHeading: "Κύρια σημεία",
+    introHeading: "Εισαγωγή",
+    prayerHeading: "Προσευχή",
+    closingHeading: "Επίλογος",
+  },
+  {
+    langCode: "my",
+    hostFemale: "အစီအစဉ်မှူး-",
+    hostMale: "အစီအစဉ်မှူး-",
+    noteTag: "[မှတ်ချက်]",
+    highlightsHeading: "အသားပေးပြသချက်များ",
+    closingHeading: "နိဂုံးချုပ်မှတ်ချက်များ",
+  },
+  {
+    langCode: "hr",
+    hostFemale: "Voditeljica:",
+    hostMale: "Voditelj:",
+    noteTag: "[Napomena]",
+    introHeading: "Uvod",
+    closingHeading: "Završne riječi",
+  },
+  {
+    langCode: "ro",
+    hostFemale: "Prezentatoare:",
+    hostMale: "Prezentator:",
+    noteTag: "[Notă]",
+    introHeading: "Introducere",
+    closingHeading: "Cuvânt de încheiere",
+  },
+  { langCode: "hu", hostFemale: "Műsorvezető:", hostMale: "Műsorvezető:", noteTag: "[Megjegyzés]" },
+  { langCode: "bg", hostFemale: "Водеща:", hostMale: "Водещ:", noteTag: "[Бележка]" },
+  { langCode: "tr", hostFemale: "Sunucu:", hostMale: "Sunucu:", noteTag: "[Not]" },
+  { langCode: "tl", hostFemale: "Host:", hostMale: "Host:", noteTag: "[Paalala]" },
+  { langCode: "sw", hostFemale: "Mtangazaji:", hostMale: "Mtangazaji:", noteTag: "[Kumbuka]" },
+  { langCode: "hmn", hostFemale: "Tus Tswj:", hostMale: "Tus Tswj:", noteTag: "[Lus Cim]" },
+  { langCode: "hy", hostFemale: "Հաղորդավարուհի.", hostMale: "Հաղորդավար.", noteTag: "[Ծանոթագրություն]" },
+  {
+    langCode: "th",
+    hostFemale: "พิธีกร:",
+    hostMale: "พิธีกร:",
+    noteTag: "[หมายเหตุ]",
+    highlightsHeading: "ไฮไลท์สำคัญ",
+    introHeading: "บทนำ",
+    prayerHeading: "คำอธิษฐาน",
+    closingHeading: "คำกล่าวปิดท้าย",
+  },
   { langCode: "lo", hostFemale: "ພິທີກອນ:", hostMale: "ພິທີກອນ:", noteTag: "[ໝາຍເຫດ]" },
   { langCode: "km", hostFemale: "ពិធីការិនី៖", hostMale: "ពិធីករ៖", noteTag: "[ចំណាំ]" },
   { langCode: "id", hostFemale: "Pembawa Acara:", hostMale: "Pembawa Acara:", noteTag: "[Catatan]" },
@@ -139,19 +201,21 @@ const FEMALE_HOST_NAMES = [
 ];
 
 const MALE_HOST_NAMES = [
-  "wu han", "吴涵", "lincoln", "david", "daniel", "michael", "john", "peter", "james", "thomas", "mark",
+  "wu han", "吴涵", "joseph", "约瑟夫", "lincoln", "david", "daniel", "michael", "john", "peter", "james", "thomas", "mark",
 ];
 
 export function inferHostGenderFromText(contextText: string): "female" | "male" {
   const low = (contextText || "").toLowerCase();
-  if (/(^|[\s，,。.!])she\b|her\b|姊妹|女主播|女士/.test(low)) return "female";
-  if (/(^|[\s，,。.!])he\b|his\b|弟兄|男主播|先生/.test(low)) return "male";
-  for (const name of FEMALE_HOST_NAMES) {
-    if (low.includes(name)) return "female";
-  }
+  if (/\bhost\s*\(\s*m(?:ale)?\s*\)/i.test(low)) return "male";
+  if (/\bhost\s*\(\s*f(?:emale)?\s*\)/i.test(low)) return "female";
   for (const name of MALE_HOST_NAMES) {
     if (low.includes(name)) return "male";
   }
+  for (const name of FEMALE_HOST_NAMES) {
+    if (low.includes(name)) return "female";
+  }
+  if (/(^|[\s，,。.!])she\b|her\b|姊妹|女主播|女士/.test(low)) return "female";
+  if (/(^|[\s，,。.!])he\b|his\b|弟兄|男主播|先生/.test(low)) return "male";
   return "female";
 }
 

@@ -728,6 +728,7 @@ describe.runIf(HAS_TU_SAMPLES)("Workflow 2: 三语更新 local reference verific
 
     const result = runTrilingualUpdate({
       mode: "dialogue_and_scripture",
+      updateBible: true,
       langName: "法语",
       rule,
       oldTrilingualDocx: oldDocx,

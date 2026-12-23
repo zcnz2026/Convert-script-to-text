@@ -1392,13 +1392,15 @@ interface QuotePairSpan {
   outerEnd: number;
 }
 
-const QUOTE_PAIRS: Array<[string, string]> = [
-  ["“", "”"],
-  ["«", "»"],
-  ["„", "“"],
-  ["「", "」"],
-  ["『", "』"],
-  ['"', '"'],
+const QUOTE_OPEN_TO_CLOSERS: Array<[string, string[]]> = [
+  ["“", ["”"]],
+  ["«", ["»"]],
+  ["»", ["«"]],
+  ["„", ["”", "“"]],
+  ["「", ["」"]],
+  ["『", ["』"]],
+  ["”", ["”"]],
+  ['"', ['"']],
 ];
 
 function findTopLevelQuotes(text: string): QuotePairSpan[] {
@@ -1407,37 +1409,43 @@ function findTopLevelQuotes(text: string): QuotePairSpan[] {
   const n = text.length;
 
   while (i < n) {
-    let matchedPair: [string, string] | null = null;
-    for (const pair of QUOTE_PAIRS) {
-      if (text[i] === pair[0]) {
-        matchedPair = pair;
+    let matchedSpec: [string, string[]] | null = null;
+    for (const spec of QUOTE_OPEN_TO_CLOSERS) {
+      if (text[i] === spec[0]) {
+        matchedSpec = spec;
         break;
       }
     }
-    if (!matchedPair) {
+    if (!matchedSpec) {
       i += 1;
       continue;
     }
 
-    const [openCh, closeCh] = matchedPair;
+    const [openCh, closers] = matchedSpec;
     const outerStart = i;
     const innerStart = i + openCh.length;
     let j = innerStart;
     let depth = 1;
     let foundEnd = -1;
+    let matchedCloseLen = 1;
+    const symmetric = closers.length === 1 && closers[0] === openCh;
 
     while (j < n) {
-      if (openCh !== closeCh) {
-        if (text[j] === openCh) depth += 1;
-        else if (text[j] === closeCh) {
+      const ch = text[j];
+      if (!symmetric) {
+        if (ch === openCh) {
+          depth += 1;
+        } else if (closers.includes(ch)) {
           depth -= 1;
           if (depth === 0) {
             foundEnd = j;
+            matchedCloseLen = ch.length;
             break;
           }
         }
-      } else if (text[j] === closeCh) {
+      } else if (closers.includes(ch)) {
         foundEnd = j;
+        matchedCloseLen = ch.length;
         break;
       }
       j += 1;
@@ -1448,9 +1456,9 @@ function findTopLevelQuotes(text: string): QuotePairSpan[] {
         outerStart,
         innerStart,
         innerEnd: foundEnd,
-        outerEnd: foundEnd + closeCh.length,
+        outerEnd: foundEnd + matchedCloseLen,
       });
-      i = foundEnd + closeCh.length;
+      i = foundEnd + matchedCloseLen;
     } else {
       i += 1;
     }
@@ -1536,7 +1544,7 @@ function enforceQuoteBoundaryConsistency(text: string, spans: StyleSpan[]): Styl
 }
 
 const LEADING_PREFIX_RE =
-  /^(\s*(?:(?:Question|Answer|Q|A|Pregunta|Respuesta|Pergunta|Resposta|Frage|Antwort|Domanda|Risposta|Вопрос|Ответ|질문|답변|คำถาม|คำตอบ|Câu hỏi|Trả lời|Pertanyaan|Jawaban)\s*\d*\s*[:：.]|(?:[IVXLCDM]+\.|[0-9]{1,3}[.、)）]|\([0-9]{1,3}\)|（[0-9]{1,3}）)\s*))/i;
+  /^(\s*(?:(?:Question|Answer|Q|A|Pregunta|Respuesta|Pergunta|Resposta|Frage|Antwort|Domanda|Risposta|Вопрос|Ответ|질문|답변|คำถาม|คำตอบ|Câu hỏi|Trả lời|Pertanyaan|Jawaban)\s*\d*\s*[:：.]|(?:[IVXLCDM]+\.|[0-9]{1,3}[.、)）]|\([0-9]{1,3}\)|（[0-9]{1,3}）)\s*|\[[^[\]\n]{2,24}\]\s*|【[^】\n]{1,20}】\s*|[\p{L}\p{M}][\p{L}\p{M}\s.'’-]{0,30}(?:[:：]|-(?=\s))))/iu;
 
 const NUMBERED_STANZA_RE = /^\s*\d{1,3}(?:[.、)\s])\s*\S/;
 
@@ -2042,7 +2050,7 @@ export async function syncTableCol3BlueRedBold(opts: {
 
 // ---------------- 6. Multilingual Typography, Citation Sizing & 3-Column Equal-Height Width Balancing ----------------
 
-const POST_QUOTE_PAREN_RE = /[”»"」』]\s*([（(][^()（）\n]{2,180}[)）])/g;
+const POST_QUOTE_PAREN_RE = /[”»"“«」』]\s*([（(][^()（）\n]{2,180}[)）])/g;
 const STANDALONE_CITATION_KEYWORDS_RE =
   /(?:《[^》]+》|摘自|The Word|La Parole|A Palavra|La Palabra|Das Wort|La Parola|Слово|말씀|พระวจนะ|Lời|Firman|\b(?:Gen|Exod|Lev|Num|Deut|Josh|Judg|Ruth|Sam|Kgs|Chr|Ezra|Neh|Esth|Job|Ps|Psa|Prov|Eccl|Song|Isa|Jer|Lam|Ezek|Dan|Hos|Joel|Amos|Obad|Jonah|Mic|Nah|Hab|Zeph|Hag|Zech|Mal|Matt|Mark|Luke|John|Acts|Rom|Cor|Gal|Eph|Phil|Col|Thess|Tim|Titus|Phlm|Heb|Jas|Pet|Jude|Rev)\.?\s*\d+\s*[:：]\s*\d+)/i;
 

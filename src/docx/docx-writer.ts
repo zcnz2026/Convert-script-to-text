@@ -144,7 +144,8 @@ function buildCellXml(
 
 function injectCommentIntoExistingCell(tcXml: string, commentIds: number[]): string {
   if (commentIds.length === 0) return tcXml;
-  const pMatch = /<w:p\b[^>]*>/.exec(tcXml);
+  const normalizedTc = tcXml.replace(/<w:p(\b[^>]*)\/>/, "<w:p$1></w:p>");
+  const pMatch = /<w:p\b[^>]*>/.exec(normalizedTc);
   if (!pMatch) return tcXml;
   const starts = commentIds.map((id) => `<w:commentRangeStart w:id="${id}"/>`).join("");
   const ends = commentIds
@@ -155,17 +156,17 @@ function injectCommentIntoExistingCell(tcXml: string, commentIds: number[]): str
     .join("");
 
   const pOpenEnd = pMatch.index + pMatch[0].length;
-  const pPrMatch = /^<w:pPr\b[\s\S]*?<\/w:pPr>/.exec(tcXml.slice(pOpenEnd));
+  const pPrMatch = /^<w:pPr\b[\s\S]*?<\/w:pPr>/.exec(normalizedTc.slice(pOpenEnd));
   const insertStartPos = pOpenEnd + (pPrMatch ? pPrMatch[0].length : 0);
-  const pClosePos = tcXml.indexOf("</w:p>", insertStartPos);
+  const pClosePos = normalizedTc.indexOf("</w:p>", insertStartPos);
   if (pClosePos < 0) return tcXml;
 
   return (
-    tcXml.slice(0, insertStartPos) +
+    normalizedTc.slice(0, insertStartPos) +
     starts +
-    tcXml.slice(insertStartPos, pClosePos) +
+    normalizedTc.slice(insertStartPos, pClosePos) +
     ends +
-    tcXml.slice(pClosePos)
+    normalizedTc.slice(pClosePos)
   );
 }
 
@@ -197,11 +198,12 @@ function buildCommentEntryXml(
       `</w:comment>`
     );
   }
+  const plainXml = buildRunXml({ text, szHalfPt: 20, font: "宋体" }, false, "宋体");
   return (
     `<w:comment w:id="${id}" w:author="${escapeXmlText(author)}" w:date="${escapeXmlText(dateIso)}" w:initials="SO">` +
     `<w:p>` +
     `${refRun}` +
-    `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:eastAsia="宋体" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${escapeXmlText(text)}</w:t></w:r>` +
+    `${plainXml}` +
     `</w:p>` +
     `</w:comment>`
   );
@@ -704,7 +706,7 @@ export async function buildUpdatedDocx(
   const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
   for (const nc of newComments) {
-    if (!nc.text.trim()) continue;
+    if (!nc.text.trim() && (!nc.runs || nc.runs.length === 0)) continue;
     const cid = nextCommentId;
     nextCommentId += 1;
     const key = `${nc.rowIndex}:${nc.colIndex}`;
@@ -807,6 +809,96 @@ export async function buildUpdatedDocx(
   const enc = new TextEncoder();
   entries.set("word/document.xml", enc.encode(newDocXml));
   ensureCommentsSupportFiles(entries, commentNodes);
+
+  return packZipEntries(entries, true);
+}
+
+export interface StandaloneTrilingualRow {
+  col0: DocxCellStyleSpec;
+  col1: DocxCellStyleSpec;
+  col2: DocxCellStyleSpec;
+  isHeader?: boolean;
+}
+
+/**
+ * Builds a clean standalone 3-column trilingual `.docx` (`中文 | 英文 | 外文`)
+ * used to export the companion God's words trilingual passages manuscript (`_神话段落.docx`).
+ */
+export async function buildStandaloneTrilingualDocx(
+  rows: StandaloneTrilingualRow[],
+  opts: { colWidthsDxa?: [number, number, number] } = {},
+): Promise<Uint8Array> {
+  const widths = opts.colWidthsDxa ?? [4600, 4980, 4980];
+  const totalW = widths[0] + widths[1] + widths[2];
+
+  const trXmlList = rows.map((row) => {
+    const hdrShd = row.isHeader
+      ? `<w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/>`
+      : "";
+    const mkTcPr = (w: number) =>
+      `<w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${hdrShd}<w:tcMar><w:top w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar></w:tcPr>`;
+    return (
+      `<w:tr>` +
+      buildCellXml(row.col0, widths[0], [], mkTcPr(widths[0])) +
+      buildCellXml(row.col1, widths[1], [], mkTcPr(widths[1])) +
+      buildCellXml(row.col2, widths[2], [], mkTcPr(widths[2])) +
+      `</w:tr>`
+    );
+  });
+
+  const documentXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    `<w:body>` +
+    `<w:tbl>` +
+    `<w:tblPr>` +
+    `<w:tblW w:w="${totalW}" w:type="dxa"/>` +
+    `<w:tblBorders>` +
+    `<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `</w:tblBorders>` +
+    `</w:tblPr>` +
+    `<w:tblGrid>` +
+    `<w:gridCol w:w="${widths[0]}"/><w:gridCol w:w="${widths[1]}"/><w:gridCol w:w="${widths[2]}"/>` +
+    `</w:tblGrid>` +
+    `${trXmlList.join("")}` +
+    `</w:tbl>` +
+    `<w:p/>` +
+    `<w:sectPr>` +
+    `<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>` +
+    `<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="720" w:footer="720" w:gutter="0"/>` +
+    `</w:sectPr>` +
+    `</w:body>` +
+    `</w:document>`;
+
+  const contentTypesXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+    `<Default Extension="xml" ContentType="application/xml"/>` +
+    `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
+    `</Types>`;
+
+  const rootRelsXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>` +
+    `</Relationships>`;
+
+  const docRelsXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`;
+
+  const enc = new TextEncoder();
+  const entries = new Map<string, Uint8Array>();
+  entries.set("[Content_Types].xml", enc.encode(contentTypesXml));
+  entries.set("_rels/.rels", enc.encode(rootRelsXml));
+  entries.set("word/_rels/document.xml.rels", enc.encode(docRelsXml));
+  entries.set("word/document.xml", enc.encode(documentXml));
 
   return packZipEntries(entries, true);
 }

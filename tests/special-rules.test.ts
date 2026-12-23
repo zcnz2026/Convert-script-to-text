@@ -874,7 +874,7 @@ describe("★各语种特殊点, 34-language typography & master tables", () => 
     );
     expect(midEllipsisHit.found).toBe(true);
     expect(midEllipsisHit.targetText).toBe(
-      "Đoạn đầu đây là sai lầm. (…) Đối với hôn nhân mà nói, đây là điều ngươi nên hiểu.",
+      "Đoạn đầu đây là sai lầm. … Đối với hôn nhân mà nói, đây là điều ngươi nên hiểu.",
     );
 
     // 9. Self-check & auto-heal engine (cross-run ")..", ".”" -> "”.", "[a]", unbalanced quotes & lowercase quote start)

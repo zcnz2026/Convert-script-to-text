@@ -554,6 +554,16 @@ function cleanQuoteToken(raw: string, fallback: string): string {
   return raw;
 }
 
+export function sanitizeSentencePeriodChar(raw: string | undefined, fallback?: string): string {
+  const t = (raw ?? "").trim();
+  if (/^(?:none|无)$/i.test(t)) return "";
+  if (/^[.。।॥។။։۔]$/.test(t)) return t;
+  const fb = (fallback ?? "").trim();
+  if (fallback === "") return "";
+  if (/^[.。।॥។။։۔]$/.test(fb)) return fb;
+  return ".";
+}
+
 export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>): CloudWorkspaceConfig {
   const sourceCols: SourceScriptColumnConfig = { ...DEFAULT_SOURCE_COL_CONFIG };
   const sharedSheets: SharedSheetsConfig = { ...DEFAULT_SHARED_SHEETS_CONFIG };
@@ -665,18 +675,22 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
   const gRules = findSheet(sheetsByName, CONFIG_TEMPLATE_SHEET_NAMES.rules, ["3_标点规则", "4_各语种剧本标点规则"]);
   if (gRules) {
     const legacyOffset = cellStr(gRules, 0, 0).includes("代码") ? 1 : 0;
-    const hdrRow = (gRules[0] || []).map((c) => c.text.trim());
+    const hdrRow = (gRules[0] || []).map((c) => (c?.text ?? "").trim());
+    const findHdr = (re: RegExp, fb: number) => {
+      const idx = hdrRow.findIndex((h) => re.test(h));
+      return idx >= 0 ? idx : fb;
+    };
     const hasTertiaryCols = hdrRow.some((h) => h.includes("三级引号"));
     const hasPatternCols = hdrRow.some((h) => h.includes("句号+引号"));
-    const cApostrophe = legacyOffset + (hasTertiaryCols ? 8 : 6);
-    const cEllipsis = cApostrophe + 1;
-    const cComma = cEllipsis + 1;
-    const cPeriodMode = cComma + 1;
-    const cPeriodPattern = hasPatternCols ? cPeriodMode + 1 : -1;
-    const cExclamPattern = hasPatternCols ? cPeriodMode + 2 : -1;
-    const cBibleMode = hasPatternCols ? cPeriodMode + 3 : cPeriodMode + 1;
-    const cSingleCite = cBibleMode + 1;
-    const cPeriodChar = cSingleCite + 1;
+    const cApostrophe = findHdr(/撇号/, legacyOffset + (hasTertiaryCols ? 8 : 6));
+    const cEllipsis = findHdr(/省略号/, cApostrophe + 1);
+    const cComma = findHdr(/逗号/, cEllipsis + 1);
+    const cPeriodMode = findHdr(/^句号位置$/, cComma + 1);
+    const cPeriodPattern = hasPatternCols ? findHdr(/句号\+引号/, cPeriodMode + 1) : -1;
+    const cExclamPattern = hasPatternCols ? findHdr(/感叹号/, cPeriodMode + 2) : -1;
+    const cBibleMode = findHdr(/圣经/, hasPatternCols ? cPeriodMode + 3 : cPeriodMode + 1);
+    const cSingleCite = findHdr(/单排|通用摘自/, cBibleMode + 1);
+    const cPeriodChar = findHdr(/句末句号/, cSingleCite + 1);
 
     for (let r = 1; r < gRules.length; r += 1) {
       const langName = cellStr(gRules, r, legacyOffset);
@@ -763,7 +777,7 @@ export function parseCloudConfigSheets(sheetsByName: Map<string, RichSheetGrid>)
         ...(rawExclamPattern ? { exclamQuestionQuotePattern: rawExclamPattern } : {}),
         bibleCitationMode: parseBibleMode(cellStr(gRules, r, cBibleMode), base.bibleCitationMode),
         singleCitationRowOnly: rawSingleCite ? /^(true|1|是|yes)$/i.test(rawSingleCite) : base.singleCitationRowOnly,
-        sentencePeriodChar: /^(none|无)$/i.test(pc) ? "" : pc || base.sentencePeriodChar || ".",
+        sentencePeriodChar: sanitizeSentencePeriodChar(pc, base.sentencePeriodChar),
         ...(preserveInner ? { preserveInnerQuotes: true } : {}),
         ...(noAdjDouble ? { noAdjacentDoubleQuotes: true } : {}),
       });

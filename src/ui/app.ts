@@ -28,15 +28,23 @@ import type { PerLanguageSheetColumnConfig } from "../types/schema-config";
 import { runExtractScriptureDoc, runExtractScriptureYtb } from "../workflows/extract-scripture";
 import { runReportToArticle } from "../workflows/report-to-article";
 import { runScriptToArticle } from "../workflows/script-to-article";
-import { computeStats, exportWorkflowResultToDocx } from "../workflows/shared-helpers";
+import { computeStats, exportGodWordsTrilingualDocx, exportWorkflowResultToDocx } from "../workflows/shared-helpers";
 import { runTrilingualUpdate } from "../workflows/trilingual-update";
 import type { WorkflowRunResult } from "../workflows/types";
+import { renderBatchWorkspace } from "./batch-workspace";
 import { renderHeaderBar } from "./header-bar";
 import { renderPartMergeWorkspace } from "./part-merge-view";
 import { renderPreviewStage } from "./preview-stage";
 import { openSettingsDialog } from "./settings-dialog";
 import { renderSetupPanel } from "./setup-panels";
-import { type LoadedScriptSource, notifyStateChanged, savePrefsToStorage, store, subscribeState } from "./state";
+import {
+  type BatchWorkflowTabId,
+  type LoadedScriptSource,
+  notifyStateChanged,
+  savePrefsToStorage,
+  store,
+  subscribeState,
+} from "./state";
 
 const sheetsClient = new GoogleSheetsClient(() => hostBridge.getValidAccessToken());
 const docsClient = new GoogleDocsClient(() => hostBridge.getValidAccessToken());
@@ -383,10 +391,12 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           <div id="slot-rail"></div>
           <div id="slot-stage"></div>
         </div>
+        <div id="slot-batch" class="batch-full-host" hidden></div>
         <div id="slot-part-merge" class="part-merge-full-host" hidden></div>
       </main>
       <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="dlg-settings-title" closedby="any"></dialog>
       <dialog id="pm-lang-dialog" class="dialog-wide" aria-labelledby="dlg-pm-lang-title" closedby="any"></dialog>
+      <dialog id="job-log-dialog" class="dialog-wide" aria-labelledby="dlg-job-log-title" closedby="any"></dialog>
     </div>
   `;
 
@@ -395,15 +405,21 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
   const workbenchGrid = root.querySelector<HTMLElement>("#workbench-grid")!;
   const slotRail = root.querySelector<HTMLElement>("#slot-rail")!;
   const slotStage = root.querySelector<HTMLElement>("#slot-stage")!;
+  const slotBatch = root.querySelector<HTMLElement>("#slot-batch")!;
   const slotPartMerge = root.querySelector<HTMLElement>("#slot-part-merge")!;
   const settingsDlg = root.querySelector<HTMLDialogElement>("#settings-dialog")!;
   const pmLangDlg = root.querySelector<HTMLDialogElement>("#pm-lang-dialog")!;
+  const jobLogDlg = root.querySelector<HTMLDialogElement>("#job-log-dialog")!;
 
   settingsDlg.addEventListener("close", () => {
     settingsDlg.returnValue = "";
   });
   pmLangDlg.addEventListener("close", () => {
     pmLangDlg.returnValue = "";
+  });
+  jobLogDlg.addEventListener("close", () => {
+    jobLogDlg.returnValue = "";
+    store.activeLogDialogJobId = "";
   });
 
   if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -416,7 +432,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         ev.clientY > rect.bottom
       );
     };
-    for (const targetDlg of [settingsDlg, pmLangDlg]) {
+    for (const targetDlg of [settingsDlg, pmLangDlg, jobLogDlg]) {
       let pressedOutside = false;
       targetDlg.addEventListener("pointerdown", (ev) => {
         if (ev.target === targetDlg) {
@@ -836,6 +852,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           proxyVoiceMode: store.reportProxyMode,
           zhEnDocx: store.reportDocx.doc,
           scriptDoc: store.reportScript.scriptDoc,
+          companionSheets: store.reportScript.sheets,
           speakerPresets: store.speakerPresets,
           catalog,
           specialProfiles: store.specialProfiles,
@@ -1130,10 +1147,28 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
     renderUpdateBanner();
 
     const isPartMergeTab = store.activeTab === "part-merge";
-    workbenchGrid.hidden = isPartMergeTab;
+    const isBatchTab =
+      store.activeTab === "script-to-article" ||
+      store.activeTab === "trilingual-update" ||
+      store.activeTab === "report-to-article" ||
+      store.activeTab === "extract-scripture";
+
+    workbenchGrid.hidden = isPartMergeTab || isBatchTab;
+    slotBatch.hidden = !isBatchTab;
     slotPartMerge.hidden = !isPartMergeTab;
     if (isPartMergeTab) {
       renderPartMergeWorkspace(slotPartMerge, pmLangDlg);
+      return;
+    }
+    if (isBatchTab) {
+      renderBatchWorkspace(slotBatch, jobLogDlg, store.activeTab as BatchWorkflowTabId, {
+        sheetsClient,
+        docsClient,
+        catalogLoader,
+        buildMergedLinksForLang,
+        getMergedColsForLang,
+        fetchGoogleSheetTabs,
+      });
       return;
     }
 
@@ -1302,6 +1337,17 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         );
         diagLog.info("导出Word", `已导出 ${safeTitle}_${suffixLang}_已整理.docx`);
+        if (res.workflowId === "script-to-article" || res.workflowId === "trilingual-update") {
+          const gwBytes = await exportGodWordsTrilingualDocx(res, store.catalogsByLang[res.langName]);
+          if (gwBytes) {
+            downloadBytes(
+              gwBytes,
+              `${safeTitle}_${suffixLang}_神话段落.docx`,
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            );
+            diagLog.info("导出神话段落", `已同步导出 ${safeTitle}_${suffixLang}_神话段落.docx`);
+          }
+        }
       } else if (res.ytbRows) {
         const csvBytes = buildCsvBytes(res.ytbRows);
         downloadBytes(csvBytes, `YTB选段_${res.langName}_已提取.csv`, "text/csv;charset=utf-8");

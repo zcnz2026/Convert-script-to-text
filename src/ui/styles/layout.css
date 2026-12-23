@@ -33,11 +33,13 @@
 }
 
 .workbench-grid[hidden],
-.part-merge-full-host[hidden] {
+.part-merge-full-host[hidden],
+.batch-full-host[hidden] {
   display: none !important;
 }
 
-.part-merge-full-host {
+.part-merge-full-host,
+.batch-full-host {
   flex: 1;
   min-block-size: 0;
   display: flex;
@@ -512,7 +514,7 @@ dialog {
   margin: auto;
   max-inline-size: min(640px, 94dvw);
   inline-size: calc(100% - 1.5rem);
-  overflow: clip;
+  overflow: hidden;
   box-shadow: 0 20px 48px color-mix(in srgb, var(--text-primary) 26%, transparent);
 }
 

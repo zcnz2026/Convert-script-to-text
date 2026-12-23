@@ -4,6 +4,7 @@ import {
   applyLanguageSpecialCleanup,
   collectLanguageSpecialComments,
   getLanguageTypographySpec,
+  resolveSpecialRuleProfile,
 } from "../catalog/special-rules";
 import {
   type DocxCellSemantic,
@@ -22,11 +23,14 @@ import {
   computeStats,
   finalizeAndSelfCheckWorkflowResult,
   formatArticleCitation,
+  getSafePeriodChar,
   isRtlLanguage,
   joinTargetParts,
+  localizeBibleCitationFallback,
   lookupBibleInCatalog,
   lookupGodWordsInCatalog,
-  lookupHymnLineInCatalog,
+  lookupHymnTitleInCatalog,
+  resolveStandalone12DotEllipsis,
 } from "./shared-helpers";
 import type {
   ScriptToArticleInput,
@@ -34,7 +38,7 @@ import type {
   WorkflowRunResult,
 } from "./types";
 
-const NO_SPACE_LANGS = new Set(["ja", "zh", "th", "lo", "km", "my"]);
+const NO_SPACE_LANGS = new Set(["ja", "zh", "km", "my"]);
 
 const LOCAL_GOD_SAYS_PREFIX: Record<string, { almighty: string; god: string; jesus: string }> = {
   en: { almighty: "Almighty God says:", god: "God says:", jesus: "The Lord Jesus says:" },
@@ -64,6 +68,12 @@ const LOCAL_GOD_SAYS_PREFIX: Record<string, { almighty: string; god: string; jes
   },
   ja: { almighty: "全能神は言われた。", god: "神は言われた。", jesus: "主イエスは言われた。" },
   th: { almighty: "พระเจ้าผู้ทรงมหิทธิฤทธิ์ตรัสว่า", god: "พระเจ้าตรัสว่า", jesus: "พระเยซูเจ้าตรัสว่า" },
+  hy: { almighty: "Ամենակարող Աստված ասում է.", god: "Աստված ասում է.", jesus: "Տեր Հիսուսն ասում է." },
+  lo: {
+    almighty: "ພຣະເຈົ້າອົງຊົງລິດທານຸພາບສູງສຸດຊົງກ່າວວ່າ:",
+    god: "ພຣະເຈົ້າຊົງກ່າວວ່າ:",
+    jesus: "ອົງພຣະເຢຊູເຈົ້າຊົງກ່າວວ່າ:",
+  },
 };
 
 function extractEpisodeNumberPrefix(zhTitle: string, enTitle: string): { zhPrefix: string; enPrefix: string } {
@@ -145,6 +155,21 @@ function resolveGodSaysOpeningPrefix(
   return `${speaker} ${openQ}`;
 }
 
+function collectKnownSpeakerPrefixes(
+  catalog: LanguageCatalog | undefined,
+  rule: PunctuationRule,
+): string[] {
+  const localSet = LOCAL_GOD_SAYS_PREFIX[rule.langCode] ?? LOCAL_GOD_SAYS_PREFIX.en;
+  return [
+    catalog?.godSaysText || "",
+    catalog?.commonFixedTerms.get("神说：") || "",
+    catalog?.commonFixedTerms.get("主耶稣说：") || "",
+    localSet.almighty,
+    localSet.god,
+    localSet.jesus,
+  ].filter(Boolean);
+}
+
 function stripLeadingPrefixAndQuotes(text: string, extraPrefixes: string[] = []): string {
   let s = (text || "").trim();
   for (const ep of extraPrefixes) {
@@ -156,7 +181,7 @@ function stripLeadingPrefixAndQuotes(text: string, extraPrefixes: string[] = [])
   }
   s = s
     .replace(
-      /^(?:(?:全能神说|神说|主耶稣说|耶和华说|Almighty God says|God says|The Lord Jesus says|Jehovah says)\s*[:：]\s*|(?:전능하신\s*하나님(?:께서|이)|하나님(?:께서|이)|주\s*예수님(?:께서|이))\s*말씀하셨(?:습니다|다)\.?\s*)/iu,
+      /^(?:(?:全能神说|神说|主耶稣说|耶和华说|Almighty God says|God says|The Lord Jesus says|Jehovah says)\s*[:：]\s*|(?:Ամենակարող\s+Աստված|Աստված|Տեր\s+Հիսուսն?)\s+ասում\s+է\s*[.։:]\s*|(?:전능하신\s*하나님(?:께서|이)|하나님(?:께서|이)|주\s*예수님(?:께서|이))\s*말씀하셨(?:습니다|다)\.?\s*)/iu,
       "",
     )
     .trim();
@@ -515,7 +540,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
     }
 
     if (semantic === "ellipsis") {
-      const targetAfter = "............";
+      const targetAfter = resolveStandalone12DotEllipsis(rule);
       previewRows.push({
         rowIndex: i,
         semantic,
@@ -750,28 +775,43 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
       });
       if (span.rows.length > 0) cursor = nextCursor;
       const scriptLyrics = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
-      const libLyrics = catalog ? lookupHymnLineInCatalog(zh, en, catalog, rule) : null;
-      const catalogHasHymnLyrics = Boolean(catalog?.hymns.some((h) => h.lines.length > 0));
 
-      let finalLyrics = libLyrics?.found ? libLyrics.targetText : scriptLyrics;
-      let status: WorkflowRowPreview["status"] = finalLyrics ? "matched" : "missing";
-      let note = libLyrics?.found ? libLyrics.note : "已采用剧本表格诗歌歌词并规范数字序号";
+      // Determine whether this hymn block is an experience hymn (《跟随羔羊唱新歌》) vs God's words hymn (《话・...》)
+      let followingCiteBlob = "";
+      for (let hk = i + 1; hk < Math.min(templateDocx.rows.length, i + 12); hk += 1) {
+        const hkSem = classifyDocxRow(templateDocx.rows[hk]);
+        if (hkSem === "hymn_lyrics" || hkSem === "ellipsis") continue;
+        if (hkSem === "citation") {
+          followingCiteBlob = `${templateDocx.rows[hk].cells[0]?.text ?? ""} ${templateDocx.rows[hk].cells[1]?.text ?? ""}`;
+        }
+        break;
+      }
+      const isExperienceHymn = /跟随羔羊唱新歌|Follow the Lamb and Sing New Songs/i.test(followingCiteBlob);
+
+      let finalLyrics = "";
+      let status: WorkflowRowPreview["status"] = "missing";
+      let note = "";
       let comment: string | undefined;
 
-      // Fallback for 神话语诗歌 (when script marks lyrics "No need to translate" and user only provides a hymn title directory + single-article docs)
-      if (!finalLyrics && catalog && catalog.articleDocsCache.size > 0) {
+      // Universal Hymn Rule:
+      // 1) 神话诗歌 (God's words hymns): ALWAYS extract from single-article manuscripts (`articleDocsCache`) first!
+      // 2) 经历诗歌 (Experience hymns): NEVER extract from old hymn books — use script translation (`scriptLyrics`) only!
+      if (!isExperienceHymn && catalog && catalog.articleDocsCache.size > 0) {
         const stanzaNumM = /^(\d+)[\s\u3000]+([\s\S]+)$/.exec(zh.trim());
         const enBody = en.trim().replace(/^(?:\d+\s+|Chorus:\s*)/i, "");
         const zhBody = stanzaNumM ? stanzaNumM[2] : zh.trim().replace(/^伴唱[：:]\s*/, "");
-        const godHit = lookupGodWordsInCatalog(zhBody, enBody, catalog, rule, specialProfiles);
+        const godHit = lookupGodWordsInCatalog(
+          zhBody,
+          enBody,
+          catalog,
+          rule,
+          specialProfiles,
+          followingCiteBlob || undefined,
+        );
         if (godHit.found && godHit.targetText) {
           let cleanBody = stripLeadingPrefixAndQuotes(godHit.targetText);
-          const pChar = rule.sentencePeriodChar ?? ".";
-          if (
-            pChar &&
-            /[。.]\s*[”"']?$/.test(zhBody.trim()) &&
-            /\p{L}$/u.test(cleanBody)
-          ) {
+          const pChar = getSafePeriodChar(rule);
+          if (pChar && /[。.]\s*[”"']?$/.test(zhBody.trim()) && /\p{L}$/u.test(cleanBody)) {
             cleanBody += pChar;
           }
           finalLyrics = stanzaNumM ? `${stanzaNumM[1]}  ${cleanBody}` : cleanBody;
@@ -781,24 +821,27 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
         }
       }
 
+      if (!finalLyrics && scriptLyrics) {
+        finalLyrics = scriptLyrics;
+        status = "matched";
+        note = isExperienceHymn
+          ? "经历诗歌：已采用剧本译文（按规范不从旧诗歌本摘取）"
+          : "已采用剧本表格诗歌歌词并规范数字序号";
+      }
+
       if (finalLyrics) {
         finalLyrics = applyArticleTypographyRules(finalLyrics, rule, {
           isHymnLine: true,
           digitMap: catalog?.digitMap,
         });
-      }
-      if (!libLyrics?.found && catalog && catalogHasHymnLyrics && !finalLyrics) {
+      } else {
         status = "missing";
-        note = "剧本与诗歌库均未命中歌词";
-        comment = "诗歌歌词未在云端诗歌库命中，请核对原文及数字序号格式";
-      } else if (!libLyrics?.found && catalog && catalogHasHymnLyrics && scriptLyrics) {
-        status = "warning";
-        note = "诗歌库未命中，暂保留剧本歌词";
-        comment = "诗歌歌词未在云端诗歌库命中，请核对原文及数字序号格式";
-      } else if (!finalLyrics) {
-        status = "missing";
-        note = "剧本未含该段诗歌译文（神话语诗歌可通过云端单篇库自动补摘）";
-        comment = "剧本未提供该段诗歌译文，请核对或连接云端单篇库提取";
+        note = isExperienceHymn
+          ? "经历诗歌：剧本未含该段歌词译文（按规范不从诗歌本摘取）"
+          : "神话语诗歌：待连接云端单篇神话库自动摘取";
+        comment = isExperienceHymn
+          ? "经历诗歌不从旧诗歌本摘取，请核对剧本歌词译文"
+          : "神话语诗歌请连接云端单篇神话库自动摘取";
       }
 
       previewRows.push({
@@ -907,8 +950,31 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
               cursor = nextCursor;
               matchedNarrationCount += 1;
               allLines.push(...span.rows.map((r) => r.line || String(r.rowIndex)));
-              const rawDialogue = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
-              const cleaned = applyLanguageSpecialCleanup(rawDialogue, rule.langCode);
+              const rawDialogue = joinTargetParts(
+                span.rows.map((r) => r.targetLanguage),
+                rule,
+                span.rows.map((r) => r.english),
+              );
+              let cleaned = applyLanguageSpecialCleanup(rawDialogue, rule.langCode);
+
+              // Reference English ending punctuation before an explicit "神说：" / "全能神说：" speaker intro:
+              // If video script narration ended with ':' because there was no spoken "God says:" line,
+              // while the written English/Chinese article ends that sentence with '.' / '。' before "God says:", convert trailing ':' -> '.' (e.g. Vietnamese #39)!
+              const nextUnitAfterNar = units[ui + 1];
+              const nextHasExplicitGodSays = Boolean(
+                nextUnitAfterNar?.kind === "god_words_block" &&
+                  /(?:全能神说|神说|主耶稣说|almighty god says|god says|lord jesus says)/i.test(
+                    `${nextUnitAfterNar.seg.prefixZh || ""} ${nextUnitAfterNar.seg.prefixEn || ""}`,
+                  ),
+              );
+              const srcNarEndsWithPeriod =
+                /\.\s*$/.test((unit.enText || "").trim()) ||
+                (!unit.enText && /。\s*$/.test((unit.zhText || "").trim()));
+              if (nextHasExplicitGodSays && srcNarEndsWithPeriod && /[:：]\s*$/.test(cleaned)) {
+                const pCh = getSafePeriodChar(rule);
+                if (pCh) cleaned = cleaned.replace(/\s*[:：]\s*$/, pCh);
+              }
+
               const segRuns = buildNarrationRunsWithBlueIdioms(
                 cleaned,
                 unit.blueIdiomCount,
@@ -931,13 +997,70 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
             // god_words_block
             const blk = unit.seg;
             const rawCiteCandidate = (blk.citationZh || blk.citationEn || "").trim();
-            const hasInlineCitation = Boolean(rawCiteCandidate);
+            const isInlineBibleBlock = Boolean(
+              rawCiteCandidate &&
+                !/《话|《神|The Word|Follow the Lamb|跟随羔羊/i.test(rawCiteCandidate) &&
+                /\d+\s*[,:：]\s*\d+/.test(rawCiteCandidate),
+            );
+            const isInlineBookTitle = Boolean(
+              !rawCiteCandidate &&
+                !isInlineBibleBlock &&
+                (/^《[^》]+》$/.test((blk.zhText || blk.bodyZh || "").trim()) || blk.prefixZh?.includes("《")),
+            );
+
+            // Handle inline blue book/hymn title (e.g. Ukrainian #65 R6 `《应达到约伯和彼得的见证》：“...”`)
+            // If the preceding aligned script narration already translated the quoted title right at the end of `allRuns`,
+            // simply color that existing quoted title blue without emitting a duplicate `[待单篇库补齐神话]`!
+            if (isInlineBookTitle) {
+              if (allRuns.length > 0) {
+                const lastRun = allRuns[allRuns.length - 1];
+                const tailQuoteM = /(«[^»\n]{3,140}»|„[^“”\n]{3,140}[“”]|“[^”\n]{3,140}”|≪[^≫\n]{3,140}≫)(\s*[:：]?\s*)$/u.exec(
+                  lastRun.text,
+                );
+                if (tailQuoteM && tailQuoteM.index !== undefined) {
+                  const beforeQ = lastRun.text.slice(0, tailQuoteM.index);
+                  const quotedTitle = tailQuoteM[1];
+                  const afterQ = tailQuoteM[2];
+                  allRuns.pop();
+                  if (beforeQ) allRuns.push({ ...lastRun, text: beforeQ });
+                  allRuns.push({ ...lastRun, text: quotedTitle, color: "0000FF" });
+                  if (afterQ) allRuns.push({ ...lastRun, text: afterQ });
+                  continue;
+                }
+              }
+              const artHit = catalog
+                ? findArticleInCatalog(catalog.articles, blk.zhText || "", blk.bodyZh || "", blk.bodyEn || "")
+                : null;
+              const hymHit =
+                !artHit && catalog
+                  ? lookupHymnTitleInCatalog(blk.bodyZh || blk.zhText || "", blk.bodyEn || "", catalog, rule)
+                  : null;
+              const matchedTitle = stripOuterDoubleQuotes(
+                artHit?.targetTitle || (hymHit?.found ? hymHit.targetText : "") || "",
+              ).trim();
+              if (matchedTitle) {
+                const openW = rule.langCode === "ko" ? "≪" : rule.doubleOpen;
+                const closeW = rule.langCode === "ko" ? "≫" : rule.doubleClose;
+                appendSpaceIfNeeded(allRuns, noSpaceLang);
+                allRuns.push({
+                  text: `${openW}${matchedTitle}${closeW}`,
+                  color: "0000FF",
+                  bold: false,
+                  szHalfPt: typo.bodyHalfPt,
+                  font: typo.fontFamily,
+                });
+              }
+              continue;
+            }
+
+            // In Korean, `『...』` is ONLY for God's words with an inline citation; Bible verses & uncited God's words MUST use `“...”`!
+            const useBoxedCitedQuote = Boolean(rawCiteCandidate && !(rule.langCode === "ko" && isInlineBibleBlock));
             const openingPrefix = resolveGodSaysOpeningPrefix(
               blk.prefixZh || "",
               blk.prefixEn || "",
               catalog,
               rule,
-              hasInlineCitation,
+              useBoxedCitedQuote,
             );
             const scriptOverride = findScriptGodWordsOverride(
               blk.bodyZh || "",
@@ -956,20 +1079,44 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
             let needsCloudGod = false;
             let needsCloudCite = false;
 
-            const isInlineBibleBlock = Boolean(
-              rawCiteCandidate &&
-                !/《话|《神|The Word|Follow the Lamb|跟随羔羊/i.test(rawCiteCandidate) &&
-                /\d+\s*[,:：]\s*\d+/.test(rawCiteCandidate),
+            const knownPrefixes = collectKnownSpeakerPrefixes(catalog, rule);
+            const forbidAutoTruncate = Boolean(
+              resolveSpecialRuleProfile(rule.langCode, specialProfiles)?.forbidAutoTruncate,
             );
-
-            if (scriptOverride.hasTranslation) {
+            const preferSingleArticleOverScript =
+              forbidAutoTruncate &&
+              !isInlineBibleBlock &&
+              Boolean(catalog && catalog.articleDocsCache.size > 0);
+            if (scriptOverride.hasTranslation && !preferSingleArticleOverScript) {
               godBodyText = stripLeadingPrefixAndQuotes(
                 applyLanguageSpecialCleanup(scriptOverride.text, rule.langCode, { isGodWords: true }),
+                knownPrefixes,
               );
-              rowHasWarning = true;
-              notes.push("检测到剧本含该段神的话/截取译文，已保留并标注批注");
-              comments.push("剧本存在神话译文（疑涉半句截取或改动），请核对单篇原文及引号边界");
+              if (isInlineBibleBlock) {
+                const bibRes = catalog
+                  ? lookupBibleInCatalog(
+                      `${blk.bodyZh || ""} ${blk.citationZh || ""}`.trim(),
+                      `${blk.bodyEn || ""} ${blk.citationEn || ""}`.trim(),
+                      catalog,
+                      specialProfiles,
+                    )
+                  : null;
+                citeText =
+                  bibRes?.targetCitationRef ||
+                  localizeBibleCitationFallback(blk.citationZh || blk.citationEn || "", rule.langCode);
+                rowHasWarning = true;
+                notes.push("检测到剧本含该段圣经经文（疑涉截取），已自动补充本语种章节出处");
+                comments.push("此处圣经经文存在截取或微调，已补充本语种章节出处，请核对经文截取范围与书卷译名");
+              } else {
+                rowHasWarning = true;
+                notes.push("检测到剧本含该段神的话/截取译文，已保留并标注批注");
+                comments.push("剧本存在神话译文（疑涉半句截取或改动），请核对单篇原文及引号边界");
+              }
             } else if (isInlineBibleBlock) {
+              const fallbackLocalBibRef = localizeBibleCitationFallback(
+                blk.citationZh || blk.citationEn || rawCiteCandidate,
+                rule.langCode,
+              );
               if (catalog) {
                 const bibRes = lookupBibleInCatalog(
                   `${blk.bodyZh || ""} ${blk.citationZh || ""}`.trim(),
@@ -978,14 +1125,14 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                   specialProfiles,
                 );
                 if (bibRes.found && bibRes.targetText) {
-                  godBodyText = stripLeadingPrefixAndQuotes(bibRes.targetText);
-                  citeText = bibRes.targetCitationRef || "";
+                  godBodyText = stripLeadingPrefixAndQuotes(bibRes.targetText, knownPrefixes);
+                  citeText = bibRes.targetCitationRef || fallbackLocalBibRef || blk.citationEn || "";
                   notes.push(bibRes.note);
                   if (bibRes.fromOnlineBible) rowHasWarning = true;
                   if (bibRes.comment) comments.push(bibRes.comment);
                 } else {
                   godBodyText = "[待圣经库补齐经文]";
-                  citeText = `[待核对圣经章节: ${rawCiteCandidate}]`;
+                  citeText = bibRes.targetCitationRef || fallbackLocalBibRef || `[待核对圣经章节: ${rawCiteCandidate}]`;
                   needsCloudGod = true;
                   rowHasWarning = true;
                   notes.push(bibRes.note);
@@ -993,7 +1140,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 }
               } else {
                 godBodyText = "[待圣经库补齐经文]";
-                citeText = `[待替换圣经章节: ${rawCiteCandidate}]`;
+                citeText = fallbackLocalBibRef || `[待替换圣经章节: ${rawCiteCandidate}]`;
                 needsCloudGod = true;
                 rowHasWarning = true;
               }
@@ -1007,14 +1154,18 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 rawCiteCandidate || undefined,
               );
               if (libRes.found) {
-                godBodyText = stripLeadingPrefixAndQuotes(libRes.targetText, [
-                  catalog.godSaysText || "",
-                  catalog.commonFixedTerms.get("神说：") || "",
-                  catalog.commonFixedTerms.get("主耶稣说：") || "",
-                ]);
+                godBodyText = stripLeadingPrefixAndQuotes(libRes.targetText, knownPrefixes);
                 notes.push(libRes.note);
                 if (libRes.isTruncatedOrModified) rowHasWarning = true;
                 if (libRes.comment) comments.push(libRes.comment);
+              } else if (scriptOverride.hasTranslation) {
+                godBodyText = stripLeadingPrefixAndQuotes(
+                  applyLanguageSpecialCleanup(scriptOverride.text, rule.langCode, { isGodWords: true }),
+                  knownPrefixes,
+                );
+                rowHasWarning = true;
+                notes.push("单篇库未命中，暂保留剧本神话译文并标注批注");
+                comments.push("单篇库未命中此段，暂保留剧本译文，请核对单篇原文及引号边界");
               } else {
                 godBodyText = "[待单篇库补齐神话]";
                 needsCloudGod = true;
@@ -1061,9 +1212,16 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
             }
 
             const hasNextUnit = ui < units.length - 1;
+            const nextUnit = units[ui + 1];
+            const isConsecutiveCitedGodWords = Boolean(
+              nextUnit?.kind === "god_words_block" ||
+                (nextUnit?.kind === "narration_group" &&
+                  /^[，,、;\s]*$/.test(nextUnit.zhText) &&
+                  units[ui + 2]?.kind === "god_words_block"),
+            );
             const hasQuoteBody = Boolean(godBodyText);
             const effectiveCloseQuote =
-              !hasInlineCitation && rule.noCitationDoubleClose ? rule.noCitationDoubleClose : rule.doubleClose;
+              !useBoxedCitedQuote && rule.noCitationDoubleClose ? rule.noCitationDoubleClose : rule.doubleClose;
             const closingQuote = hasQuoteBody ? effectiveCloseQuote : "";
             const sourceQuoteIsFullSentence = Boolean(
               /[。！？!?]\s*[”"']?$/.test((blk.bodyZh || "").trim()) ||
@@ -1072,7 +1230,7 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
                 (blk.trailingPunctZh && /[。.]/.test(blk.trailingPunctZh)),
             );
             const hasPeriodTrailing = Boolean(sourceQuoteIsFullSentence || hasNextUnit);
-            const periodChar = rule.sentencePeriodChar ?? ".";
+            const periodChar = getSafePeriodChar(rule);
             const putPeriodInsideQuote =
               rule.periodInsideQuoteNotAfterCitation ||
               (!citeText &&
@@ -1086,12 +1244,21 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
               hasPeriodTrailing &&
               periodChar !== "";
 
+            const escPeriodChar = periodChar ? periodChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+            const trailingPeriodRe = escPeriodChar
+              ? new RegExp(`(?<!\\.)(?:\\.|${escPeriodChar})\\s*$`)
+              : /(?<!\.)\.\s*$/;
+
             if (hasQuoteBody && !godBodyText.startsWith("[待")) {
-              godBodyText = (normalizeBlockInnerQuotes([godBodyText], rule)[0] ?? godBodyText).trim();
+              const innerQuoteRule =
+                rule.langCode === "ko" && !useBoxedCitedQuote
+                  ? { ...rule, doubleOpen: "“", doubleClose: "”", singleOpen: "‘", singleClose: "’", preserveInnerQuotes: false }
+                  : rule;
+              godBodyText = (normalizeBlockInnerQuotes([godBodyText], innerQuoteRule)[0] ?? godBodyText).trim();
               godBodyText = applyLanguageSpecialCleanup(godBodyText, rule.langCode, { isGodWords: true }).trim();
               // Move declarative trailing period outside closing quote when period belongs outside or after citation
-              if (!putPeriodInsideQuote && /(?<!\.)\.$/.test(godBodyText)) {
-                godBodyText = godBodyText.slice(0, -1).trim();
+              if (!putPeriodInsideQuote && trailingPeriodRe.test(godBodyText)) {
+                godBodyText = godBodyText.replace(trailingPeriodRe, "").trim();
               } else if (
                 putPeriodInsideQuote &&
                 periodChar &&
@@ -1102,18 +1269,26 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
               }
             }
 
-            if (citeText && needsPeriodAfter) {
-              citeText = citeText.replace(/\.\s*$/, "").trim();
+            if (citeText) {
+              citeText = citeText.trim();
+              if (needsPeriodAfter) {
+                citeText = citeText.replace(trailingPeriodRe, "").trim();
+              }
             }
 
             let closingRunText = closingQuote;
             let trailingAfterCite = "";
             if (citeText) {
-              if (hasQuoteBody && !noSpaceLang) closingRunText += " ";
+              if (hasQuoteBody && !noSpaceLang && rule.langCode !== "ko") closingRunText += " ";
               if (needsPeriodAfter) trailingAfterCite = periodChar;
-              if (hasNextUnit && !noSpaceLang) trailingAfterCite += " ";
+              // Korean consecutive God's words citations require a body-sized comma `, ` after `)` (e.g. `중에서), 『...』`)
+              if (rule.langCode === "ko" && isConsecutiveCitedGodWords) {
+                trailingAfterCite = ", ";
+              } else if (hasNextUnit && !noSpaceLang) {
+                trailingAfterCite += rule.langCode === "th" ? "  " : " ";
+              }
             } else if (hasQuoteBody) {
-              if (needsPeriodAfter && !/[.!?。！？]$/.test(godBodyText)) {
+              if (needsPeriodAfter && !/[.!?。！？।។။։]$/.test(godBodyText)) {
                 closingRunText += periodChar;
               }
               if (hasNextUnit && !noSpaceLang) closingRunText += " ";
@@ -1203,13 +1378,19 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
           }
           break;
         }
+        const forbidAutoTruncate = Boolean(
+          resolveSpecialRuleProfile(rule.langCode, specialProfiles)?.forbidAutoTruncate,
+        );
         const libRes = lookupGodWordsInCatalog(zh, en, catalog, rule, specialProfiles, nextCiteHint);
         if (libRes.found && !libRes.isTruncatedOrModified) {
           finalTarget = libRes.targetText;
           note = libRes.note;
           if (libRes.comment) comment = libRes.comment;
         } else {
-          finalTarget = scriptTarget || libRes.targetText;
+          finalTarget =
+            forbidAutoTruncate && libRes.found && libRes.targetText
+              ? libRes.targetText
+              : scriptTarget || libRes.targetText;
           status = finalTarget ? "warning" : "missing";
           note = libRes.note;
           comment = libRes.comment;
@@ -1299,7 +1480,11 @@ export function runScriptToArticle(input: ScriptToArticleInput): WorkflowRunResu
       nextAnchor: nextRow ? { zh: nextRow.cells[0]?.text ?? "", en: nextRow.cells[1]?.text ?? "" } : undefined,
     });
     if (span.rows.length > 0) cursor = nextCursor;
-    const targetDialogue = joinTargetParts(span.rows.map((r) => r.targetLanguage), rule);
+    const targetDialogue = joinTargetParts(
+      span.rows.map((r) => r.targetLanguage),
+      rule,
+      span.rows.map((r) => r.english),
+    );
     const hasCitationInCatalog = catalog ? Boolean(findArticleInCatalog(catalog.articles, zh, zh, en)) : false;
 
     const cleanedDialogue = applyLanguageSpecialCleanup(targetDialogue, rule.langCode);

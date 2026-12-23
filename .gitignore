@@ -19,3 +19,6 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local test & feedback attachments (NEVER commit private manuscripts)
+问题/

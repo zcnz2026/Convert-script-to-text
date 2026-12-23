@@ -135,33 +135,202 @@ export function findArticleInCatalog(
   zhCite = "",
   enCite = "",
 ): ArticleCatalogEntry | null {
-  const cleanHint = filterHint.replace(/^[—–\-_\s]*(?:摘自\s*)?/u, "");
-  const rawParts = cleanHint.split(/[・·\n]/).map((p) => p.trim()).filter(Boolean);
+  const rawZhBracket = /《([^》]+)》/.exec(zhCite)?.[1] ?? /《([^》]+)》/.exec(filterHint)?.[1] ?? "";
+  const cleanHint = rawZhBracket
+    ? rawZhBracket.trim()
+    : filterHint
+        .replace(/\((?:The Word|from The Word)[^)]*\)/gi, "")
+        .replace(/[（(][＜<][^＞>]+[＞>][^）)]*[)）]/g, "")
+        .replace(/^[—–\-_\s]*(?:摘自\s*)?/u, "")
+        .trim();
+  const rawParts = cleanHint
+    .replace(/^《|》$/g, "")
+    .split(/[・·\n]/)
+    .map((p) => p.trim())
+    .filter(Boolean);
   const leafZh = rawParts[rawParts.length - 1] || cleanHint;
+  const subAndLeafZh = rawParts.length >= 3 ? rawParts.slice(-2).join("・") : "";
+  const subAndLeafKey = subAndLeafZh ? normMatchKey(subAndLeafZh) : "";
   const leafKey = normMatchKey(leafZh);
   const fullKey = normMatchKey(cleanHint);
-  const enClean = enCite
-    .replace(/^[—–\-\s]*(?:adapted\s+)?from\s+the\s+word,\s*vol\.\s*\d+[.,][^.]*\./i, "")
-    .replace(/^\(the\s+word,\s*vol\.\s*\d+[.,][^.]*\./i, "")
+  const rawEnSource =
+    /\((?:from\s+)?(The\s+Word,\s*Vol\.[^)]+)\)/i.exec(`${enCite} ${filterHint}`)?.[1] || enCite;
+  const enClean = rawEnSource
+    .replace(/^[—–\-\s]*(?:adapted\s+)?(?:from\s+)?the\s+word,\s*vol\.?\s*(?:\d+|[ivx]+)[.,]\s*[^.]*\./i, "")
+    .replace(/^\(the\s+word,\s*vol\.?\s*(?:\d+|[ivx]+)[.,]\s*[^.]*\./i, "")
     .replace(/[).]+$/g, "")
     .trim();
   const enKey = normMatchKey(enClean);
-  const wantVol = extractVolumeNumber(filterHint, zhCite, enCite);
+  const wantVol = extractVolumeNumber(rawZhBracket, filterHint, zhCite, enCite);
+
+  const zhNumToInt = (s: string): number | null => {
+    const t = s.trim();
+    if (/^\d+$/.test(t)) return Number.parseInt(t, 10);
+    const map: Record<string, number> = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    if (t === "十") return 10;
+    if (t.length === 1 && map[t]) return map[t];
+    const mTen = /^([一二三四五六七八九])?十([一二三四五六七八九])?$/.exec(t);
+    if (mTen) return (mTen[1] ? map[mTen[1]] : 1) * 10 + (mTen[2] ? map[mTen[2]] : 0);
+    return null;
+  };
+  const mVol4ShortPart =
+    /^(第[一二三四五六七八九十百\d]+条|附篇[一二三四五六七八九十\d]*)(?:[\s\S]*?[（(]([一二三四五六七八九十\d]+)[)）])?\s*$/.exec(
+      leafZh.trim(),
+    );
+
+  // Detect Vol. 1 distinct sub-collections so "神向全宇的说话・第十篇" NEVER matches "基督起初的发表・第十篇" or "奥秘的揭示"!
+  const detectVol1SubGroup = (...strs: string[]): "universe" | "beginning" | "mysteries" | "seven_thunders" | null => {
+    const blob = strs.join(" ");
+    if (/神向全宇|entire\s+universe|цілого\s+всесвіту|tất\s+cả\s+vũ\s+trụ|ganze\s+universum|univers\s+entier/i.test(blob)) {
+      return "universe";
+    }
+    if (/基督起初|utterances\s+of\s+christ|висловлювання\s+христа|những\s+lời\s+phát\s+biểu|kundgebungen\s+christi|déclarations\s+de\s+christ/i.test(blob)) {
+      return "beginning";
+    }
+    if (/奥秘的揭示|interpretation\s+of\s+the\s+mysteries|таємниць/i.test(blob)) {
+      return "mysteries";
+    }
+    if (/七号发声|seven\s+thunders/i.test(blob)) {
+      return "seven_thunders";
+    }
+    return null;
+  };
+  const wantVol1Sub = detectVol1SubGroup(cleanHint, zhCite, enCite, filterHint);
+
+  const extractLeafZhFromEntry = (a: ArticleCatalogEntry): string => {
+    if ((a.zhTitle || "").trim()) return a.zhTitle.trim();
+    const rawC = /《([^》]+)》/.exec(a.zhBracketCite || a.zhSubtitleCite || "")?.[1] ?? "";
+    if (!rawC) return "";
+    const parts = rawC.split(/[・·\n]/).map((x) => x.trim()).filter(Boolean);
+    return parts[parts.length - 1] ?? "";
+  };
+
+  const conflictsWithVol1Sub = (a: ArticleCatalogEntry): boolean => {
+    if (!wantVol1Sub) return false;
+    const entrySub = detectVol1SubGroup(
+      a.zhBracketCite || "",
+      a.zhSubtitleCite || "",
+      a.zhTitle || "",
+      a.enTitle || "",
+      a.targetCite || "",
+      a.targetBracketCite || "",
+    );
+    return Boolean(entrySub && entrySub !== wantVol1Sub);
+  };
 
   const searchIn = (pool: ArticleCatalogEntry[], isSameVol = false): ArticleCatalogEntry | null => {
+    // Pass A: Exact sub+leaf match (e.g. "基督起初的发表・第五篇" vs "神向全宇的说话・第五篇")
+    if (subAndLeafKey) {
+      for (const a of pool) {
+        if (conflictsWithVol1Sub(a)) continue;
+        const aZh = normMatchKey(a.zhTitle);
+        const aBrk = normMatchKey(a.zhBracketCite);
+        const aSub = normMatchKey(a.zhSubtitleCite);
+        if (
+          aZh === subAndLeafKey ||
+          aZh.endsWith(subAndLeafKey) ||
+          aBrk.endsWith(subAndLeafKey) ||
+          aSub.endsWith(subAndLeafKey)
+        ) {
+          return a;
+        }
+      }
+    }
+    // Pass B: Exact leaf match on zhTitle (or derived leaf from zhBracketCite) or enTitle
     for (const a of pool) {
-      const aZh = normMatchKey(a.zhTitle);
+      if (conflictsWithVol1Sub(a)) continue;
+      const aZh = normMatchKey(extractLeafZhFromEntry(a));
       const aEn = normMatchKey(a.enTitle);
+      if (leafKey && aZh && aZh === leafKey) return a;
+      if (enKey && aEn && aEn === enKey) return a;
+    }
+    const endsWithZhNum = /[一二三四五六七八九十百\d]$/.test(leafKey);
+    // Pass C: Suffix / bracket / startsWith match (guard against numeric prefix collisions like 二十 -> 二十三 or 一 -> 十一)
+    for (const a of pool) {
+      if (conflictsWithVol1Sub(a)) continue;
+      const aZh = normMatchKey(extractLeafZhFromEntry(a));
       const aSub = normMatchKey(a.zhSubtitleCite);
       const aBrk = normMatchKey(a.zhBracketCite);
-      if (leafKey && aZh && (aZh === leafKey || aZh.endsWith(leafKey))) return a;
-      if (isSameVol && leafKey.length >= 3 && aZh && aZh.startsWith(leafKey)) return a;
-      if (enKey && aEn && aEn === enKey) return a;
-      if (fullKey && aSub && aSub.includes(leafKey) && leafKey.length >= 4) return a;
-      if (fullKey && aBrk && aBrk.includes(leafKey) && leafKey.length >= 4) return a;
+      if (
+        leafKey &&
+        leafKey.length >= 3 &&
+        aZh &&
+        aZh.endsWith(leafKey) &&
+        !(endsWithZhNum && /[一二三四五六七八九十百\d]$/.test(aZh.slice(0, aZh.length - leafKey.length)))
+      ) {
+        return a;
+      }
+      if (
+        isSameVol &&
+        leafKey.length >= 3 &&
+        aZh &&
+        aZh.startsWith(leafKey) &&
+        !(endsWithZhNum && /^[一二三四五六七八九十百\d]/.test(aZh.slice(leafKey.length)))
+      ) {
+        return a;
+      }
+      if (fullKey && aBrk && aBrk === fullKey) return a;
+      if (
+        leafKey.length >= 4 &&
+        aBrk &&
+        aBrk.endsWith(leafKey) &&
+        !(endsWithZhNum && /[一二三四五六七八九十百\d]$/.test(aBrk.slice(0, aBrk.length - leafKey.length)))
+      ) {
+        return a;
+      }
+      if (
+        leafKey.length >= 4 &&
+        aSub &&
+        aSub.endsWith(leafKey) &&
+        !(endsWithZhNum && /[一二三四五六七八九十百\d]$/.test(aSub.slice(0, aSub.length - leafKey.length)))
+      ) {
+        return a;
+      }
+    }
+    // Pass C2: Shortened Vol 4 item/appendix title with optional part suffix, e.g. "第九条（三）" / "附篇四（一）"
+    // Also works when `a.zhTitle` is empty ("无") in languages like Vietnamese & Croatian by deriving the leaf from `a.zhBracketCite`!
+    if ((isSameVol || wantVol === 4) && mVol4ShortPart) {
+      const headKey = normMatchKey(mVol4ShortPart[1]);
+      const headEndsNum = /[一二三四五六七八九十百\d]$/.test(headKey);
+      const wantPartRaw = mVol4ShortPart[2] || "";
+      const wantPartNum = wantPartRaw ? zhNumToInt(wantPartRaw) : null;
+      for (const a of pool) {
+        const rawEntryLeaf = extractLeafZhFromEntry(a);
+        const aZh = normMatchKey(rawEntryLeaf);
+        if (!aZh.startsWith(headKey)) continue;
+        if (headEndsNum && /^[一二三四五六七八九十百\d]/.test(aZh.slice(headKey.length))) continue;
+        if (wantPartRaw) {
+          const mEntryPart = /[（(]([一二三四五六七八九十\d]+)[)）]\s*$/.exec(
+            (rawEntryLeaf || a.zhBracketCite || a.zhSubtitleCite || "").replace(/[》）)\s]+$/, (m) =>
+              m.includes("）") || m.includes(")") ? m.replace(/[》\s]+$/g, "") : "",
+            ) || rawEntryLeaf,
+          ) ?? /[（(]([一二三四五六七八九十\d]+)[)）]\s*》?[)）]?\s*$/.exec(
+            (a.zhBracketCite || a.zhSubtitleCite || rawEntryLeaf).trim(),
+          );
+          if (!mEntryPart) continue;
+          const entryPartNum = zhNumToInt(mEntryPart[1]);
+          if (
+            normMatchKey(mEntryPart[1]) === normMatchKey(wantPartRaw) ||
+            (wantPartNum !== null && entryPartNum === wantPartNum)
+          ) {
+            return a;
+          }
+        } else if (!/[（(][一二三四五六七八九十\d]+[)）]\s*》?[)）]?\s*$/.test((rawEntryLeaf || a.zhBracketCite || "").trim())) {
+          return a;
+        }
+      }
+    }
+    // Pass D: Substring inclusion for long unique titles (>= 6 chars, non-numeric tail)
+    if (leafKey.length >= 6 && !endsWithZhNum) {
+      for (const a of pool) {
+        if (conflictsWithVol1Sub(a)) continue;
+        const aZh = normMatchKey(extractLeafZhFromEntry(a));
+        const aBrk = normMatchKey(a.zhBracketCite);
+        if ((aZh && aZh.includes(leafKey)) || (aBrk && aBrk.includes(leafKey))) return a;
+      }
     }
 
-    if (zhCite.includes("……") || zhCite.includes("...")) {
+    if (zhCite.includes("……") || zhCite.includes("...") || filterHint.includes("……")) {
       const [prefix, suffix] = leafZh.split(/……|\.\.\./).map(normMatchKey);
       for (const a of pool) {
         const aZh = normMatchKey(a.zhTitle);
@@ -173,7 +342,13 @@ export function findArticleInCatalog(
 
   if (wantVol !== null) {
     const sameVolPool = articles.filter((a) => {
-      const aVol = extractVolumeNumber(a.zhBracketCite, a.zhSubtitleCite, a.enTitle);
+      const aVol = extractVolumeNumber(
+        a.zhBracketCite,
+        a.zhSubtitleCite,
+        a.targetCite,
+        a.targetBracketCite ?? "",
+        a.enTitle,
+      );
       return aVol === wantVol;
     });
     const exactVolHit = searchIn(sameVolPool, true);
@@ -681,7 +856,7 @@ export function findBibleVerse(
   refHint: string,
   verseRows: ScriptRow[],
 ): { text: string; targetCitationRef: string; truncatedStart: boolean; source?: string } | null {
-  if (entries.length === 0 || verseRows.length === 0) return null;
+  if (!entries || entries.length === 0 || verseRows.length === 0) return null;
 
   const keyRef = normBibleRef(refHint);
   const cv = extractChapVerseNums(refHint);

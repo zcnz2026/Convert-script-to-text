@@ -1,7 +1,17 @@
 import type { PunctuationRule } from "../types/domain";
 
-const ANY_DOUBLE_OPEN_RE = /^[\s]*([«„“""❝「『]+\s*)/u;
-const ANY_DOUBLE_CLOSE_RE = /(\s*[»”“""❞」』]+)([\s.,。，!?！？।។။։]*)$/u;
+const ANY_DOUBLE_OPEN_RE = /^[\s]*([«„“"❝「『])\s*/u;
+const ANY_DOUBLE_CLOSE_RE = /\s*([»”“"❞」』])([\s.,。，!?！？।។။։]*)$/u;
+
+const OUTER_OPEN_TO_CLOSERS: Record<string, string[]> = {
+  "«": ["»"],
+  "„": ["”", "“"],
+  "“": ["”"],
+  '"': ['"'],
+  "❝": ["❞"],
+  "「": ["」"],
+  "『": ["』"],
+};
 const APOSTROPHE_BETWEEN_LETTERS_RE =
   /(?<![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])([\p{L}\p{M}\p{N}])['’ʼ](?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])([\p{L}\p{M}\p{N}])/gu;
 // Elision apostrophe immediately before an opening quote (e.g. French/Italian d'"être..." / l'“...” / qu'« ... »)
@@ -180,11 +190,51 @@ export function normalizeBlockInnerQuotes(
 }
 
 export function stripOuterDoubleQuotes(text: string): string {
-  return text
-    .trim()
-    .replace(/^([«„“""《「『]+\s*)/u, "")
-    .replace(/(\s*[»”“""》」』]+)([.,。，।។။։]?)$/u, "$2")
-    .trim();
+  const s = (text || "").trim();
+  if (!s) return "";
+  const openM = /^([«„“"《「『])\s*/u.exec(s);
+  if (!openM) return s;
+  const closeM = /\s*([»”“"》」』])([.,。，।។။։]?)$/u.exec(s);
+  if (!closeM) {
+    // Do NOT strip a leading quote if there is no closing quote at the end AND a closing quote appears mid-sentence
+    // (e.g. Ukrainian `“Гроші правлять світом” – це філософія сатани...`)
+    const afterOpen = s.slice(openM[0].length);
+    if (/[»”"》」』]/u.test(afterOpen)) {
+      return s;
+    }
+    return afterOpen.trim();
+  }
+  const middle = s.slice(openM[0].length, closeM.index);
+  // Check whether the leading opening quote was actually closed mid-sentence and re-opened later
+  // (e.g. `“A” is true, and “B”` — stripping outer quotes would leave `A” is true, and “B`!)
+  const openCh = openM[1];
+  const closeCh = closeM[1];
+  const MATCHING_CLOSE_FOR_OPEN: Record<string, string[]> = {
+    "«": ["»"],
+    "„": ["”", "“"],
+    "“": ["”"],
+    '"': ['"'],
+    "《": ["》"],
+    "「": ["」"],
+    "『": ["』"],
+  };
+  const validClosers = MATCHING_CLOSE_FOR_OPEN[openCh];
+  if (validClosers && !validClosers.includes(closeCh)) {
+    return s;
+  }
+  if (openCh !== closeCh) {
+    let depth = 1;
+    for (let i = 0; i < middle.length; i += 1) {
+      if (middle[i] === openCh) depth += 1;
+      else if (middle[i] === closeCh) {
+        depth -= 1;
+        if (depth === 0) {
+          return s;
+        }
+      }
+    }
+  }
+  return `${middle}${closeM[2] || ""}`.trim();
 }
 
 function collapseAdjacentOuterQuote(text: string, closeQuote: string, rule: PunctuationRule): string {
@@ -206,6 +256,7 @@ function applyEndingPattern(
   closeQuote: string,
   rule: PunctuationRule,
   isFullSentence: boolean,
+  hasCitation = false,
 ): string {
   const periodChar = rule.sentencePeriodChar ?? ".";
 
@@ -225,7 +276,8 @@ function applyEndingPattern(
     }
   }
 
-  // Check explicit exclamQuestionQuotePattern (N column: e.g. "?“\n!“", "?”\n!”")
+  // Check explicit exclamQuestionQuotePattern (N column: e.g. "?“\n!“", "?”\n!”", "?».\n!».")
+  // Note: When a standalone or inline citation follows (`hasCitation === true`), NEVER append a trailing period after `?` / `!` + closeQuote (e.g. Ukrainian `#65` standalone `шляхом?»`)!
   if ((punct === "?" || punct === "!") && rule.exclamQuestionQuotePattern) {
     const tokens = rule.exclamQuestionQuotePattern
       .split(/[\r\n,，/]+/)
@@ -233,7 +285,8 @@ function applyEndingPattern(
       .filter(Boolean);
     const hit = tokens.find((t) => t.includes(punct));
     if (hit) {
-      return `${core}${hit}`;
+      const cleanHit = hasCitation ? hit.replace(/\.\s*$/, "") : hit;
+      return `${core}${cleanHit}`;
     }
   }
 
@@ -274,9 +327,18 @@ export function formatQuotedBlockLines(
   let strippedLeadingOuter = false;
   const leadingMatch = ANY_DOUBLE_OPEN_RE.exec(stripped[0]);
   if (leadingMatch) {
+    const openCh = leadingMatch[1];
+    const matchingClosers = OUTER_OPEN_TO_CLOSERS[openCh] ?? ["»", "”", '"', "❞", "」", "』"];
     const restLine0 = stripped[0].slice(leadingMatch[0].length);
-    const closedMidLine0 = /[»”"❞」』]/u.test(restLine0.replace(ANY_DOUBLE_CLOSE_RE, ""));
-    if (!closedMidLine0) {
+    const tailCloseOnLine0 = ANY_DOUBLE_CLOSE_RE.exec(restLine0);
+    const bodyWithoutMatchingTail =
+      tailCloseOnLine0 && matchingClosers.includes(tailCloseOnLine0[1])
+        ? restLine0.slice(0, tailCloseOnLine0.index)
+        : restLine0;
+    const closedMidLine0 = [...bodyWithoutMatchingTail].some((ch) => matchingClosers.includes(ch));
+    const singleLineMissingMatchingTail =
+      stripped.length === 1 && !(tailCloseOnLine0 && matchingClosers.includes(tailCloseOnLine0[1]));
+    if (!closedMidLine0 && !singleLineMissingMatchingTail) {
       stripped[0] = restLine0;
       strippedLeadingOuter = true;
     }
@@ -320,7 +382,7 @@ export function formatQuotedBlockLines(
       : effectivePunct;
 
   lines[lastIdx] = collapseAdjacentOuterQuote(
-    applyEndingPattern(last, normalizedPunct, dClose, rule, isFullSentence),
+    applyEndingPattern(last, normalizedPunct, dClose, rule, isFullSentence, hasCitation),
     dClose,
     rule,
   );

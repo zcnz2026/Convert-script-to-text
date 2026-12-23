@@ -50,6 +50,7 @@ export interface WorkflowRowPreview {
   note: string;
   comment?: string;
   commentRuns?: DocxRun[];
+  commentColIndex?: number;
 }
 
 export interface WorkflowRunStats {
@@ -111,6 +112,7 @@ export interface ReportToArticleInput {
   proxyVoiceMode?: ProxyVoiceMode;
   zhEnDocx: RichDocxDocument;
   scriptDoc: ExtendedScriptDocument;
+  companionSheets?: Array<{ name: string; rows: string[][] }>;
   speakerPresets?: SpeakerLabelPreset[];
   catalog?: LanguageCatalog;
   specialProfiles?: LanguageSpecialRuleProfile[];

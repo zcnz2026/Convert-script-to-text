@@ -21,6 +21,27 @@ import type { AppUpdateInfo } from "../platform/bridge";
 import type { KeyRotationStrategy, OAuthSessionInfo } from "../types/config";
 import type { PunctuationRule } from "../types/domain";
 import type { CloudWorkspaceConfig, PerLanguageSheetColumnConfig } from "../types/schema-config";
+import type { RawBatchCandidateFile } from "../workflows/batch-pairing";
+import type { PartInputDoc, PartOutputMode, PartQuoteMode } from "../workflows/part-merge";
+import type {
+  ExtractScriptureMode,
+  ExtractScripturePlacementMode,
+  ReportKind,
+  TrilingualUpdateColumnScope,
+  TrilingualUpdateMode,
+  WorkflowId,
+  WorkflowRowStatus,
+  WorkflowRunResult,
+  WorkflowRunStats,
+} from "../workflows/types";
+
+function getTodayYmd(): string {
+  const now = new Date();
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  return `${yyyy}${mm}${dd}`;
+}
 
 export interface QuickLangOverride {
   articleCatalogUrl?: string;
@@ -36,23 +57,53 @@ export interface QuickLangOverride {
   hymnSheetUrl?: string;
   cols?: Partial<PerLanguageSheetColumnConfig>;
 }
-import type { PartInputDoc, PartOutputMode, PartQuoteMode } from "../workflows/part-merge";
-import type {
-  ExtractScriptureMode,
-  ReportKind,
-  TrilingualUpdateColumnScope,
-  TrilingualUpdateMode,
-  WorkflowId,
-  WorkflowRowStatus,
-  WorkflowRunResult,
-} from "../workflows/types";
 
-function getTodayYmd(): string {
-  const now = new Date();
-  const yyyy = String(now.getFullYear());
-  const mm = String(now.getMonth() + 1).padStart(2, "0");
-  const dd = String(now.getDate()).padStart(2, "0");
-  return `${yyyy}${mm}${dd}`;
+export type BatchWorkflowTabId =
+  | "script-to-article"
+  | "trilingual-update"
+  | "report-to-article"
+  | "extract-scripture";
+
+export type BatchJobStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "stopped"
+  | "done"
+  | "failed";
+
+export interface BatchJobLogEntry {
+  ts: string;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+export interface BatchQueueJob {
+  id: string;
+  tabId: BatchWorkflowTabId;
+  selected: boolean;
+  title: string;
+  langName: string;
+  primaryDir: string;
+  baseDocxFile?: RawBatchCandidateFile;
+  oldDocxFile?: RawBatchCandidateFile;
+  scriptFile?: RawBatchCandidateFile;
+  onlineScriptUrl?: string;
+  selectedSheetName?: string;
+  status: BatchJobStatus;
+  queuePosition?: number;
+  stageCurrent: number;
+  stageTotal: number;
+  stageLabel: string;
+  startedAtMs?: number;
+  elapsedMs: number;
+  errorMsg?: string;
+  stats?: WorkflowRunStats;
+  savedOutputPath?: string;
+  savedDiffPath?: string;
+  savedGodWordsPath?: string;
+  logs: BatchJobLogEntry[];
+  abortController?: AbortController;
 }
 
 export interface LoadedScriptSource {
@@ -94,9 +145,10 @@ export interface AppState {
   s2aTemplateDocx: LoadedDocxSource | null;
   s2aDropEnglishColumn: boolean;
 
-  // Tab 2: 多语/三语更新 (4 column scopes × 2 content modes)
+  // Tab 2: 多语/三语更新
   tuColumnScope: TrilingualUpdateColumnScope;
   tuMode: TrilingualUpdateMode;
+  tuUpdateBible: boolean;
   tuOldDocx: LoadedDocxSource | null;
   tuBaseDocx: LoadedDocxSource | null;
   tuScriptUrl: string;
@@ -108,15 +160,28 @@ export interface AppState {
   reportProxyMode: ProxyVoiceMode;
   reportScriptUrl: string;
   reportScript: LoadedScriptSource | null;
-  reportDocx: LoadedDocxSource | null;
+  reportDocx: LoadedScriptSource extends never ? never : LoadedDocxSource | null;
 
   // Tab 4: 摘神话摘圣经章节
   esMode: ExtractScriptureMode;
+  esPlacementMode: ExtractScripturePlacementMode;
   esDocx: LoadedDocxSource | null;
   esYtbUrl: string;
   esYtbFileName: string;
   esYtbSheets: ParsedSheetTab[];
   esYtbSelectedSheet: string;
+
+  // Local English HTML Compilation Library (《话在肉身显现》最新稿)
+  localEnHtmlDir: string;
+  enHtmlCatalog: LanguageCatalog | null;
+  enHtmlLoadedDir: string;
+  enHtmlArticleCount: number;
+
+  // Batch queue state for Tabs 1-4
+  batchConcurrency: number;
+  batchOutputDirs: Partial<Record<BatchWorkflowTabId, string>>;
+  batchJobsByTab: Record<BatchWorkflowTabId, BatchQueueJob[]>;
+  activeLogDialogJobId: string;
 
   // Tab 5: 分part稿整理/合并 & 批量拆part
   pmSubTab: "merge" | "split";
@@ -169,6 +234,11 @@ function loadSavedPrefs(): Partial<{
   targetLanguage: string;
   lastForeignLanguage: string;
   tuColumnScope: TrilingualUpdateColumnScope;
+  tuUpdateBible: boolean;
+  esPlacementMode: ExtractScripturePlacementMode;
+  localEnHtmlDir: string;
+  batchConcurrency: number;
+  batchOutputDirs: Partial<Record<BatchWorkflowTabId, string>>;
   geminiEnabled: boolean;
   geminiModel: string;
   geminiRotation: KeyRotationStrategy;
@@ -254,6 +324,7 @@ export const store: AppState = {
       ? "target_only"
       : (saved.tuColumnScope || "zh_en_target"),
   tuMode: "scripture_only",
+  tuUpdateBible: saved.tuUpdateBible ?? false,
   tuOldDocx: null,
   tuBaseDocx: null,
   tuScriptUrl: "",
@@ -267,11 +338,27 @@ export const store: AppState = {
   reportDocx: null,
 
   esMode: "fellowship_doc",
+  esPlacementMode: saved.esPlacementMode || "column3",
   esDocx: null,
   esYtbUrl: "",
   esYtbFileName: "",
   esYtbSheets: [],
   esYtbSelectedSheet: "",
+
+  localEnHtmlDir: saved.localEnHtmlDir || "",
+  enHtmlCatalog: null,
+  enHtmlLoadedDir: "",
+  enHtmlArticleCount: 0,
+
+  batchConcurrency: saved.batchConcurrency && saved.batchConcurrency >= 1 ? saved.batchConcurrency : 2,
+  batchOutputDirs: saved.batchOutputDirs ?? {},
+  batchJobsByTab: {
+    "script-to-article": [],
+    "trilingual-update": [],
+    "report-to-article": [],
+    "extract-scripture": [],
+  },
+  activeLogDialogJobId: "",
 
   pmSubTab: saved.pmSubTab === "split" ? "split" : "merge",
   pmFiles: [],
@@ -326,6 +413,11 @@ export function savePrefsToStorage(): void {
         targetLanguage: store.targetLanguage,
         lastForeignLanguage: store.lastForeignLanguage,
         tuColumnScope: store.tuColumnScope,
+        tuUpdateBible: store.tuUpdateBible,
+        esPlacementMode: store.esPlacementMode,
+        localEnHtmlDir: store.localEnHtmlDir,
+        batchConcurrency: store.batchConcurrency,
+        batchOutputDirs: store.batchOutputDirs,
         geminiEnabled: store.geminiEnabled,
         geminiModel: store.geminiModel,
         geminiRotation: store.geminiRotation,

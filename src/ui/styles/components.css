@@ -1992,3 +1992,375 @@ h2.pm-section-legend {
   padding-block-start: 0.5rem;
   border-block-start: 1px solid var(--border-subtle);
 }
+
+/* Unified Multi-Threaded Batch Queue Workbench (Tabs 1-4) */
+.batch-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
+
+.batch-config-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.75rem 0.95rem;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  flex-shrink: 0;
+}
+
+.batch-config-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.9rem;
+}
+
+.batch-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+
+.batch-inline-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.batch-drop-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding: 0.72rem 1rem;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface);
+  transition: border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
+  flex-shrink: 0;
+}
+
+.batch-drop-bar.is-dragover {
+  border-color: var(--accent);
+  background-color: var(--accent-tint);
+}
+
+.batch-drop-info {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-inline-size: 0;
+}
+
+.batch-drop-title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.batch-drop-sub {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.batch-queue-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-block-size: 260px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.batch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.85rem;
+  padding: 0.58rem 0.9rem;
+  background-color: var(--bg-subtle);
+  border-block-end: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.batch-toolbar-left,
+.batch-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.batch-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.16rem 0.52rem;
+  border-radius: 99px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.batch-table-wrapper {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: auto;
+  container-type: inline-size;
+}
+
+.batch-queue-table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--text-base);
+}
+
+.batch-queue-table caption {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.batch-queue-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 3;
+}
+
+.batch-queue-table thead th {
+  background-color: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: start;
+  padding: 0.52rem 0.7rem;
+  border-block-end: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.batch-queue-table tbody th,
+.batch-queue-table tbody td {
+  padding: 0.58rem 0.7rem;
+  border-block-end: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  text-align: start;
+  background-color: var(--bg-surface);
+}
+
+.batch-queue-table tbody tr:hover th,
+.batch-queue-table tbody tr:hover td {
+  background-color: color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-surface));
+}
+
+.batch-queue-table tbody tr.is-selected th,
+.batch-queue-table tbody tr.is-selected td {
+  background-color: var(--accent-tint);
+}
+
+.batch-job-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  max-inline-size: 46ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-slot-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.32rem;
+  margin-block-start: 0.28rem;
+}
+
+.batch-slot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-inline-size: 34ch;
+  padding: 0.1rem 0.42rem;
+  border-radius: 5px;
+  font-size: 0.75rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.batch-slot-pill.is-missing {
+  background-color: var(--status-warn-bg);
+  border-color: var(--status-warn-fg);
+  color: var(--status-warn-fg);
+}
+
+.batch-slot-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-slot-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0 0.18rem;
+  cursor: pointer;
+  text-decoration: underline;
+  flex-shrink: 0;
+}
+
+.batch-output-hint {
+  margin-block-start: 0.24rem;
+  font-size: 0.75rem;
+  color: var(--status-ok-fg);
+  font-family: var(--font-mono);
+  max-inline-size: 54ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-status-cell {
+  min-inline-size: 210px;
+}
+
+.batch-status-line {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-mini-track {
+  margin-block-start: 0.28rem;
+  inline-size: 100%;
+  max-inline-size: 220px;
+  block-size: 6px;
+  border-radius: 99px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.batch-mini-fill {
+  block-size: 100%;
+  background-color: var(--accent);
+  transition: inline-size 200ms var(--ease-out);
+}
+
+.batch-sub-detail {
+  margin-block-start: 0.2rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  max-inline-size: 32ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-actions-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.btn-danger {
+  border-color: var(--status-err-fg);
+  color: var(--status-err-fg);
+  background-color: var(--status-err-bg);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--status-err-fg) 18%, var(--status-err-bg));
+}
+
+.btn-xs {
+  padding: 0.26rem 0.52rem;
+  font-size: 0.76rem;
+  gap: 0.28rem;
+}
+
+/* Per-Job Log Modal Dialog */
+.job-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.job-log-viewport {
+  margin: 0;
+  padding: 0.75rem 0.85rem;
+  min-block-size: 280px;
+  max-block-size: 54dvh;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.job-log-line-warn {
+  color: var(--status-warn-fg);
+}
+
+.job-log-line-error {
+  color: var(--status-err-fg);
+  font-weight: 600;
+}
+
+@container (width < 680px) {
+  .batch-queue-table,
+  .batch-queue-table thead,
+  .batch-queue-table tbody,
+  .batch-queue-table tr,
+  .batch-queue-table th,
+  .batch-queue-table td {
+    display: block;
+  }
+  .batch-queue-table thead {
+    display: none;
+  }
+  .batch-queue-table tbody tr {
+    margin: 0.6rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .batch-queue-table tbody td[data-label]::before {
+    content: attr(data-label) "：";
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-inline-end: 0.35rem;
+  }
+}

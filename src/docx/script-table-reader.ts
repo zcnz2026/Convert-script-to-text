@@ -120,6 +120,7 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
   compoundCol: number;
   breakCol: number;
   extraNotesCol: number;
+  subtitleRemarkCol: number;
 } {
   let headerRowIdx = 0;
   for (let r = 0; r < Math.min(8, grid.length); r += 1) {
@@ -127,7 +128,7 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
     const joined = row.map((c) => c.trim().toLowerCase()).join(" ");
     if (
       (joined.includes("chinese") || joined.includes("中文")) &&
-      (joined.includes("english") || joined.includes("英文") || joined.includes("target"))
+      (joined.includes("english") || joined.includes("英文") || joined.includes("target") || joined.includes("最终") || joined.includes("定稿"))
     ) {
       headerRowIdx = r;
       break;
@@ -135,56 +136,98 @@ export function detectHeaderAndColumnMap(grid: string[][]): {
   }
 
   const hdr = (grid[headerRowIdx] || []).map((c) => c.trim().toLowerCase());
+  const sampleRows = grid.slice(headerRowIdx + 1, Math.min(grid.length, headerRowIdx + 20));
   const findCol = (patterns: RegExp[], fallback: number, rejectPat?: RegExp): number => {
     for (const pat of patterns) {
-      const idx = hdr.findIndex((h) => pat.test(h) && (!rejectPat || !rejectPat.test(h)));
-      if (idx >= 0) return idx;
+      const matches: number[] = [];
+      hdr.forEach((h, idx) => {
+        if (pat.test(h) && (!rejectPat || !rejectPat.test(h))) matches.push(idx);
+      });
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) {
+        // Disambiguate duplicate headers (e.g. two columns named "韩文最终 20261218" where the 2nd is Chinese back-translation)
+        const wantsKorean = matches.some((idx) => /韩|朝鲜|korean/i.test(hdr[idx] || ""));
+        if (wantsKorean) {
+          const hangulIdx = matches.find((idx) =>
+            sampleRows.some((r) => /[\uAC00-\uD7AF]/.test(r[idx] || "")),
+          );
+          if (hangulIdx !== undefined) return hangulIdx;
+        }
+        const nonPureHanziIdx = matches.find((idx) =>
+          sampleRows.some((r) => {
+            const v = (r[idx] || "").trim();
+            return v.length > 0 && !/^[\u4E00-\u9FFF\u3000-\u303F\uFF00-\uFFEF0-9\s.,!?;:'"“”‘’()（）—\-]+$/.test(v);
+          }),
+        );
+        return nonPureHanziIdx !== undefined ? nonPureHanziIdx : matches[0];
+      }
     }
     return fallback;
   };
 
   const filterCategoryCol = findCol([/筛选|^filter$/i], 10);
   const needExtractFallback = filterCategoryCol === 11 ? -1 : 11;
-  const NOT_OLD_DRAFT_RE = /改前|修改前|初稿|原稿|old|before|旧/i;
-  const NON_TARGET_META_RE = /^(?:note|说明|备注|送翻备注|给录制|筛选|筛选列|filter|需要摘|复合声|断行|#)$/i;
-  const rawTargetFallback = 6 < hdr.length && !NON_TARGET_META_RE.test(hdr[6] || "") ? 6 : -1;
+  const NOT_OLD_DRAFT_RE =
+    /改前|修改前|初稿|原稿|未通读|整理中|过程|拼音|音标|罗马音|pinyin|roman|回译|断行|底稿|原声音频|音频字幕|old|before|旧/i;
+  const NON_TARGET_META_RE =
+    /^(?:note|notes|说明|备注|备注问题|送翻备注|给录制|给录制人员备注|字幕备注|筛选|筛选列|filter|需要摘|复合声|附和声|断行|#)$/i;
+
+  const chineseCol = findCol([/^chinese$/i, /^中文/], 4, NOT_OLD_DRAFT_RE);
+  const englishCol = findCol([/^english/i, /^英文/], 5, NOT_OLD_DRAFT_RE);
+
+  let rawTargetFallback = -1;
+  for (const candIdx of [6, 7]) {
+    if (
+      candIdx < hdr.length &&
+      candIdx !== chineseCol &&
+      candIdx !== englishCol &&
+      hdr[candIdx] &&
+      !NON_TARGET_META_RE.test(hdr[candIdx] || "") &&
+      !NOT_OLD_DRAFT_RE.test(hdr[candIdx] || "")
+    ) {
+      rawTargetFallback = candIdx;
+      break;
+    }
+  }
 
   const columnMap: ScriptColumnMap = {
     line: findCol([/^line$/i, /^行/], 0),
     inTime: findCol([/in\s*time/i, /入点/], 1),
     outTime: findCol([/out\s*time/i, /出点/], 2),
     character: findCol([/character/i, /角色|人物|说话人/], 3),
-    chinese: findCol([/^chinese$/i, /^中文/], 4, NOT_OLD_DRAFT_RE),
-    english: findCol([/^english/i, /^英文/], 5, NOT_OLD_DRAFT_RE),
+    chinese: chineseCol,
+    english: englishCol,
     targetLanguage: findCol(
       [
         /target\s*language/i,
-        /最终稿|定稿|译文定稿/,
+        /通读定稿|译文定稿|最终稿|定稿|final\s*version|(?:最终|final)/i,
         /外文|译文|目标语/,
-        /^(?:法语|西语|西班牙语|葡语|葡萄牙语|德语|俄语|韩语|日语|越语|越南语|印尼语|泰语|意语|意大利语|阿语|阿拉伯语|波兰语|乌语|乌克兰语|菲语|菲律宾语|荷语|荷兰语|罗语|罗马尼亚语|保语|保加利亚语|希语|希腊语|土语|土耳其语|缅语|缅甸语|柬语|高棉语|老挝语|尼泊尔语|印地语)/,
-        /^(?:french|spanish|portuguese|german|russian|korean|japanese|vietnamese|indonesian|thai|italian|arabic|polish|ukrainian|tagalog|filipino|dutch|romanian|bulgarian|greek|turkish|burmese|khmer|lao|nepali|hindi)$/i,
+        /^(?:法语|法文|西语|美西语|拉美西语|西班牙语|葡语|葡萄牙语|德语|德文|俄语|俄文|韩语|韩文|朝鲜语|日语|日文|越语|越南语|印尼语|泰语|泰文|意语|意大利语|阿语|阿拉伯语|波兰语|波语|乌语|乌克兰语|菲语|菲律宾语|荷语|荷兰语|罗语|罗马尼亚语|保语|保加利亚语|希语|腊语|希腊语|土语|土耳其语|缅语|缅甸语|柬语|高棉语|老挝语|尼泊尔语|印地语|克语|克罗语|克罗地亚|亚美尼亚|亚语|格鲁吉亚|塞语|塞尔维亚|斯洛伐克|马扎尔|匈牙利|蒙语|蒙文|苗语|斯瓦希里|希伯来)/,
+        /^(?:french|spanish|portuguese|german|russian|korean|japanese|vietnamese|indonesian|thai|italian|arabic|polish|ukrainian|tagalog|filipino|dutch|romanian|bulgarian|greek|turkish|burmese|khmer|lao|nepali|hindi|croatian|armenian|georgian|serbian|slovak|hungarian|mongolian|hmong|swahili|hebrew)$/i,
       ],
       rawTargetFallback,
       NOT_OLD_DRAFT_RE,
     ),
-    note: findCol([/^note$/i, /^说明$/], -1),
+    note: findCol([/^notes?$/i, /^说明$/], -1),
     remark: findCol([/^备注$/], 8),
     sendRemark: findCol([/送翻备注|给录制/], -1),
     filterCategory: filterCategoryCol,
     needExtract: findCol([/需要摘/], needExtractFallback),
   };
 
-  const compoundCol = findCol([/复合声/], -1);
+  const compoundCol = findCol([/复合声|附和声/], -1);
   const breakCol = findCol([/断行|#/], -1);
-  const extraNotesCol = findCol([/^note$/i, /细节|规则/], -1);
+  const extraNotesCol = findCol([/^notes?$/i, /细节|规则/], -1);
+  const subtitleRemarkCol = findCol([/字幕备注/], -1);
 
-  return { headerRowIdx, columnMap, compoundCol, breakCol, extraNotesCol };
+  return { headerRowIdx, columnMap, compoundCol, breakCol, extraNotesCol, subtitleRemarkCol };
 }
 
 export interface ExtendedScriptRow extends ScriptRow {
   compoundFlag?: string;
   breakMarker?: string;
   extraNote?: string;
+  subtitleRemark?: string;
 }
 
 export interface ExtendedScriptDocument extends ScriptSheetDocument {
@@ -199,7 +242,7 @@ export function gridToScriptDocument(
   sheetNames?: string[],
   selectedSheetName?: string,
 ): ExtendedScriptDocument {
-  const { headerRowIdx, columnMap, compoundCol, breakCol, extraNotesCol } =
+  const { headerRowIdx, columnMap, compoundCol, breakCol, extraNotesCol, subtitleRemarkCol } =
     detectHeaderAndColumnMap(grid);
 
   const cell = (row: string[], idx: number) => (idx >= 0 ? (row[idx] ?? "").trim() : "");
@@ -226,6 +269,7 @@ export function gridToScriptDocument(
       compoundFlag: compoundCol >= 0 ? cell(raw, compoundCol) : "",
       breakMarker: breakCol >= 0 ? cell(raw, breakCol) : "",
       extraNote: extraNotesCol >= 0 ? cell(raw, extraNotesCol) : "",
+      subtitleRemark: subtitleRemarkCol >= 0 ? cell(raw, subtitleRemarkCol) : "",
     });
   }
 

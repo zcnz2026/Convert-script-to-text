@@ -217,6 +217,470 @@ function isMergedOutputFileName(fileName) {
   return false;
 }
 
+function getCacheEnHtmlDir() {
+  return path.join(getUserDataDir(), ".local-cache", "en-html");
+}
+
+const ZH_NUM_TO_ARABIC_SRV = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+const ARABIC_TO_ZH_VOL_SRV = { 1: "卷一", 2: "卷二", 3: "卷三", 4: "卷四", 5: "卷五", 6: "卷六", 7: "卷七", 8: "卷八", 9: "卷九", 10: "卷十" };
+const VOL_DEFAULT_META_SRV = {
+  1: { zhVolTitle: "神的显现与作工", enVolTitle: "The Appearance and Work of God" },
+  2: { zhVolTitle: "关于认识神", enVolTitle: "On Knowing God" },
+  3: { zhVolTitle: "末世基督座谈纪要", enVolTitle: "The Discourses of Christ of the Last Days" },
+  4: { zhVolTitle: "揭示敌基督", enVolTitle: "Exposing Antichrists" },
+  5: { zhVolTitle: "带领工人的职责", enVolTitle: "The Responsibilities of Leaders and Workers" },
+  6: { zhVolTitle: "关于追求真理", enVolTitle: "On the Pursuit of the Truth" },
+  7: { zhVolTitle: "关于追求真理", enVolTitle: "On the Pursuit of the Truth" },
+};
+
+function stripEnPluralSrv(text) {
+  if (!text) return text;
+  return text
+    .replace(/\b(you|your|yours|yourself|yourselves)[ \t]*[（(]\s*(?:s|pl)\.?\s*[)）]/gi, "$1")
+    .replace(/([A-Za-z])[（(]\s*pl\.?\s*[)）]/gi, "$1")
+    .replace(/\b([Yy]ou|[Yy]our|[Yy]ours)(?:[（(]\s*(?:s|pl)\.?\s*[)）])+/g, "$1")
+    .replace(/[（(]\s*s\s*[)）]\s*[（(]\s*pl\s*[)）]/gi, "");
+}
+
+function decodeWordHtmlBufSrv(buf) {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(buf.subarray(3));
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(buf.subarray(2));
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(buf.subarray(2));
+  }
+  const headProbe = buf.subarray(0, Math.min(4096, buf.length)).toString("latin1");
+  if (/charset\s*=\s*["']?(?:gb2312|gbk|gb18030)/i.test(headProbe)) {
+    return new TextDecoder("gb18030").decode(buf);
+  }
+  const utf8 = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+  if (utf8.slice(0, 4000).includes("\uFFFD")) {
+    return new TextDecoder("gb18030").decode(buf);
+  }
+  return utf8;
+}
+
+function decodeHtmlEntitiesSrv(raw) {
+  return raw
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&ldquo;/gi, "“")
+    .replace(/&rdquo;/gi, "”")
+    .replace(/&lsquo;/gi, "‘")
+    .replace(/&rsquo;/gi, "’")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&hellip;/gi, "…")
+    .replace(/&middot;/gi, "·")
+    .replace(/&bull;/gi, "•")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function cleanTdParasSrv(tdHtml, isChinese) {
+  const cleaned = tdHtml
+    .replace(/<a\b[^>]*class=["']?msocomanchor["']?[^>]*>[\s\S]*?<\/a>/gi, "")
+    .replace(/<span\b[^>]*class=["']?MsoCommentReference["']?[^>]*>[\s\S]*?<\/span>/gi, "")
+    .replace(/<!\[if[^\]]*\]>[\s\S]*?<!\[endif\]>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  const blocks = cleaned.replace(/<br\s*\/?>/gi, "\n").split(/<\/(?:p|h[1-6]|div|li)>/gi);
+  const paras = [];
+  for (const b of blocks) {
+    let noTags = decodeHtmlEntitiesSrv(b.replace(/<[^>]+>/g, ""));
+    if (isChinese) {
+      noTags = noTags
+        .replace(/([\u3000-\u9fff\uff00-\uffef“”‘’《》])\r?\n\s*([\u3000-\u9fff\uff00-\uffef“”‘’《》])/g, "$1$2")
+        .replace(/\s+/g, " ")
+        .trim();
+    } else {
+      noTags = stripEnPluralSrv(noTags.replace(/\s+/g, " ").trim());
+    }
+    if (noTags) paras.push(noTags);
+  }
+  return paras;
+}
+
+function parseWordHtmlCompilationSrv(htmlText, fileName) {
+  const mainHtml = htmlText.split(/<div\s+style=['"]mso-element:comment-list['"]/i)[0] ?? htmlText;
+  const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  const tdRegex = /<td\b[^>]*>([\s\S]*?)<\/td>/gi;
+
+  let currentVol = 1;
+  if (/卷七/.test(fileName) && !/带领工人的职责/.test(fileName)) currentVol = 7;
+  else if (/带领工人的职责/.test(fileName)) currentVol = 5;
+  else if (/揭示敌基督|卷四/.test(fileName)) currentVol = 4;
+  else if (/末世基督座谈纪要|卷三/.test(fileName)) currentVol = 3;
+  else if (/卷六/.test(fileName)) currentVol = 6;
+  else if (/关于认识神|卷二/.test(fileName) && !/神的显现与作工/.test(fileName)) currentVol = 2;
+
+  let vol1SubZh = "";
+  let vol1SubEn = "";
+  const articles = [];
+  let currentArticle = null;
+  let seq = 0;
+
+  const startArticle = (zhTitle, enTitle) => {
+    const cleanZhT = zhTitle.replace(/\s+/g, " ").trim();
+    const cleanEnT = stripEnPluralSrv(enTitle.replace(/\s+/g, " ").trim());
+    if (!cleanZhT && !cleanEnT) return;
+    const meta = VOL_DEFAULT_META_SRV[currentVol] || { zhVolTitle: "", enVolTitle: "" };
+    const zhVolLabel = ARABIC_TO_ZH_VOL_SRV[currentVol] || `卷${currentVol}`;
+    const isNumCh = /^第[一二三四五六七八九十百]+篇$/.test(cleanZhT.replace(/\s+/g, ""));
+    const zhTitleWithSub =
+      currentVol === 1 && vol1SubZh && (isNumCh || cleanZhT === "内容简介")
+        ? `${vol1SubZh}・${cleanZhT.replace(/\s+/g, "")}`
+        : cleanZhT;
+    const enTitleWithSub =
+      currentVol === 1 && vol1SubEn && (/^Chapter\s+\d+$/i.test(cleanEnT) || /^Introduction$/i.test(cleanEnT))
+        ? `${vol1SubEn}, ${cleanEnT}`
+        : cleanEnT;
+    const zhBracketCite = meta.zhVolTitle
+      ? `《话・${zhVolLabel}　${meta.zhVolTitle}・${zhTitleWithSub}》`
+      : `《话・${zhVolLabel}・${zhTitleWithSub}》`;
+    const enCore = meta.enVolTitle
+      ? `The Word, Vol. ${currentVol}. ${meta.enVolTitle}. ${enTitleWithSub}`
+      : `The Word, Vol. ${currentVol}. ${enTitleWithSub}`;
+    seq += 1;
+    currentArticle = {
+      docUrl: `local-en-html://v${currentVol}/${encodeURIComponent(fileName)}#${seq}`,
+      volNum: currentVol,
+      zhTitle: zhTitleWithSub,
+      enTitle: enTitleWithSub,
+      zhBracketCite,
+      enBracketCite: `(${enCore})`,
+      enDashCite: `—${enCore}`,
+      paragraphs: [],
+    };
+    articles.push(currentArticle);
+  };
+
+  let trMatch;
+  while ((trMatch = trRegex.exec(mainHtml)) !== null) {
+    const trInner = trMatch[1];
+    tdRegex.lastIndex = 0;
+    const td0M = tdRegex.exec(trInner);
+    const td1M = tdRegex.exec(trInner);
+    if (!td0M || !td1M) continue;
+    const zhParas = cleanTdParasSrv(td0M[1], true);
+    const enParas = cleanTdParasSrv(td1M[1], false);
+    const zhJoined = zhParas.join("\n").trim();
+    const enJoined = enParas.join("\n").trim();
+    if (!zhJoined && !enJoined) continue;
+
+    const zNoSp = zhJoined.replace(/\s+/g, "");
+    const firstZh = (zhParas[0] || "").trim();
+    const firstZhNoSp = firstZh.replace(/\s+/g, "");
+    const firstEn = (enParas[0] || "").trim();
+    let switchedVol = null;
+    const mVolZh = /^第([一二三四五六七八九十])卷$/.exec(zNoSp) || /^第([一二三四五六七八九十])卷$/.exec(firstZhNoSp);
+    if (mVolZh && ZH_NUM_TO_ARABIC_SRV[mVolZh[1]]) switchedVol = ZH_NUM_TO_ARABIC_SRV[mVolZh[1]];
+    else if (zNoSp === "神的显现与作工" || /^The Appearance and Work of God$/i.test(enJoined)) switchedVol = 1;
+    else if (zNoSp === "关于认识神" && /^On Knowing God$/i.test(enJoined)) switchedVol = 2;
+    else if (zNoSp === "末世基督座谈纪要" || /^The Discourses of Christ of the Last Days$/i.test(enJoined)) switchedVol = 3;
+    else if (zNoSp === "揭示敌基督" || /^Exposing Antichrists$/i.test(enJoined)) switchedVol = 4;
+    else if (/^带领工人的职责[（(]一[)）]$/.test(firstZhNoSp) && currentVol !== 5) switchedVol = 5;
+    else if (zNoSp === "关于追求真理" && /^On the Pursuit of the Truth$/i.test(enJoined)) {
+      switchedVol = /卷七|04_/.test(fileName) || currentVol === 5 || currentVol === 7 ? 7 : 6;
+    } else if (/^(?:怎样追求真理|什么是追求真理)[（(]/u.test(firstZhNoSp)) {
+      if (/卷七|04_/.test(fileName) || currentVol === 5 || currentVol === 7) switchedVol = 7;
+      else if (/卷六|02_/.test(fileName) || currentVol === 3 || currentVol === 6) switchedVol = 6;
+    }
+
+    if (switchedVol !== null) {
+      currentVol = switchedVol;
+      if (switchedVol !== 1) {
+        vol1SubZh = "";
+        vol1SubEn = "";
+      }
+      if (
+        zNoSp === "神的显现与作工" ||
+        zNoSp === "关于认识神" ||
+        zNoSp === "末世基督座谈纪要" ||
+        zNoSp === "揭示敌基督" ||
+        zNoSp === "关于追求真理" ||
+        /^第[一二三四五六七八九十]+卷$/.test(zNoSp)
+      ) {
+        continue;
+      }
+    }
+
+    if (
+      zNoSp === "话在肉身显现" ||
+      /^The Word Appears in the Flesh$/i.test(enJoined) ||
+      /^第[一二三四五六七八九十]+部分$/.test(zNoSp) ||
+      /^[（(]\d{4}年\d{1,2}月/.test(zNoSp) ||
+      zNoSp === "圣灵向众教会的说话" ||
+      zNoSp === "目录"
+    ) {
+      continue;
+    }
+
+    if (currentVol === 1) {
+      if (zNoSp === "基督起初的发表") {
+        vol1SubZh = "基督起初的发表";
+        vol1SubEn = "Utterances of Christ in the Beginning";
+        continue;
+      }
+      if (zNoSp === "神向全宇的说话") {
+        vol1SubZh = "神向全宇的说话";
+        vol1SubEn = "God’s Words to the Entire Universe";
+        continue;
+      }
+      if (/^附篇[“"]?神向全宇的说话[”"]?的奥秘揭示$/.test(zNoSp)) {
+        vol1SubZh = "“神向全宇的说话”的奥秘揭示";
+        vol1SubEn = "The Unveiling of the Mysteries of “God’s Words to the Entire Universe”";
+        continue;
+      }
+      if (zNoSp === "第三部分" || /^Part Three$/i.test(enJoined)) {
+        vol1SubZh = "";
+        vol1SubEn = "";
+        continue;
+      }
+    }
+
+    const hasH = /<h[1-4]\b/i.test(td0M[1]);
+    const isCentered = /align=center|text-align:\s*center/i.test(td0M[1]);
+    const hasLargeFont = /font-size:\s*(?:13\.5|14|15|16|18|20|22|24)(?:\.0)?pt/i.test(td0M[1]);
+    const isKnownCh =
+      (/^第[一二三四五六七八九十百]+篇$/.test(zNoSp) && /^Chapter\s+\d+$/i.test(enJoined)) ||
+      (/^附篇[一二三四五六七八九十]/.test(zNoSp) && /^Appendix/i.test(enJoined)) ||
+      /^(?:带领工人的职责|怎样追求真理|什么是追求真理)[（(][一二三四五六七八九十百\d]+[)）]$/.test(zNoSp) ||
+      (/^第[一二三四五六七八九十]+条[\s　]/.test(zhJoined) && /^Item\s+/i.test(enJoined)) ||
+      (/<b>/i.test(td0M[1]) && zhJoined.length <= 36 && !/[。，；：]$/.test(zhJoined) && enJoined.length > 0 && enJoined.length <= 140 && !/[.!?;:]$/.test(enJoined));
+    const isHeading =
+      zhParas.length === 1 &&
+      enParas.length <= 1 &&
+      zhJoined.length <= 85 &&
+      !( !hasH && !isCentered && !hasLargeFont && /[。！]$/.test(zhJoined) ) &&
+      (hasH || isCentered || hasLargeFont || isKnownCh);
+    const isSubOutline =
+      /^(?:\d+\s*[．.]|[（(]\d+[)）]|[①②③④⑤⑥⑦⑧⑨⑩])\s*\S/.test(zhJoined) ||
+      (/^(?:[IVX]+\.|[A-Z]\.|[0-9]+\.)\s+/.test(enJoined) && !/^Chapter\s+\d+/i.test(enJoined)) ||
+      zhJoined === "附" ||
+      /^Supplement:?$/i.test(enJoined) ||
+      /^附[\s　]+/.test(zhJoined);
+
+    let topHeading = null;
+    if (currentVol === 5) {
+      if (/^带领工人的职责[（(][一二三四五六七八九十百\d]+[)）]$/.test(firstZhNoSp)) {
+        topHeading = { zhTitle: firstZhNoSp, enTitle: firstEn };
+      }
+    } else if (currentVol === 6 || currentVol === 7) {
+      if (/^(?:什么是追求真理|怎样追求真理)[（(][一二三四五六七八九十百\d]+[)）]$/.test(firstZhNoSp) || firstZhNoSp === "写在前面的话") {
+        topHeading = { zhTitle: firstZhNoSp, enTitle: firstEn };
+      }
+    } else if (currentVol === 4) {
+      if (/^第[一二三四五六七八九十百]+条(?:[\s　]|$)/.test(firstZh) || /^附篇[一二三四五六七八九十百\d]/.test(firstZhNoSp) || firstZhNoSp === "写在前面的话") {
+        topHeading = { zhTitle: firstZh, enTitle: firstEn };
+      }
+    } else if (currentVol === 2) {
+      if (
+        firstZhNoSp === "写在前面的话" ||
+        firstZhNoSp === "怎样认识神的性情与神作工要达到的果效" ||
+        /^神的作工、神的性情与神自己[一二三四五六七八九十]+$/.test(firstZhNoSp) ||
+        /^独一无二的神自己[一二三四五六七八九十]+$/.test(firstZhNoSp) ||
+        /^附篇/.test(firstZhNoSp)
+      ) {
+        topHeading = { zhTitle: firstZh, enTitle: firstEn };
+      }
+    } else if (isHeading && !isSubOutline) {
+      topHeading = { zhTitle: zhJoined, enTitle: enJoined };
+    }
+
+    if (topHeading) {
+      if (
+        currentArticle &&
+        currentArticle.paragraphs.length === 0 &&
+        /^附篇[一二三四五六七八九十]$/.test(currentArticle.zhTitle.replace(/\s+/g, ""))
+      ) {
+        currentArticle.zhTitle = `${currentArticle.zhTitle}　${topHeading.zhTitle}`;
+        currentArticle.enTitle = `${currentArticle.enTitle.replace(/[:\s]+$/, "")}: ${topHeading.enTitle}`;
+        const meta = VOL_DEFAULT_META_SRV[currentVol];
+        const zhVolLabel = ARABIC_TO_ZH_VOL_SRV[currentVol] || `卷${currentVol}`;
+        currentArticle.zhBracketCite = meta
+          ? `《话・${zhVolLabel}　${meta.zhVolTitle}・${currentArticle.zhTitle}》`
+          : `《话・${zhVolLabel}・${currentArticle.zhTitle}》`;
+        const enCore = meta
+          ? `The Word, Vol. ${currentVol}. ${meta.enVolTitle}. ${currentArticle.enTitle}`
+          : `The Word, Vol. ${currentVol}. ${currentArticle.enTitle}`;
+        currentArticle.enBracketCite = `(${enCore})`;
+        currentArticle.enDashCite = `—${enCore}`;
+        continue;
+      }
+      startArticle(topHeading.zhTitle, topHeading.enTitle);
+      if (zhParas.length > 1) {
+        for (let k = 1; k < zhParas.length; k += 1) {
+          currentArticle.paragraphs.push({ chinese: zhParas[k], english: enParas[k] || "" });
+        }
+      }
+      continue;
+    }
+
+    if (!currentArticle) startArticle("正文", "Main Text");
+    if (zhParas.length === enParas.length && zhParas.length > 1) {
+      for (let k = 0; k < zhParas.length; k += 1) {
+        currentArticle.paragraphs.push({ chinese: zhParas[k], english: enParas[k] });
+      }
+    } else {
+      currentArticle.paragraphs.push({ chinese: zhParas.join("\n"), english: enParas.join("\n") });
+    }
+  }
+
+  return articles.filter((a) => a.paragraphs.length > 0);
+}
+
+function loadLocalEnHtmlLibrarySrv(rawFolderPath) {
+  const folderPath = path.resolve(String(rawFolderPath || "").trim());
+  if (!rawFolderPath || !fs.existsSync(folderPath) || !fs.statSync(folderPath).isDirectory()) {
+    throw new Error(`找不到本地英文《话在肉身显现》HTML 文件夹：${rawFolderPath}`);
+  }
+  const entries = fs
+    .readdirSync(folderPath, { withFileTypes: true })
+    .filter((e) => e.isFile() && /\.(?:html|htm)$/i.test(e.name) && !e.name.startsWith("~$") && !e.name.startsWith("."))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  if (entries.length === 0) {
+    throw new Error(`该文件夹内未找到 .html / .htm 文件：${folderPath}`);
+  }
+
+  const sigParts = entries.map((e) => {
+    const st = fs.statSync(path.join(folderPath, e.name));
+    return `${e.name}:${st.size}:${Math.floor(st.mtimeMs)}`;
+  });
+  const sigHash = crypto.createHash("sha256").update(`${folderPath}|${sigParts.join("|")}`).digest("hex").slice(0, 24);
+  const cacheDir = getCacheEnHtmlDir();
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const cacheFile = path.join(cacheDir, `en-html-${sigHash}.json`);
+
+  if (fs.existsSync(cacheFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    } catch {
+      // rebuild cache
+    }
+  }
+
+  const allArticles = [];
+  const fileNames = [];
+  for (const ent of entries) {
+    const full = path.join(folderPath, ent.name);
+    const buf = fs.readFileSync(full);
+    const decoded = decodeWordHtmlBufSrv(buf);
+    const parsed = parseWordHtmlCompilationSrv(decoded, ent.name);
+    allArticles.push(...parsed);
+    fileNames.push(ent.name);
+  }
+
+  const payload = {
+    folderPath,
+    fileNames,
+    articles: allArticles,
+  };
+  try {
+    fs.writeFileSync(cacheFile, JSON.stringify(payload), "utf8");
+  } catch {
+    // non-fatal cache write error
+  }
+  return payload;
+}
+
+function scanLocalBatchInputsSrv(rawPaths, allowedExts = [".docx", ".xlsx", ".csv"], excludeGenerated = true) {
+  const extSet = new Set(allowedExts.map((e) => String(e).toLowerCase()));
+  const files = [];
+  const seen = new Set();
+  let firstDir = "";
+
+  const isGeneratedFile = (name) => {
+    const low = name.toLowerCase();
+    return (
+      low.endsWith("_已整理.docx") ||
+      low.endsWith("_对比稿.docx") ||
+      low.endsWith("_已提取.xlsx") ||
+      isMergedOutputFileName(name)
+    );
+  };
+
+  const walkDir = (dirPath) => {
+    const baseDirName = path.basename(dirPath);
+    if (excludeGenerated && /^(?:已整理_输出|整理输出|output_organized)$/i.test(baseDirName)) {
+      return;
+    }
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const ent of entries) {
+      if (!ent.name || ent.name.startsWith("~$") || ent.name.startsWith(".")) continue;
+      if (ent.name === "node_modules") continue;
+      const full = path.join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        walkDir(full);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!extSet.has(ext)) continue;
+        if (excludeGenerated && isGeneratedFile(ent.name)) continue;
+        const normKey = process.platform === "win32" ? full.toLowerCase() : full;
+        if (seen.has(normKey)) continue;
+        seen.add(normKey);
+        const st = fs.statSync(full);
+        files.push({
+          filePath: full,
+          fileName: ent.name,
+          parentDir: path.dirname(full),
+          ext,
+          sizeBytes: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      }
+    }
+  };
+
+  for (const item of Array.isArray(rawPaths) ? rawPaths : []) {
+    const pStr = String(item || "").trim();
+    if (!pStr) continue;
+    const resolved = path.resolve(pStr);
+    if (!fs.existsSync(resolved)) continue;
+    const st = fs.statSync(resolved);
+    if (st.isDirectory()) {
+      if (!firstDir) firstDir = resolved;
+      walkDir(resolved);
+    } else if (st.isFile() && !path.basename(resolved).startsWith("~$")) {
+      const ext = path.extname(resolved).toLowerCase();
+      if (!extSet.has(ext)) continue;
+      if (!firstDir) firstDir = path.dirname(resolved);
+      const normKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      if (seen.has(normKey)) continue;
+      seen.add(normKey);
+      files.push({
+        filePath: resolved,
+        fileName: path.basename(resolved),
+        parentDir: path.dirname(resolved),
+        ext,
+        sizeBytes: st.size,
+        mtimeMs: st.mtimeMs,
+      });
+    }
+  }
+
+  return { files, firstDir };
+}
 function scanLocalDocxInputs(rawPaths, excludeMergedOutputs = false) {
   const files = [];
   const seen = new Set();
@@ -473,6 +937,62 @@ async function dispatchApi(cmd, body) {
     }
     return fallbackPickFolder({ title: body.title, defaultDir: body.defaultDir });
   }
+  if (cmd === "pick_local_files") {
+    const exts = Array.isArray(body.extensions) && body.extensions.length > 0 ? body.extensions : ["docx", "xlsx", "csv"];
+    if (nativeDialogHooks && typeof nativeDialogHooks.pickAnyFiles === "function") {
+      return nativeDialogHooks.pickAnyFiles({
+        title: body.title,
+        defaultDir: body.defaultDir,
+        extensions: exts,
+      });
+    }
+    const safeTitle = String(body.title || "选择文件").replace(/'/g, "''");
+    const safeDir = body.defaultDir && fs.existsSync(body.defaultDir) ? String(body.defaultDir).replace(/'/g, "''") : "";
+    if (process.platform === "win32") {
+      const pattern = exts.map((e) => `*.${String(e).replace(/^\./, "")}`).join(";");
+      const ps = [
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "$top = New-Object System.Windows.Forms.Form",
+        "$top.TopMost = $true",
+        "$dlg = New-Object System.Windows.Forms.OpenFileDialog",
+        `$dlg.Title = '${safeTitle}'`,
+        `$dlg.Filter = '支持的文件 (${pattern})|${pattern}'`,
+        "$dlg.Multiselect = $true",
+        safeDir ? `$dlg.InitialDirectory = '${safeDir}'` : "",
+        "if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) {",
+        "  $dlg.FileNames | ConvertTo-Json -Compress",
+        "} else { '[]' }",
+        "$top.Dispose()",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const out = await runPowerShellSta(ps);
+      if (!out) return [];
+      const parsed = JSON.parse(out);
+      return Array.isArray(parsed) ? parsed : parsed ? [String(parsed)] : [];
+    }
+    return fallbackPickDocxFiles({ title: body.title, defaultDir: body.defaultDir });
+  }
+  if (cmd === "scan_local_batch_paths") {
+    const allowedExts = Array.isArray(body.allowedExts) ? body.allowedExts : [".docx", ".xlsx", ".csv"];
+    return scanLocalBatchInputsSrv(body.paths, allowedExts, body.excludeGenerated !== false);
+  }
+  if (cmd === "read_local_file_base64") {
+    const fp = path.resolve(String(body.filePath || "").trim());
+    const ext = path.extname(fp).toLowerCase();
+    if (![".docx", ".xlsx", ".csv", ".html", ".htm"].includes(ext) || !fs.existsSync(fp)) {
+      throw new Error(`找不到本地文件或不支持的格式：${fp}`);
+    }
+    const st = fs.statSync(fp);
+    if (!st.isFile() || st.size > 128 * 1024 * 1024) {
+      throw new Error(`文件无效或超过 128MB 体积上限：${fp}`);
+    }
+    return fs.readFileSync(fp).toString("base64");
+  }
+  if (cmd === "load_local_en_html_library") {
+    return loadLocalEnHtmlLibrarySrv(body.folderPath);
+  }
   if (cmd === "scan_local_docx_paths") {
     return scanLocalDocxInputs(body.paths, Boolean(body.excludeMergedOutputs));
   }
@@ -527,24 +1047,39 @@ async function dispatchApi(cmd, body) {
       throw new Error("目录路径为空");
     }
     const resolved = path.resolve(rawTarget);
-    let openDir = resolved;
+    const openDirectFile = Boolean(body.openFile);
+    const revealInFolder = Boolean(body.revealInFolder);
+    let targetToOpen = resolved;
     if (fs.existsSync(resolved)) {
-      openDir = fs.statSync(resolved).isDirectory() ? resolved : path.dirname(resolved);
+      const isDir = fs.statSync(resolved).isDirectory();
+      if (isDir) {
+        targetToOpen = resolved;
+      } else if (openDirectFile || revealInFolder) {
+        targetToOpen = resolved;
+      } else {
+        targetToOpen = path.dirname(resolved);
+      }
     } else if (body.createIfMissing) {
       fs.mkdirSync(resolved, { recursive: true });
-      openDir = resolved;
+      targetToOpen = resolved;
     } else {
-      throw new Error(`目录不存在：${resolved}`);
+      throw new Error(`路径不存在：${resolved}`);
     }
     if (nativeDialogHooks && typeof nativeDialogHooks.openLocalPath === "function") {
-      return nativeDialogHooks.openLocalPath(openDir);
+      return nativeDialogHooks.openLocalPath(targetToOpen, { revealInFolder });
     }
     if (process.platform === "win32") {
-      spawn("explorer.exe", [openDir], { detached: true, stdio: "ignore" }).unref();
+      if (revealInFolder && fs.existsSync(targetToOpen) && !fs.statSync(targetToOpen).isDirectory()) {
+        spawn("explorer.exe", ["/select,", targetToOpen], { detached: true, stdio: "ignore" }).unref();
+      } else if (openDirectFile && fs.existsSync(targetToOpen) && !fs.statSync(targetToOpen).isDirectory()) {
+        spawn("cmd.exe", ["/c", "start", "", targetToOpen], { detached: true, stdio: "ignore" }).unref();
+      } else {
+        spawn("explorer.exe", [targetToOpen], { detached: true, stdio: "ignore" }).unref();
+      }
     } else if (process.platform === "darwin") {
-      spawn("open", [openDir], { detached: true, stdio: "ignore" }).unref();
+      spawn("open", revealInFolder ? ["-R", targetToOpen] : [targetToOpen], { detached: true, stdio: "ignore" }).unref();
     } else {
-      spawn("xdg-open", [openDir], { detached: true, stdio: "ignore" }).unref();
+      spawn("xdg-open", [targetToOpen], { detached: true, stdio: "ignore" }).unref();
     }
     return { ok: true };
   }
