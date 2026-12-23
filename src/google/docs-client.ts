@@ -248,4 +248,73 @@ export class GoogleDocsClient {
       cols.targetCol1Based,
     );
   }
+
+  /**
+   * Downloads or exports a Google Doc / Google Drive `.docx` file as rich `.docx` binary bytes
+   * (preserving full 2-column / 3-column table formatting, colors, bolding, and font sizes).
+   */
+  async fetchDocxBinaryWithMeta(
+    fileId: string,
+  ): Promise<{ fileName: string; bytes: Uint8Array }> {
+    const token = await this.getToken();
+    let fileName = `${fileId}.docx`;
+    let mimeType = "";
+
+    try {
+      const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=name,mimeType&supportsAllDrives=true`;
+      const metaResp = await this.fetchFn(metaUrl, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (metaResp.ok) {
+        const meta = (await metaResp.json()) as { name?: string; mimeType?: string };
+        if (meta.name) {
+          fileName = meta.name.toLowerCase().endsWith(".docx") ? meta.name : `${meta.name}.docx`;
+        }
+        mimeType = meta.mimeType ?? "";
+      }
+    } catch {
+      // non-fatal metadata lookup
+    }
+
+    const docxMime = encodeURIComponent(
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+    const exportUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=${docxMime}`;
+    const mediaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+
+    let resp: Response;
+    if (mimeType === "application/vnd.google-apps.document") {
+      resp = await this.fetchFn(exportUrl, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } else {
+      resp = await this.fetchFn(mediaUrl, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!resp.ok && (resp.status === 403 || resp.status === 400)) {
+        const firstErrBody = await resp.text().catch(() => "");
+        if (/fileNotDownloadable|binary content|exportLinks/i.test(firstErrBody)) {
+          resp = await this.fetchFn(exportUrl, {
+            cache: "no-store",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        } else {
+          throw new Error(formatGoogleApi403Message("Google Drive API (.docx)", fileId, resp.status, firstErrBody));
+        }
+      }
+    }
+
+    if (!resp.ok) {
+      const rawBody = await resp.text().catch(() => "");
+      throw new Error(formatGoogleApi403Message("Google Drive API (.docx)", fileId, resp.status, rawBody));
+    }
+
+    return {
+      fileName,
+      bytes: new Uint8Array(await resp.arrayBuffer()),
+    };
+  }
 }

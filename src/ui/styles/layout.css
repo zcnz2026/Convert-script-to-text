@@ -44,8 +44,8 @@
   min-block-size: 0;
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  padding: 0.55rem 1rem 0.75rem;
+  overflow: hidden;
+  padding: 0;
 }
 
 .topbar {
@@ -162,8 +162,12 @@
 }
 
 .rail-cta-footer {
+  position: sticky;
+  inset-block-end: 0;
+  z-index: 4;
+  margin-block-start: auto;
   background-color: var(--bg-surface);
-  padding-block: 0.65rem 0.6rem;
+  padding-block: 0.65rem 0.7rem;
   border-block-start: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -455,7 +459,7 @@
   }
 }
 
-@media (max-width: 980px) {
+@media (max-width: 860px) {
   .app-shell {
     block-size: auto;
     min-block-size: 100dvh;
@@ -484,6 +488,8 @@
   #slot-lb-rail,
   #slot-lb-stage,
   .workbench-tabpanel-host,
+  .part-merge-full-host,
+  .batch-full-host,
   .inspector-stage {
     block-size: auto;
     overflow: visible;

@@ -286,12 +286,12 @@ export const hostBridge = {
 
   async fetchPublicSheetXlsxBytes(spreadsheetId: string): Promise<Uint8Array> {
     const b64 = await callHost<string>("fetch_public_sheet_xlsx_base64", { spreadsheetId });
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return out;
+    return base64ToUint8(b64);
+  },
+
+  async fetchPublicDocxBytes(documentId: string): Promise<Uint8Array> {
+    const b64 = await callHost<string>("fetch_public_doc_docx_base64", { documentId });
+    return base64ToUint8(b64);
   },
 
   appendDiagLog(line: string): Promise<{ ok: boolean }> {
@@ -390,11 +390,13 @@ export const hostBridge = {
     outputDir: string,
     relativePath: string,
     bytes: Uint8Array,
-  ): Promise<{ savedPath: string }> {
-    return callHost<{ savedPath: string }>("write_local_output_file", {
+    fallbackDir?: string,
+  ): Promise<{ savedPath: string; usedFallbackDir?: string }> {
+    return callHost<{ savedPath: string; usedFallbackDir?: string }>("write_local_output_file", {
       outputDir,
       relativePath,
       base64: uint8ToBase64(bytes),
+      ...(fallbackDir ? { fallbackDir } : {}),
     });
   },
 

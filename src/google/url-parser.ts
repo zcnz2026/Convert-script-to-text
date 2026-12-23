@@ -4,9 +4,9 @@ export interface ParsedGoogleUrl {
   gid: number | null;
 }
 
-const SHEET_RE = /docs\.google\.com\/spreadsheets\/d\/([A-Za-z0-9_-]{15,})/i;
+const SHEET_RE = /docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{15,})/i;
 const DOC_RE =
-  /(?:docs\.google\.com\/document\/d\/|drive\.google\.com\/file\/d\/|drive\.google\.com\/(?:open|uc)\?[^#]*\bid=)([A-Za-z0-9_-]{15,})/i;
+  /(?:docs\.google\.com\/document\/(?:u\/\d+\/)?d\/|drive\.google\.com\/(?:u\/\d+\/)?file\/d\/|drive\.google\.com\/(?:open|uc)\?[^#]*\bid=)([A-Za-z0-9_-]{15,})/i;
 const BARE_ID_RE = /^[A-Za-z0-9_-]{25,64}$/;
 const GID_RE = /[?#&]gid=(\d+)/i;
 

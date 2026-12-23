@@ -10,12 +10,14 @@ import type { LanguageCatalog } from "../catalog/catalog-types";
 import type { HostGender, ProxyVoiceMode } from "../catalog/host-gender-presets";
 import { resolvePunctuationRule } from "../catalog/lang-presets";
 import { buildEnglishCatalogFromHtmlData } from "../catalog/local-en-html-library";
+import { getLanguageTypographySpec } from "../catalog/special-rules";
 import { classifyDocxRow, type DocxTableRow, parseRichDocx, type RichDocxDocument } from "../docx/docx-model";
 import {
   gridToScriptDocument,
   type ParsedSheetTab,
   readCsvGrid,
   readXlsxAllSheets,
+  readXlsxRichSheets,
 } from "../docx/script-table-reader";
 import { findArticleInCatalog, normMatchKey } from "../engine/text-matcher";
 import type { GoogleDocsClient } from "../google/docs-client";
@@ -25,6 +27,7 @@ import { hostBridge } from "../platform/bridge";
 import { diagLog } from "../platform/diag-log";
 import type { LanguageResourceLinks } from "../types/domain";
 import type { PerLanguageSheetColumnConfig } from "../types/schema-config";
+import { type BatchManifestCell, parseBatchManifestRows } from "../workflows/batch-manifest";
 import {
   analyzeCandidateFile,
   buildPairedBatchJobs,
@@ -81,8 +84,13 @@ function formatDurationSec(ms: number): string {
   return `${m} 分 ${rem} 秒`;
 }
 
+function isLocalDirPath(dir: string | undefined): boolean {
+  const d = (dir || "").trim();
+  return Boolean(d && d !== "浏览器导入" && d !== "在线配置表");
+}
+
 function joinLocalSubdir(parentDir: string, subName: string): string {
-  if (!parentDir || parentDir === "浏览器导入") return "";
+  if (!isLocalDirPath(parentDir)) return "";
   const sep = parentDir.includes("\\") ? "\\" : "/";
   return `${parentDir.replace(/[\\/]+$/, "")}${sep}${subName}`;
 }
@@ -237,6 +245,27 @@ async function extractDroppedBatchFiles(dt: DataTransfer): Promise<RawBatchCandi
   });
 }
 
+function browserFilesToCandidates(
+  files: File[],
+  allowedRe: RegExp,
+): RawBatchCandidateFile[] {
+  return files
+    .filter((f) => allowedRe.test(f.name) && !f.name.startsWith("~$"))
+    .map((f) => {
+      const mExt = /\.(docx|xlsx|csv)$/i.exec(f.name);
+      const ext = (mExt ? `.${mExt[1].toLowerCase()}` : ".docx") as ".docx" | ".xlsx" | ".csv";
+      const p = hostBridge.getDroppedFilePath(f);
+      return {
+        id: nextCandidateId(),
+        fileName: f.name,
+        filePath: p || undefined,
+        parentDir: p ? p.replace(/[\\/][^\\/]+$/, "") : "浏览器导入",
+        ext,
+        browserFile: f,
+      };
+    });
+}
+
 async function readCandidateBytes(cand: RawBatchCandidateFile): Promise<Uint8Array> {
   if (cand.browserFile) {
     return new Uint8Array(await cand.browserFile.arrayBuffer());
@@ -263,6 +292,23 @@ async function parseCandidateSheets(cand: RawBatchCandidateFile): Promise<Parsed
   return sheets;
 }
 
+function pickPreferredSheetTab(
+  sheets: ParsedSheetTab[],
+  selectedSheetName?: string,
+): ParsedSheetTab | undefined {
+  const isNonCompanionMain = (name: string) =>
+    !/^(?:caption|intro|简介|片尾|图解|youtube|时间点)/i.test(name.trim());
+  return (
+    (selectedSheetName ? sheets.find((s) => s.name === selectedSheetName) : undefined) ||
+    sheets.find((s) => /^script(?:-ing)?$/i.test(s.name.trim())) ||
+    sheets.find(
+      (s) => isNonCompanionMain(s.name) && /书稿分行稿|分行稿|script|正片|定稿|final/i.test(s.name),
+    ) ||
+    sheets.find((s) => isNonCompanionMain(s.name)) ||
+    sheets[0]
+  );
+}
+
 function appendJobLog(job: BatchQueueJob, level: "info" | "warn" | "error", message: string): void {
   job.logs.push({
     ts: nowHms(),
@@ -273,15 +319,17 @@ function appendJobLog(job: BatchQueueJob, level: "info" | "warn" | "error", mess
 
 function checkJobMissingRequirement(job: BatchQueueJob): string {
   if (job.tabId === "script-to-article" || job.tabId === "report-to-article") {
-    if (!job.baseDocxFile && !job.scriptFile && !job.onlineScriptUrl) {
+    const hasBaseDocx = Boolean(job.baseDocxFile || job.onlineBaseDocxUrl);
+    const hasScript = Boolean(job.scriptFile || job.onlineScriptUrl);
+    if (!hasBaseDocx && !hasScript) {
       return "缺少中英底稿 Word 与剧本表格";
     }
-    if (!job.baseDocxFile) return "待补选中英底稿 (.docx)";
-    if (!job.scriptFile && !job.onlineScriptUrl) return "待补选剧本表格 (.xlsx/.csv)";
+    if (!hasBaseDocx) return "待补选中英底稿 (.docx)";
+    if (!hasScript) return "待补选剧本表格 (.xlsx/.csv)";
     return "";
   }
   if (job.tabId === "trilingual-update") {
-    if (!job.oldDocxFile && !job.baseDocxFile) {
+    if (!job.oldDocxFile && !job.baseDocxFile && !job.onlineBaseDocxUrl) {
       return "待选择待更新 Word 稿件 (.docx)";
     }
     if (store.tuMode === "dialogue_and_scripture" && !job.scriptFile && !job.onlineScriptUrl) {
@@ -294,7 +342,9 @@ function checkJobMissingRequirement(job: BatchQueueJob): string {
     if (!job.scriptFile && !job.onlineScriptUrl) return "待选择 YTB 选段表 (.xlsx/.csv)";
     return "";
   }
-  if (!job.baseDocxFile && !job.oldDocxFile) return "待选择底稿 Word (.docx)";
+  if (!job.baseDocxFile && !job.oldDocxFile && !job.onlineBaseDocxUrl) {
+    return "待选择底稿 Word (.docx)";
+  }
   return "";
 }
 
@@ -305,6 +355,9 @@ export interface BatchWorkspaceServices {
   buildMergedLinksForLang: (langName: string) => LanguageResourceLinks;
   getMergedColsForLang: (langName: string) => Partial<PerLanguageSheetColumnConfig> | undefined;
   fetchGoogleSheetTabs: (rawUrl: string) => Promise<{ title: string; sheets: ParsedSheetTab[] }>;
+  fetchGoogleSheetRichGrid: (
+    rawUrl: string,
+  ) => Promise<{ title: string; rows: Array<Array<{ text: string; url?: string }>> }>;
 }
 
 let activeRunningCount = 0;
@@ -313,6 +366,9 @@ const inFlightCatalogPromises = new Map<string, Promise<LanguageCatalog | undefi
 let inFlightEnHtmlPromise: Promise<LanguageCatalog | null> | null = null;
 let logFilterLevel: "all" | "warn" | "error" = "all";
 let logAutoScroll = true;
+let syncingCatalogBusy = false;
+let fetchingScriptUrlBusy = false;
+let fetchingManifestUrlBusy = false;
 
 export function renderBatchWorkspace(
   container: HTMLElement,
@@ -355,7 +411,6 @@ export function renderBatchWorkspace(
                 ? "排队等待中"
                 : "等待开始";
 
-    // If modal structure is already mounted for this job, update counts + viewport in place so scrolling/focus is preserved!
     const existingViewport = logDialog.querySelector<HTMLElement>("#job-log-viewport");
     if (existingViewport && logDialog.dataset.jobId === job.id) {
       const badgeEl = logDialog.querySelector<HTMLElement>("#job-log-status-badge");
@@ -538,7 +593,6 @@ export function renderBatchWorkspace(
   ): Promise<LanguageCatalog | undefined> => {
     const rule = resolvePunctuationRule(langName, store.customRules);
 
-    // If English and local HTML compilation folder is configured, build/merge from local HTML library!
     if (rule.langCode === "en" && store.localEnHtmlDir.trim()) {
       const localEnCat = await ensureLocalEnHtmlLoaded(onLog);
       if (localEnCat) {
@@ -548,7 +602,6 @@ export function renderBatchWorkspace(
           store.catalogsByLang[rule.langName] = localEnCat;
           return localEnCat;
         }
-        // Merge local HTML single-articles into existing cloud English catalog (for Bible/Hymns)
         if (existing.articleDocsCache.size < localEnCat.articleDocsCache.size) {
           existing.articles = localEnCat.articles;
           for (const [k, v] of localEnCat.articleDocsCache.entries()) {
@@ -626,7 +679,6 @@ export function renderBatchWorkspace(
   ): Promise<void> => {
     if (!catalog) return;
     const rule = resolvePunctuationRule(langName, store.customRules);
-    // Local HTML English catalog already has all articles pre-populated in articleDocsCache (`local-html://...`)
     const langCols = services.getMergedColsForLang(langName);
     const urlsToFetch = new Set<string>();
 
@@ -680,7 +732,6 @@ export function renderBatchWorkspace(
       onLog("info", `云端单篇拉取完成：成功 ${okCount}/${list.length} 篇`);
     }
 
-    // Preload hymns if needed
     if (rowsForHymnsAndFallback.length > 0 && catalog.hymns.length > 0 && store.auth.authorized) {
       const hymnTitleRows = rowsForHymnsAndFallback.filter((r) => classifyDocxRow(r) === "hymn_title");
       for (const hr of hymnTitleRows) {
@@ -702,7 +753,6 @@ export function renderBatchWorkspace(
       }
     }
 
-    // Fallback Drive full-text search for uncited quotes (skip for local English HTML catalog)
     if (rowsForHymnsAndFallback.length > 0 && store.auth.authorized && rule.langCode !== "en") {
       const probes: string[] = [];
       for (const r of rowsForHymnsAndFallback) {
@@ -750,6 +800,7 @@ export function renderBatchWorkspace(
     job.errorMsg = undefined;
     job.savedOutputPath = undefined;
     job.savedDiffPath = undefined;
+    job.savedGodWordsPath = undefined;
 
     const log = (lv: "info" | "warn" | "error", msg: string) => {
       appendJobLog(job, lv, msg);
@@ -771,7 +822,6 @@ export function renderBatchWorkspace(
       const effectiveLang = isTuTwoCol ? "英文" : job.langName || store.targetLanguage;
       const rule = resolvePunctuationRule(effectiveLang, store.customRules);
 
-      // Load Cloud Config once if URL is configured & not yet loaded
       if (store.cloudConfigUrl && !store.cloudConfig && store.auth.authorized) {
         log("info", "正在同步云端总配置表...");
         store.cloudConfig = await services.catalogLoader.loadCloudWorkspaceConfig(store.cloudConfigUrl);
@@ -780,7 +830,6 @@ export function renderBatchWorkspace(
         }
       }
 
-      // Stage 1: Parse local/online files & sync language catalog in parallel
       const [sharedCatalog, localEnHtmlCat] = await Promise.all([
         ensureLanguageCatalogForBatch(effectiveLang, log, signal),
         job.tabId === "trilingual-update" || rule.langCode === "en"
@@ -789,7 +838,6 @@ export function renderBatchWorkspace(
       ]);
       if (signal.aborted) throw new Error("任务已手动停止");
 
-      // Create an isolated AI excerpt cache view per job while sharing read-only article/bible tables
       const jobCatalog: LanguageCatalog | undefined = sharedCatalog
         ? {
             ...sharedCatalog,
@@ -802,6 +850,30 @@ export function renderBatchWorkspace(
             }
           : undefined;
 
+      const resolveBaseDocxForJob = async (): Promise<{ doc: RichDocxDocument; fileName: string }> => {
+        if (job.baseDocxFile) {
+          const doc = await parseCandidateDocx(job.baseDocxFile);
+          return { doc, fileName: job.baseDocxFile.fileName };
+        }
+        if (job.onlineBaseDocxUrl) {
+          const parsedDoc = parseGoogleResourceUrl(job.onlineBaseDocxUrl, "doc");
+          if (!parsedDoc) {
+            throw new Error("无效的在线底稿文档链接");
+          }
+          log("info", `正在拉取在线中英底稿文档：${job.onlineBaseDocxUrl}`);
+          if (store.auth.authorized) {
+            const fetched = await services.docsClient.fetchDocxBinaryWithMeta(parsedDoc.id);
+            return { doc: await parseRichDocx(fetched.bytes), fileName: fetched.fileName };
+          }
+          const bytes = await hostBridge.fetchPublicDocxBytes(parsedDoc.id);
+          return {
+            doc: await parseRichDocx(bytes),
+            fileName: `${job.title || parsedDoc.id}.docx`,
+          };
+        }
+        throw new Error("缺少中英底稿 Word (.docx)");
+      };
+
       const resolveScriptDocForJob = async () => {
         let sheets: ParsedSheetTab[] = [];
         let srcName = "";
@@ -813,16 +885,13 @@ export function renderBatchWorkspace(
           const fetched = await services.fetchGoogleSheetTabs(job.onlineScriptUrl);
           sheets = fetched.sheets;
           srcName = fetched.title;
+          job.availableSheetNames = sheets.map((s) => s.name);
         }
-        const isNonCompanionMain = (name: string) =>
-          !/^(?:caption|intro|简介|片尾|图解|youtube|时间点)/i.test(name.trim());
-        const preferred =
-          (job.selectedSheetName && sheets.find((s) => s.name === job.selectedSheetName)) ||
-          sheets.find((s) => /^script(?:-ing)?$/i.test(s.name.trim())) ||
-          sheets.find((s) => isNonCompanionMain(s.name) && /书稿分行稿|分行稿|script|正片|定稿|final/i.test(s.name)) ||
-          sheets.find((s) => isNonCompanionMain(s.name)) ||
-          sheets[0];
+        const preferred = pickPreferredSheetTab(sheets, job.selectedSheetName);
         if (!preferred) throw new Error("未找到可用的剧本工作表");
+        if (!job.selectedSheetName) {
+          job.selectedSheetName = preferred.name;
+        }
         log("info", `已读取表格 ${srcName} [${preferred.name}]（${preferred.rows.length} 行）`);
         return {
           fileName: srcName,
@@ -851,14 +920,17 @@ export function renderBatchWorkspace(
 
       let result: WorkflowRunResult;
       let primaryInputName = job.title;
+      let baseName = job.baseDocxFile?.fileName ?? "";
 
       if (job.tabId === "script-to-article") {
-        const [tplDoc, loadedScript] = await Promise.all([
-          parseCandidateDocx(job.baseDocxFile!),
+        const [loadedBase, loadedScript] = await Promise.all([
+          resolveBaseDocxForJob(),
           resolveScriptDocForJob(),
         ]);
-        primaryInputName = stripFileExt(job.baseDocxFile!.fileName);
-        log("info", `已解析中英底稿 ${job.baseDocxFile!.fileName}（${tplDoc.rows.length} 行）`);
+        const tplDoc = loadedBase.doc;
+        baseName = loadedBase.fileName;
+        primaryInputName = stripFileExt(loadedBase.fileName);
+        log("info", `已解析中英底稿 ${loadedBase.fileName}（${tplDoc.rows.length} 行）`);
 
         job.stageCurrent = 2;
         job.stageLabel = "正在拉取本篇引用的单篇文档与诗歌...";
@@ -891,22 +963,28 @@ export function renderBatchWorkspace(
           dropEnglishColumn: store.s2aDropEnglishColumn,
         });
       } else if (job.tabId === "trilingual-update") {
-        const primaryDocCand = job.oldDocxFile ?? job.baseDocxFile!;
-        primaryInputName = stripFileExt(primaryDocCand.fileName);
-        const [oldDoc, optBaseDoc, optScript] = await Promise.all([
-          parseCandidateDocx(primaryDocCand),
-          job.oldDocxFile && job.baseDocxFile
-            ? parseCandidateDocx(job.baseDocxFile)
+        const primaryDocCand = job.oldDocxFile ?? job.baseDocxFile;
+        const [loadedPrimary, optBaseDoc, optScript] = await Promise.all([
+          primaryDocCand
+            ? parseCandidateDocx(primaryDocCand).then((doc) => ({ doc, fileName: primaryDocCand.fileName }))
+            : resolveBaseDocxForJob(),
+          job.oldDocxFile && (job.baseDocxFile || job.onlineBaseDocxUrl)
+            ? resolveBaseDocxForJob().then((r) => r.doc)
             : Promise.resolve(undefined),
           store.tuMode === "dialogue_and_scripture" && (job.scriptFile || job.onlineScriptUrl)
             ? resolveScriptDocForJob()
             : Promise.resolve(undefined),
         ]);
+        const oldDoc = loadedPrimary.doc;
+        baseName = loadedPrimary.fileName;
+        primaryInputName = stripFileExt(loadedPrimary.fileName);
         const effectiveBase = isTuTwoCol ? oldDoc : (optBaseDoc ?? oldDoc);
         log(
           "info",
-          `已解析待更新稿 ${primaryDocCand.fileName}（${oldDoc.rows.length} 行 · ${oldDoc.tableColumnCount} 列）${
-            optBaseDoc ? `，已配对中英底稿 ${job.baseDocxFile!.fileName}` : ""
+          `已解析待更新稿 ${loadedPrimary.fileName}（${oldDoc.rows.length} 行 · ${oldDoc.tableColumnCount} 列）${
+            optBaseDoc
+              ? `，已配对中英底稿 ${job.baseDocxFile?.fileName ?? "在线底稿文档"}`
+              : ""
           }`,
         );
 
@@ -945,12 +1023,14 @@ export function renderBatchWorkspace(
           specialProfiles: store.specialProfiles,
         });
       } else if (job.tabId === "report-to-article") {
-        const [repDoc, loadedScript] = await Promise.all([
-          parseCandidateDocx(job.baseDocxFile!),
+        const [loadedBase, loadedScript] = await Promise.all([
+          resolveBaseDocxForJob(),
           resolveScriptDocForJob(),
         ]);
-        primaryInputName = stripFileExt(job.baseDocxFile!.fileName);
-        log("info", `已解析报道中英稿 ${job.baseDocxFile!.fileName}（${repDoc.rows.length} 行）`);
+        const repDoc = loadedBase.doc;
+        baseName = loadedBase.fileName;
+        primaryInputName = stripFileExt(loadedBase.fileName);
+        log("info", `已解析报道中英稿 ${loadedBase.fileName}（${repDoc.rows.length} 行）`);
 
         job.stageCurrent = 2;
         job.stageLabel = "正在拉取报道引用的单篇文档...";
@@ -989,10 +1069,14 @@ export function renderBatchWorkspace(
       } else {
         // Tab 4: extract-scripture
         if (store.esMode === "fellowship_doc") {
-          const docCand = job.baseDocxFile ?? job.oldDocxFile!;
-          primaryInputName = stripFileExt(docCand.fileName);
-          const baseDoc = await parseCandidateDocx(docCand);
-          log("info", `已解析底稿 ${docCand.fileName}（${baseDoc.rows.length} 行）`);
+          const docCand = job.baseDocxFile ?? job.oldDocxFile;
+          const loadedDoc = docCand
+            ? { doc: await parseCandidateDocx(docCand), fileName: docCand.fileName }
+            : await resolveBaseDocxForJob();
+          baseName = loadedDoc.fileName;
+          primaryInputName = stripFileExt(loadedDoc.fileName);
+          const baseDoc = loadedDoc.doc;
+          log("info", `已解析底稿 ${loadedDoc.fileName}（${baseDoc.rows.length} 行）`);
 
           job.stageCurrent = 2;
           job.stageLabel = "正在拉取本篇引用的单篇神话/圣经...";
@@ -1006,7 +1090,6 @@ export function renderBatchWorkspace(
             signal,
           );
 
-          // Note: Tab 4 always extracts complete original sentences (`fullSentenceOnly: true`) + red-strikethrough truncation comments!
           job.stageCurrent = 3;
           job.stageLabel =
             store.esPlacementMode === "comment_only"
@@ -1054,7 +1137,6 @@ export function renderBatchWorkspace(
 
       if (signal.aborted) throw new Error("任务已手动停止");
 
-      // Sync newly verified AI excerpts back to shared catalog cache
       if (sharedCatalog && jobCatalog?.aiVerifiedExcerpts) {
         sharedCatalog.aiVerifiedExcerpts = sharedCatalog.aiVerifiedExcerpts ?? new Map();
         for (const [k, v] of jobCatalog.aiVerifiedExcerpts.entries()) {
@@ -1062,7 +1144,6 @@ export function renderBatchWorkspace(
         }
       }
 
-      // Stage 4: Self-check AI repair (except comment_only Tab 4 where Col 3 is intentionally empty) + Auto-write output files
       job.stageCurrent = 4;
       job.stageLabel = "正在执行标点自检与自动落盘保存...";
       notifyStateChanged();
@@ -1072,7 +1153,6 @@ export function renderBatchWorkspace(
       }
       if (signal.aborted) throw new Error("任务已手动停止");
 
-      // Log warnings / missing rows summary into per-job log buffer so reviewer can filter "提醒" in 日志 modal
       for (const r of result.rows) {
         if (r.status === "missing") {
           log("warn", `第 ${r.rowIndex + 1} 行未命中：${r.note}`);
@@ -1081,22 +1161,57 @@ export function renderBatchWorkspace(
         }
       }
 
-      const safeStem = primaryInputName.replace(/[\\/:*?"<>|]/g, "_").replace(/_(?:已整理|对比稿|已提取)$/g, "");
+      let safeStem = primaryInputName
+        .replace(/[\\/:*?"<>|]/g, "_")
+        .replace(/_(?:已整理|对比稿|已提取)$/g, "");
+
+      // Prevent output filename overwrite when 1 shared base .docx (or online manifest) is paired with multiple scripts of the same language
+      const siblingJobs = store.batchJobsByTab[job.tabId];
+      const collidingSiblings = siblingJobs.filter(
+        (x) =>
+          x.id !== job.id &&
+          x.langName === effectiveLang &&
+          ((x.baseDocxFile && x.baseDocxFile.fileName === baseName) ||
+            (x.onlineBaseDocxUrl && x.onlineBaseDocxUrl === job.onlineBaseDocxUrl) ||
+            (!x.baseDocxFile && !x.onlineBaseDocxUrl && x.title === job.title)),
+      );
+      if (collidingSiblings.length > 0) {
+        const rawDisambig = job.scriptFile
+          ? stripFileExt(job.scriptFile.fileName)
+          : job.title || `任务${siblingJobs.indexOf(job) + 1}`;
+        const scriptSuffix = rawDisambig.replace(/[\\/:*?"<>|]/g, "_").trim();
+        if (scriptSuffix && !safeStem.endsWith(scriptSuffix)) {
+          safeStem = `${safeStem}_${scriptSuffix}`;
+        } else {
+          safeStem = `${safeStem}_${siblingJobs.indexOf(job) + 1}`;
+        }
+      }
+
       const customOutDir = (store.batchOutputDirs[job.tabId] || "").trim();
       const targetOutDir = customOutDir || joinLocalSubdir(job.primaryDir, "已整理_输出");
+      const fallbackDir =
+        job.primaryDir && job.primaryDir !== "浏览器导入" && job.primaryDir !== "在线配置表"
+          ? job.primaryDir
+          : undefined;
 
       if (result.sourceDocx) {
         const cleanDocxBytes = await exportWorkflowResultToDocx(result);
+        const isPlaceholderBase = /^中英[XxＸｘ][_\-\s]/i.test(safeStem);
         const langSuffix =
           job.tabId === "trilingual-update"
             ? ""
-            : safeStem.includes(effectiveLang)
+            : !isPlaceholderBase && safeStem.endsWith(`_${effectiveLang}`)
               ? ""
               : `_${effectiveLang}`;
         const outFileName = `${safeStem}${langSuffix}_已整理.docx`;
 
         if (targetOutDir) {
-          const savedMain = await hostBridge.writeLocalOutputFile(targetOutDir, outFileName, cleanDocxBytes);
+          const savedMain = await hostBridge.writeLocalOutputFile(
+            targetOutDir,
+            outFileName,
+            cleanDocxBytes,
+            fallbackDir,
+          );
           job.savedOutputPath = savedMain.savedPath;
           log("info", `✅ 已保存整理稿：${savedMain.savedPath}`);
         } else {
@@ -1108,12 +1223,16 @@ export function renderBatchWorkspace(
           log("info", `✅ 已触发浏览器下载：${outFileName}`);
         }
 
-        // Dual output for Tab 2 (Trilingual / Bilingual Update): ALSO generate Word Track Changes diff manuscript (_对比稿.docx)!
         if (job.tabId === "trilingual-update") {
           const diffBytes = await exportWorkflowTrackChangesDiffDocx(result);
           const diffFileName = `${safeStem}_对比稿.docx`;
           if (targetOutDir) {
-            const savedDiff = await hostBridge.writeLocalOutputFile(targetOutDir, diffFileName, diffBytes);
+            const savedDiff = await hostBridge.writeLocalOutputFile(
+              targetOutDir,
+              diffFileName,
+              diffBytes,
+              fallbackDir,
+            );
             job.savedDiffPath = savedDiff.savedPath;
             log("info", `✅ 已同步生成 Word 修订对比稿：${savedDiff.savedPath}`);
           } else {
@@ -1126,13 +1245,17 @@ export function renderBatchWorkspace(
           }
         }
 
-        // Companion God's words trilingual passages export (_神话段落.docx) for 1. 剧转文 and 2. 三语/中英更新 ONLY (not 3. 报道转文)
         if (job.tabId === "script-to-article" || job.tabId === "trilingual-update") {
           const godWordsBytes = await exportGodWordsTrilingualDocx(result, jobCatalog);
           if (godWordsBytes) {
             const gwFileName = `${safeStem}${langSuffix}_神话段落.docx`;
             if (targetOutDir) {
-              const savedGw = await hostBridge.writeLocalOutputFile(targetOutDir, gwFileName, godWordsBytes);
+              const savedGw = await hostBridge.writeLocalOutputFile(
+                targetOutDir,
+                gwFileName,
+                godWordsBytes,
+                fallbackDir,
+              );
               job.savedGodWordsPath = savedGw.savedPath;
               log("info", `✅ 已同步导出对应神话三语段落稿：${savedGw.savedPath}`);
             } else {
@@ -1149,7 +1272,12 @@ export function renderBatchWorkspace(
         const csvBytes = buildCsvBytes(result.ytbRows);
         const outCsvName = `${safeStem}_${effectiveLang}_已提取.csv`;
         if (targetOutDir) {
-          const savedCsv = await hostBridge.writeLocalOutputFile(targetOutDir, outCsvName, csvBytes);
+          const savedCsv = await hostBridge.writeLocalOutputFile(
+            targetOutDir,
+            outCsvName,
+            csvBytes,
+            fallbackDir,
+          );
           job.savedOutputPath = savedCsv.savedPath;
           log("info", `✅ 已保存 YTB 提取表：${savedCsv.savedPath}`);
         } else {
@@ -1212,7 +1340,6 @@ export function renderBatchWorkspace(
   const pumpBatchScheduler = () => {
     recomputeQueuePositions();
     const allQueued: BatchQueueJob[] = [];
-    // Prioritize current active tab first, then background tabs
     const tabOrder: BatchWorkflowTabId[] = [
       tabId,
       ...([
@@ -1241,7 +1368,20 @@ export function renderBatchWorkspace(
     notifyStateChanged();
   };
 
-  const enqueueJobsToRun = (targets: BatchQueueJob[]) => {
+  const enqueueJobsToRun = async (targets: BatchQueueJob[]): Promise<void> => {
+    const candidates = targets.filter((j) => j.status !== "running" && j.status !== "queued");
+    const readyCandidates = candidates.filter((j) => !checkJobMissingRequirement(j));
+    const hasNoLocalPrimaryDir = readyCandidates.some((j) => !isLocalDirPath(j.primaryDir));
+    if (readyCandidates.length > 0 && hasNoLocalPrimaryDir && !(store.batchOutputDirs[tabId] || "").trim()) {
+      const picked = await hostBridge
+        .pickLocalFolder({ title: "请选择批量导出文件的保存文件夹" })
+        .catch(() => "");
+      if (picked) {
+        store.batchOutputDirs[tabId] = picked;
+        savePrefsToStorage();
+      }
+    }
+
     let queuedAny = false;
     for (const job of targets) {
       if (job.status === "running" || job.status === "queued") continue;
@@ -1281,10 +1421,159 @@ export function renderBatchWorkspace(
     }
   };
 
-  const ingestCandidateFiles = (incoming: RawBatchCandidateFile[]) => {
+  const bindSharedBaseDocxForCurrentTab = (cand: RawBatchCandidateFile) => {
+    const prevShared = store.sharedBaseDocxByTab[tabId];
+    store.sharedBaseDocxByTab[tabId] = cand;
+    const pendingJobs = jobs.filter((j) => j.status === "pending");
+
+    for (const j of jobs) {
+      if (j.status === "running" || j.status === "queued") continue;
+      const missingBase = !j.baseDocxFile && !j.onlineBaseDocxUrl;
+      const usingPrevShared = Boolean(prevShared && j.baseDocxFile?.id === prevShared.id);
+      const singlePendingReplace =
+        j.status === "pending" && pendingJobs.length === 1 && !j.onlineBaseDocxUrl;
+      if (missingBase || usingPrevShared || singlePendingReplace) {
+        j.baseDocxFile = cand;
+        if (!isLocalDirPath(j.primaryDir) && isLocalDirPath(cand.parentDir)) {
+          j.primaryDir = cand.parentDir;
+        }
+        if (j.status === "failed" && !checkJobMissingRequirement(j)) {
+          j.status = "pending";
+          j.errorMsg = undefined;
+        }
+        appendJobLog(j, "info", `已绑定公共中英底稿：${cand.fileName}`);
+      }
+    }
+    diagLog.info("公共底稿", `已加载公共中英底稿：${cand.fileName}`);
+    notifyStateChanged();
+  };
+
+  const ingestCandidateFiles = (
+    incoming: RawBatchCandidateFile[],
+    opts?: { forceDocxSlot?: "oldDocx" | "baseDocx" },
+  ) => {
     if (incoming.length === 0) return;
 
-    // 1. First try attaching incoming missing partner files onto existing unpaired jobs in `jobs`!
+    // Special case: on Tab 1 / Tab 3, if 1 .docx is dropped while multiple script-only jobs are waiting, bind it across all of them
+    if (
+      (tabId === "script-to-article" || tabId === "report-to-article") &&
+      incoming.length === 1 &&
+      incoming[0].ext === ".docx"
+    ) {
+      const waitingScriptJobs = jobs.filter(
+        (j) =>
+          !j.baseDocxFile &&
+          !j.onlineBaseDocxUrl &&
+          (j.scriptFile || j.onlineScriptUrl) &&
+          j.status !== "running" &&
+          j.status !== "queued",
+      );
+      if (waitingScriptJobs.length > 1) {
+        bindSharedBaseDocxForCurrentTab(incoming[0]);
+        return;
+      }
+    }
+
+    // Explicit slot overrides for Tab 2 separate buttons (Old Docx vs Base Docx)
+    if (tabId === "trilingual-update" && opts?.forceDocxSlot === "oldDocx") {
+      const isTwoCol = store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only";
+      for (const cand of incoming) {
+        if (cand.ext !== ".docx") continue;
+        const analyzed = analyzeCandidateFile(cand);
+        const waitingBaseOnlyJob = jobs.find((j) => {
+          if (j.oldDocxFile || !j.baseDocxFile || j.status === "running" || j.status === "queued") {
+            return false;
+          }
+          const bm = extractCorePairingMeta(j.baseDocxFile.fileName);
+          return Boolean(
+            bm.coreKey &&
+              analyzed.coreKey &&
+              (bm.coreKey === analyzed.coreKey ||
+                bm.coreKey.includes(analyzed.coreKey) ||
+                analyzed.coreKey.includes(bm.coreKey)),
+          );
+        });
+        if (waitingBaseOnlyJob) {
+          waitingBaseOnlyJob.oldDocxFile = cand;
+          if (!isTwoCol && analyzed.detectedLangName) {
+            waitingBaseOnlyJob.langName = analyzed.detectedLangName;
+          }
+          appendJobLog(waitingBaseOnlyJob, "info", `已配对待更新旧稿：${cand.fileName}`);
+          continue;
+        }
+        jobs.push({
+          id: nextJobId(),
+          tabId,
+          selected: true,
+          title: analyzed.displayCoreTitle || cand.fileName,
+          langName: isTwoCol ? "英文" : analyzed.detectedLangName || store.targetLanguage,
+          primaryDir: cand.parentDir,
+          oldDocxFile: cand,
+          status: "pending",
+          stageCurrent: 0,
+          stageTotal: 4,
+          stageLabel: "就绪",
+          elapsedMs: 0,
+          logs: [{ ts: nowHms(), level: "info", message: `已加入待更新旧稿：${cand.fileName}` }],
+        });
+      }
+      notifyStateChanged();
+      return;
+    }
+
+    if (tabId === "trilingual-update" && opts?.forceDocxSlot === "baseDocx") {
+      for (const cand of incoming) {
+        if (cand.ext !== ".docx") continue;
+        const analyzed = analyzeCandidateFile(cand);
+        const matchedOldJob =
+          jobs.find((j) => {
+            if (j.baseDocxFile || !j.oldDocxFile || j.status === "running" || j.status === "queued") {
+              return false;
+            }
+            const om = extractCorePairingMeta(j.oldDocxFile.fileName);
+            return Boolean(
+              om.coreKey &&
+                analyzed.coreKey &&
+                (om.coreKey === analyzed.coreKey ||
+                  om.coreKey.includes(analyzed.coreKey) ||
+                  analyzed.coreKey.includes(om.coreKey)),
+            );
+          }) ??
+          (incoming.length === 1
+            ? jobs.find(
+                (j) =>
+                  !j.baseDocxFile &&
+                  Boolean(j.oldDocxFile) &&
+                  j.status !== "running" &&
+                  j.status !== "queued",
+              )
+            : undefined);
+        if (matchedOldJob) {
+          matchedOldJob.baseDocxFile = cand;
+          appendJobLog(matchedOldJob, "info", `已配对中英底稿：${cand.fileName}`);
+        } else {
+          jobs.push({
+            id: nextJobId(),
+            tabId,
+            selected: true,
+            title: analyzed.displayCoreTitle || cand.fileName,
+            langName: analyzed.detectedLangName || store.targetLanguage,
+            primaryDir: cand.parentDir,
+            baseDocxFile: cand,
+            status: "pending",
+            stageCurrent: 0,
+            stageTotal: 4,
+            stageLabel: "就绪",
+            elapsedMs: 0,
+            logs: [{ ts: nowHms(), level: "info", message: `已加入中英底稿：${cand.fileName}` }],
+          });
+        }
+      }
+      notifyStateChanged();
+      return;
+    }
+
+    // 1. Try attaching incoming missing partner files onto existing unpaired jobs in `jobs`
     const remaining: RawBatchCandidateFile[] = [];
     for (const cand of incoming) {
       const analyzed = analyzeCandidateFile(cand);
@@ -1292,16 +1581,40 @@ export function renderBatchWorkspace(
 
       if (tabId === "script-to-article" || tabId === "report-to-article") {
         if (cand.ext === ".xlsx" || cand.ext === ".csv") {
-          const waitingDocJob = jobs.find((j) => !j.scriptFile && j.baseDocxFile && j.status !== "running");
+          const waitingDocJob = jobs.find(
+            (j) =>
+              !j.scriptFile &&
+              !j.onlineScriptUrl &&
+              (j.baseDocxFile || j.onlineBaseDocxUrl) &&
+              j.status !== "running" &&
+              j.status !== "queued",
+          );
           const exactDocJob = jobs.find((j) => {
-            if (j.scriptFile || !j.baseDocxFile || j.status === "running") return false;
-            const bm = extractCorePairingMeta(j.baseDocxFile.fileName);
-            return Boolean(bm.coreKey && analyzed.coreKey && (bm.coreKey === analyzed.coreKey || bm.coreKey.includes(analyzed.coreKey) || analyzed.coreKey.includes(bm.coreKey)));
+            if (
+              j.scriptFile ||
+              j.onlineScriptUrl ||
+              (!j.baseDocxFile && !j.onlineBaseDocxUrl) ||
+              j.status === "running" ||
+              j.status === "queued"
+            ) {
+              return false;
+            }
+            const bm = extractCorePairingMeta(j.baseDocxFile?.fileName || j.title);
+            return Boolean(
+              bm.coreKey &&
+                analyzed.coreKey &&
+                (bm.coreKey === analyzed.coreKey ||
+                  bm.coreKey.includes(analyzed.coreKey) ||
+                  analyzed.coreKey.includes(bm.coreKey)),
+            );
           });
           const targetJ = exactDocJob ?? (incoming.length === 1 ? waitingDocJob : undefined);
           if (targetJ) {
             targetJ.scriptFile = cand;
             if (analyzed.detectedLangName) targetJ.langName = analyzed.detectedLangName;
+            if (!isLocalDirPath(targetJ.primaryDir) && isLocalDirPath(cand.parentDir)) {
+              targetJ.primaryDir = cand.parentDir;
+            }
             if (targetJ.status === "failed") {
               targetJ.status = "pending";
               targetJ.errorMsg = undefined;
@@ -1310,32 +1623,89 @@ export function renderBatchWorkspace(
             attached = true;
           }
         } else if (cand.ext === ".docx") {
-          const exactScriptJob = jobs.find((j) => {
-            if (j.baseDocxFile || !j.scriptFile || j.status === "running") return false;
-            const sm = extractCorePairingMeta(j.scriptFile.fileName);
-            return Boolean(sm.coreKey && analyzed.coreKey && (sm.coreKey === analyzed.coreKey || sm.coreKey.includes(analyzed.coreKey) || analyzed.coreKey.includes(sm.coreKey)));
-          });
-          const singleWaitJob = incoming.length === 1 ? jobs.find((j) => !j.baseDocxFile && j.scriptFile && j.status !== "running") : undefined;
-          const targetJ = exactScriptJob ?? singleWaitJob;
-          if (targetJ) {
-            targetJ.baseDocxFile = cand;
-            if (targetJ.status === "failed") {
-              targetJ.status = "pending";
-              targetJ.errorMsg = undefined;
+          const matchingScriptJobs = jobs.filter((j) => {
+            if (
+              j.baseDocxFile ||
+              j.onlineBaseDocxUrl ||
+              (!j.scriptFile && !j.onlineScriptUrl) ||
+              j.status === "running" ||
+              j.status === "queued"
+            ) {
+              return false;
             }
-            appendJobLog(targetJ, "info", `已自动配对中英底稿：${cand.fileName}`);
+            const sm = extractCorePairingMeta(j.scriptFile?.fileName || j.title);
+            return Boolean(
+              sm.coreKey &&
+                analyzed.coreKey &&
+                (sm.coreKey === analyzed.coreKey ||
+                  sm.coreKey.includes(analyzed.coreKey) ||
+                  analyzed.coreKey.includes(sm.coreKey)),
+            );
+          });
+          if (matchingScriptJobs.length > 0) {
+            for (const targetJ of matchingScriptJobs) {
+              targetJ.baseDocxFile = cand;
+              if (!isLocalDirPath(targetJ.primaryDir) && isLocalDirPath(cand.parentDir)) {
+                targetJ.primaryDir = cand.parentDir;
+              }
+              if (targetJ.status === "failed") {
+                targetJ.status = "pending";
+                targetJ.errorMsg = undefined;
+              }
+              appendJobLog(targetJ, "info", `已自动配对中英底稿：${cand.fileName}`);
+            }
             attached = true;
+          } else if (incoming.length === 1) {
+            const singleWaitJob = jobs.find(
+              (j) =>
+                !j.baseDocxFile &&
+                !j.onlineBaseDocxUrl &&
+                (j.scriptFile || j.onlineScriptUrl) &&
+                j.status !== "running" &&
+                j.status !== "queued",
+            );
+            if (singleWaitJob) {
+              singleWaitJob.baseDocxFile = cand;
+              if (!isLocalDirPath(singleWaitJob.primaryDir) && isLocalDirPath(cand.parentDir)) {
+                singleWaitJob.primaryDir = cand.parentDir;
+              }
+              if (singleWaitJob.status === "failed") {
+                singleWaitJob.status = "pending";
+                singleWaitJob.errorMsg = undefined;
+              }
+              appendJobLog(singleWaitJob, "info", `已自动配对中英底稿：${cand.fileName}`);
+              attached = true;
+            }
           }
         }
       } else if (tabId === "trilingual-update") {
         if (cand.ext === ".xlsx" || cand.ext === ".csv") {
-          const exactTuJob = jobs.find((j) => {
-            if (j.scriptFile || j.status === "running") return false;
-            const refF = j.oldDocxFile ?? j.baseDocxFile;
-            if (!refF) return false;
-            const rm = extractCorePairingMeta(refF.fileName);
-            return Boolean(rm.coreKey && analyzed.coreKey && (rm.coreKey === analyzed.coreKey || rm.coreKey.includes(analyzed.coreKey) || analyzed.coreKey.includes(rm.coreKey)));
-          });
+          const exactTuJob =
+            jobs.find((j) => {
+              if (j.scriptFile || j.onlineScriptUrl || j.status === "running" || j.status === "queued") {
+                return false;
+              }
+              const refF = j.oldDocxFile ?? j.baseDocxFile;
+              if (!refF) return false;
+              const rm = extractCorePairingMeta(refF.fileName);
+              return Boolean(
+                rm.coreKey &&
+                  analyzed.coreKey &&
+                  (rm.coreKey === analyzed.coreKey ||
+                    rm.coreKey.includes(analyzed.coreKey) ||
+                    analyzed.coreKey.includes(rm.coreKey)),
+              );
+            }) ??
+            (incoming.length === 1
+              ? jobs.find(
+                  (j) =>
+                    !j.scriptFile &&
+                    !j.onlineScriptUrl &&
+                    Boolean(j.oldDocxFile || j.baseDocxFile) &&
+                    j.status !== "running" &&
+                    j.status !== "queued",
+                )
+              : undefined);
           if (exactTuJob) {
             exactTuJob.scriptFile = cand;
             if (exactTuJob.status === "failed") {
@@ -1347,7 +1717,9 @@ export function renderBatchWorkspace(
           }
         } else if (cand.ext === ".docx" && analyzed.docxRole === "zh_en_base") {
           const exactOldJob = jobs.find((j) => {
-            if (j.baseDocxFile || !j.oldDocxFile || j.status === "running") return false;
+            if (j.baseDocxFile || !j.oldDocxFile || j.status === "running" || j.status === "queued") {
+              return false;
+            }
             const om = extractCorePairingMeta(j.oldDocxFile.fileName);
             return Boolean(om.coreKey && analyzed.coreKey && om.coreKey === analyzed.coreKey);
           });
@@ -1362,13 +1734,18 @@ export function renderBatchWorkspace(
       if (!attached) remaining.push(cand);
     }
 
-    // 2. Pair remaining files into new batch job rows
+    // 2. Pair remaining files into new batch job rows (binding sharedBaseDocx on Tab 1 / Tab 3!)
     if (remaining.length > 0) {
+      const sharedBaseDocx =
+        tabId === "script-to-article" || tabId === "report-to-article"
+          ? store.sharedBaseDocxByTab[tabId]
+          : undefined;
       const drafts = buildPairedBatchJobs(remaining, {
         workflowId: tabId,
         tuColumnScope: store.tuColumnScope,
         tuMode: store.tuMode,
         esMode: store.esMode,
+        sharedBaseDocx,
       });
 
       const isTuTwoCol =
@@ -1413,43 +1790,327 @@ export function renderBatchWorkspace(
     notifyStateChanged();
   };
 
-  const pickSlotFileForJob = async (job: BatchQueueJob, slot: "baseDocx" | "oldDocx" | "script") => {
-    const wantExts = slot === "script" ? ["xlsx", "csv"] : ["docx"];
+  const ingestManifestRowsIntoQueue = (
+    rows: BatchManifestCell[][],
+    sourceLabel: string,
+    primaryDir = "在线配置表",
+  ) => {
+    const items = parseBatchManifestRows(rows, store.targetLanguage);
+    if (items.length === 0) {
+      alert(
+        "未在配置表中识别到包含有效 Google 剧本表格或底稿文档链接的数据行。\n请确认表格格式为：A列标题 · B列剧本表格链接 · C列底稿文档链接（支持智能芯片与超链接）。",
+      );
+      return;
+    }
+
+    const sharedDocx =
+      tabId === "script-to-article" || tabId === "report-to-article"
+        ? store.sharedBaseDocxByTab[tabId]
+        : undefined;
+
+    for (const item of items) {
+      const attachShared = !item.onlineBaseDocxUrl ? sharedDocx : undefined;
+      const summaryParts = [
+        item.scriptLabel || (item.onlineScriptUrl ? "在线剧本表格" : ""),
+        item.baseDocLabel || (item.onlineBaseDocxUrl ? "在线底稿文档" : attachShared?.fileName || ""),
+      ].filter(Boolean);
+
+      jobs.push({
+        id: nextJobId(),
+        tabId,
+        selected: true,
+        title: item.title,
+        langName: item.langName,
+        primaryDir: isLocalDirPath(primaryDir) ? primaryDir : attachShared?.parentDir || "在线配置表",
+        ...(attachShared ? { baseDocxFile: attachShared } : {}),
+        ...(item.onlineBaseDocxUrl ? { onlineBaseDocxUrl: item.onlineBaseDocxUrl } : {}),
+        ...(item.onlineScriptUrl ? { onlineScriptUrl: item.onlineScriptUrl } : {}),
+        status: "pending",
+        stageCurrent: 0,
+        stageTotal: 4,
+        stageLabel: "就绪",
+        elapsedMs: 0,
+        logs: [
+          {
+            ts: nowHms(),
+            level: "info",
+            message: `已从配置表「${sourceLabel}」导入：${summaryParts.join(" + ") || item.title}`,
+          },
+        ],
+      });
+    }
+
+    diagLog.info("配置表导入", `已从「${sourceLabel}」批量生成 ${items.length} 条任务`);
+    notifyStateChanged();
+  };
+
+  const handleFetchOnlineScriptUrl = async (rawUrl: string) => {
+    const url = rawUrl.trim();
+    if (!url || fetchingScriptUrlBusy) return;
+    store.batchScriptUrls[tabId] = url;
+    fetchingScriptUrlBusy = true;
+    notifyStateChanged();
+
+    try {
+      const fetched = await services.fetchGoogleSheetTabs(url);
+      const sheetNames = fetched.sheets.map((s) => s.name);
+      const preferred = pickPreferredSheetTab(fetched.sheets);
+      const isTwoCol =
+        tabId === "trilingual-update" &&
+        (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only");
+      const detLang = isTwoCol
+        ? "英文"
+        : detectLanguageFromFileName(fetched.title) || store.targetLanguage;
+      const meta = extractCorePairingMeta(fetched.title);
+
+      // Pair onto an existing unpaired job if title matches (or single waiting job on Tab 2)
+      const matchingWaitingJob =
+        jobs.find((j) => {
+          if (j.scriptFile || j.onlineScriptUrl || j.status === "running" || j.status === "queued") {
+            return false;
+          }
+          const refName = j.oldDocxFile?.fileName || j.baseDocxFile?.fileName || j.title;
+          const rm = extractCorePairingMeta(refName);
+          return Boolean(
+            rm.coreKey &&
+              meta.coreKey &&
+              (rm.coreKey === meta.coreKey ||
+                rm.coreKey.includes(meta.coreKey) ||
+                meta.coreKey.includes(rm.coreKey)),
+          );
+        }) ??
+        (tabId === "trilingual-update"
+          ? jobs.find(
+              (j) =>
+                !j.scriptFile &&
+                !j.onlineScriptUrl &&
+                Boolean(j.oldDocxFile || j.baseDocxFile) &&
+                j.status !== "running" &&
+                j.status !== "queued",
+            )
+          : undefined);
+
+      if (matchingWaitingJob) {
+        matchingWaitingJob.onlineScriptUrl = url;
+        matchingWaitingJob.availableSheetNames = sheetNames;
+        matchingWaitingJob.selectedSheetName = preferred?.name;
+        if (!isTwoCol && detectLanguageFromFileName(fetched.title)) {
+          matchingWaitingJob.langName = detLang;
+        }
+        if (matchingWaitingJob.status === "failed" && !checkJobMissingRequirement(matchingWaitingJob)) {
+          matchingWaitingJob.status = "pending";
+          matchingWaitingJob.errorMsg = undefined;
+        }
+        appendJobLog(
+          matchingWaitingJob,
+          "info",
+          `已关联在线 Google 表格：${fetched.title}${preferred ? ` [${preferred.name}]` : ""}`,
+        );
+      } else {
+        const sharedBase =
+          tabId === "script-to-article" || tabId === "report-to-article"
+            ? store.sharedBaseDocxByTab[tabId]
+            : undefined;
+        jobs.push({
+          id: nextJobId(),
+          tabId,
+          selected: true,
+          title: meta.displayCoreTitle || fetched.title,
+          langName: detLang,
+          primaryDir: sharedBase?.parentDir || "",
+          ...(sharedBase ? { baseDocxFile: sharedBase } : {}),
+          onlineScriptUrl: url,
+          availableSheetNames: sheetNames,
+          selectedSheetName: preferred?.name,
+          status: "pending",
+          stageCurrent: 0,
+          stageTotal: 4,
+          stageLabel: "就绪",
+          elapsedMs: 0,
+          logs: [
+            {
+              ts: nowHms(),
+              level: "info",
+              message: `已拉取在线表格：${fetched.title}${preferred ? ` [${preferred.name}]` : ""}${
+                sharedBase ? ` + 公共底稿 ${sharedBase.fileName}` : ""
+              }`,
+            },
+          ],
+        });
+      }
+
+      store.batchScriptUrls[tabId] = "";
+      diagLog.info("在线剧本", `已拉取 Google 表格「${fetched.title}」（${sheetNames.length} 个工作表）`);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      fetchingScriptUrlBusy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const handleManifestFileBytes = async (
+    bytes: Uint8Array,
+    fileName: string,
+    parentDir = "在线配置表",
+  ) => {
+    if (fileName.toLowerCase().endsWith(".csv")) {
+      const txt = new TextDecoder("utf-8").decode(bytes);
+      const grid = readCsvGrid(txt);
+      const richRows: BatchManifestCell[][] = grid.map((r) => r.map((cellText) => ({ text: cellText })));
+      ingestManifestRowsIntoQueue(richRows, fileName, parentDir);
+      return;
+    }
+    const richTabs = await readXlsxRichSheets(bytes);
+    if (richTabs.length === 0) {
+      throw new Error(`配置表 ${fileName} 中没有可读取的工作表`);
+    }
+    const chosenTab =
+      richTabs.find((t) => parseBatchManifestRows(t.rows, store.targetLanguage).length > 0) ??
+      richTabs[0];
+    ingestManifestRowsIntoQueue(chosenTab.rows, `${fileName} [${chosenTab.name}]`, parentDir);
+  };
+
+  const handleFetchOnlineManifestUrl = async (rawUrl: string) => {
+    const url = rawUrl.trim();
+    if (!url || fetchingManifestUrlBusy) return;
+    store.batchManifestUrls[tabId] = url;
+    fetchingManifestUrlBusy = true;
+    notifyStateChanged();
+
+    try {
+      const rich = await services.fetchGoogleSheetRichGrid(url);
+      ingestManifestRowsIntoQueue(rich.rows, rich.title, "在线配置表");
+      store.batchManifestUrls[tabId] = "";
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      fetchingManifestUrlBusy = false;
+      notifyStateChanged();
+    }
+  };
+
+  const pickLocalCandidatesWithFallback = async (opts: {
+    title: string;
+    extensions: Array<"docx" | "xlsx" | "csv">;
+    fallbackInputSelector: string;
+    onPicked: (cands: RawBatchCandidateFile[]) => void;
+  }) => {
     try {
       const paths = await hostBridge.pickLocalFiles({
-        title: slot === "script" ? "选择配对的剧本/选段表格 (.xlsx/.csv)" : "选择配对的 Word 稿件 (.docx)",
-        defaultDir: job.primaryDir && job.primaryDir !== "浏览器导入" ? job.primaryDir : undefined,
-        extensions: wantExts,
+        title: opts.title,
+        extensions: opts.extensions,
       });
       if (!paths || paths.length === 0) return;
-      const scanned = await hostBridge.scanLocalBatchPaths([paths[0]], wantExts.map((e) => `.${e}`), false);
-      const item = scanned.files[0];
-      if (!item) return;
-      const cand: RawBatchCandidateFile = {
-        id: nextCandidateId(),
-        fileName: item.fileName,
-        filePath: item.filePath,
-        parentDir: item.parentDir,
-        ext: item.ext.toLowerCase() as ".docx" | ".xlsx" | ".csv",
-      };
-      if (slot === "baseDocx") job.baseDocxFile = cand;
-      else if (slot === "oldDocx") job.oldDocxFile = cand;
-      else {
+      const scanned = await hostBridge.scanLocalBatchPaths(
+        paths,
+        opts.extensions.map((e) => `.${e}`),
+        true,
+      );
+      opts.onPicked(
+        scanned.files.map((sf) => ({
+          id: nextCandidateId(),
+          fileName: sf.fileName,
+          filePath: sf.filePath,
+          parentDir: sf.parentDir,
+          ext: sf.ext.toLowerCase() as ".docx" | ".xlsx" | ".csv",
+        })),
+      );
+    } catch {
+      container.querySelector<HTMLInputElement>(opts.fallbackInputSelector)?.click();
+    }
+  };
+
+  const pickLocalFolderCandidates = async (
+    title: string,
+    extensions: Array<"docx" | "xlsx" | "csv">,
+  ) => {
+    try {
+      const folder = await hostBridge.pickLocalFolder({ title });
+      if (!folder) return;
+      const scanned = await hostBridge.scanLocalBatchPaths(
+        [folder],
+        extensions.map((e) => `.${e}`),
+        true,
+      );
+      if (scanned.files.length === 0) {
+        alert("所选文件夹内未找到匹配格式的文稿或表格文件");
+        return;
+      }
+      ingestCandidateFiles(
+        scanned.files.map((sf) => ({
+          id: nextCandidateId(),
+          fileName: sf.fileName,
+          filePath: sf.filePath,
+          parentDir: sf.parentDir,
+          ext: sf.ext.toLowerCase() as ".docx" | ".xlsx" | ".csv",
+        })),
+      );
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const pickSlotFileForJob = async (job: BatchQueueJob, slot: "baseDocx" | "oldDocx" | "script") => {
+    const wantExts = slot === "script" ? ["xlsx", "csv"] : ["docx"];
+    const applySlotCandidate = (cand: RawBatchCandidateFile) => {
+      if (slot === "baseDocx") {
+        job.baseDocxFile = cand;
+        job.onlineBaseDocxUrl = undefined;
+      } else if (slot === "oldDocx") {
+        job.oldDocxFile = cand;
+      } else {
         job.scriptFile = cand;
+        job.onlineScriptUrl = undefined;
+        job.availableSheetNames = undefined;
+        job.selectedSheetName = undefined;
         const det = detectLanguageFromFileName(cand.fileName);
-        if (det && !(tabId === "trilingual-update" && (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only"))) {
+        if (
+          det &&
+          !(
+            tabId === "trilingual-update" &&
+            (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only")
+          )
+        ) {
           job.langName = det;
         }
       }
-      if (!job.primaryDir || job.primaryDir === "浏览器导入") job.primaryDir = item.parentDir;
-      if (job.status === "failed") {
+      if (!isLocalDirPath(job.primaryDir) && isLocalDirPath(cand.parentDir)) {
+        job.primaryDir = cand.parentDir;
+      }
+      if (job.status === "failed" && !checkJobMissingRequirement(job)) {
         job.status = "pending";
         job.errorMsg = undefined;
       }
       appendJobLog(job, "info", `已手动指定文件：${cand.fileName}`);
       notifyStateChanged();
+    };
+
+    try {
+      const paths = await hostBridge.pickLocalFiles({
+        title:
+          slot === "script"
+            ? "选择配对的剧本/选段表格 (.xlsx/.csv)"
+            : "选择配对的 Word 稿件 (.docx)",
+        defaultDir: isLocalDirPath(job.primaryDir) ? job.primaryDir : undefined,
+        extensions: wantExts,
+      });
+      if (!paths || paths.length === 0) return;
+      const scanned = await hostBridge.scanLocalBatchPaths(
+        [paths[0]],
+        wantExts.map((e) => `.${e}`),
+        false,
+      );
+      const item = scanned.files[0];
+      if (!item) return;
+      applySlotCandidate({
+        id: nextCandidateId(),
+        fileName: item.fileName,
+        filePath: item.filePath,
+        parentDir: item.parentDir,
+        ext: item.ext.toLowerCase() as ".docx" | ".xlsx" | ".csv",
+      });
     } catch {
-      // Browser fallback file input
       const inp = document.createElement("input");
       inp.type = "file";
       inp.accept = slot === "script" ? ".xlsx,.csv" : ".docx";
@@ -1461,34 +2122,48 @@ export function renderBatchWorkspace(
           | ".docx"
           | ".xlsx"
           | ".csv";
-        const cand: RawBatchCandidateFile = {
+        const droppedPath = hostBridge.getDroppedFilePath(f);
+        applySlotCandidate({
           id: nextCandidateId(),
           fileName: f.name,
-          parentDir: hostBridge.getDroppedFilePath(f)?.replace(/[\\/][^\\/]+$/, "") || job.primaryDir || "浏览器导入",
-          filePath: hostBridge.getDroppedFilePath(f) || undefined,
+          parentDir:
+            droppedPath?.replace(/[\\/][^\\/]+$/, "") || job.primaryDir || "浏览器导入",
+          filePath: droppedPath || undefined,
           ext,
           browserFile: f,
-        };
-        if (slot === "baseDocx") job.baseDocxFile = cand;
-        else if (slot === "oldDocx") job.oldDocxFile = cand;
-        else job.scriptFile = cand;
-        if (job.status === "failed") {
-          job.status = "pending";
-          job.errorMsg = undefined;
-        }
-        appendJobLog(job, "info", `已手动指定文件：${cand.fileName}`);
-        notifyStateChanged();
+        });
       };
       inp.click();
-    };
+    }
   };
 
-  // Render full batch workspace UI
+  // Compute UI view model
   const allLangs = getAllLanguageNames();
   const isTuTwoCol =
     tabId === "trilingual-update" &&
     (store.tuColumnScope === "zh_en" || store.tuColumnScope === "en_only");
+  const activeLang = isTuTwoCol ? "英文" : store.targetLanguage;
+  const activeRule = resolvePunctuationRule(activeLang, store.customRules);
+  const typo = getLanguageTypographySpec(activeRule.langCode);
   const curOutDir = store.batchOutputDirs[tabId] || "";
+  const sharedBaseDocx = store.sharedBaseDocxByTab[tabId];
+  const curScriptUrl = store.batchScriptUrls[tabId] || "";
+  const curManifestUrl = store.batchManifestUrls[tabId] || "";
+
+  const catalogLoaded = Boolean(
+    store.catalogsByLang[activeLang] || store.catalogsByLang[activeRule.langName],
+  );
+  const activeLinks = services.buildMergedLinksForLang(activeLang);
+  const hasCloudSource = Boolean(
+    activeLinks.articleCatalogUrl ||
+      activeLinks.specialCitationsUrl ||
+      activeLinks.bibleSheetUrl ||
+      activeLinks.idiomSheetUrl ||
+      activeLinks.wordHymnDirUrl ||
+      activeLinks.churchHymnDirUrl ||
+      activeLinks.hymnSheetUrl ||
+      activeLinks.fellowshipDocUrl,
+  );
 
   const totalCount = jobs.length;
   const selectedJobs = jobs.filter((j) => j.selected);
@@ -1501,115 +2176,480 @@ export function renderBatchWorkspace(
   const runnableAllJobs = jobs.filter((j) => j.status !== "running" && j.status !== "queued");
   const allChecked = totalCount > 0 && selectedJobs.length === totalCount;
 
-  const renderTabSpecificConfigRows = (): string => {
+  const renderManifestImportBox = (): string => `
+    <div class="manifest-import-box">
+      <label class="field-label" style="font-size:var(--text-xs);font-weight:650;">
+        批量配置表导入（A列标题 / B列剧本链接 / C列底稿链接）
+      </label>
+      <button type="button" id="btn-pick-manifest-file" class="btn btn-compact" style="inline-size:100%;">
+        ${icons.tableGrid} 上传配置表 (.xlsx / .csv)
+      </button>
+      <input id="inp-manifest-file-fallback" type="file" accept=".xlsx,.csv" hidden />
+      <div class="input-inline-row">
+        <input
+          id="inp-manifest-url"
+          type="text"
+          class="text-input select-compact"
+          placeholder="或粘贴 Google 配置表链接..."
+          value="${esc(curManifestUrl)}"
+        />
+        <button
+          type="button"
+          id="btn-fetch-manifest-url"
+          class="btn btn-compact"
+          ${fetchingManifestUrlBusy ? "disabled" : ""}
+        >${fetchingManifestUrlBusy ? "导入中..." : "导入配置表"}</button>
+      </div>
+      <div class="field-hint">
+        自动读取表格每行的标题、剧本链接、中英底稿链接（支持智能芯片与超链接），一键生成整批剧转文任务。
+      </div>
+    </div>
+  `;
+
+  const renderRailTabSection = (): string => {
     if (tabId === "script-to-article") {
       return `
-        <div class="batch-config-row">
+        <div class="rail-section">
+          <h2 class="section-heading">1. 剧转文输入</h2>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label class="field-label">① 中英底稿 Word（2 列表格）</label>
+              <span class="field-hint">${sharedBaseDocx ? "已就绪" : "必选 / 可多选"}</span>
+            </div>
+            <button type="button" id="btn-s2a-pick-docx" class="btn btn-compact" style="inline-size:100%;">
+              ${icons.fileDoc} 选择中英底稿 Word (.docx)
+            </button>
+            <input id="inp-s2a-docx-fallback" type="file" multiple accept=".docx" hidden />
+            ${
+              sharedBaseDocx
+                ? `
+                  <div class="field-hint" style="color:var(--status-ok-fg);display:flex;align-items:flex-start;justify-content:space-between;gap:0.4rem;">
+                    <span style="overflow-wrap:anywhere;line-height:1.35;" title="${esc(sharedBaseDocx.fileName)}">已加载公共底稿：${esc(sharedBaseDocx.fileName)}</span>
+                    <button type="button" id="btn-clear-shared-docx" class="batch-slot-btn">[清除]</button>
+                  </div>
+                `
+                : `<div class="field-hint">选 1 份可作为多语系共用底稿；多选多份自动按篇名配对。</div>`
+            }
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="inp-batch-script-url">② 剧本表格（.xlsx / .csv / Google Sheet）</label>
+            <div class="btn-row-equal">
+              <button type="button" id="btn-s2a-pick-scripts" class="btn btn-compact">
+                ${icons.upload} 上传 .xlsx / .csv
+              </button>
+              <button type="button" id="btn-s2a-pick-script-dir" class="btn btn-compact">
+                ${icons.folderOpen} 选剧本文件夹
+              </button>
+            </div>
+            <input id="inp-s2a-script-fallback" type="file" multiple accept=".xlsx,.csv" hidden />
+            <div class="input-inline-row">
+              <input
+                id="inp-batch-script-url"
+                type="text"
+                class="text-input select-compact"
+                placeholder="或粘贴 Google 剧本表格链接..."
+                value="${esc(curScriptUrl)}"
+              />
+              <button
+                type="button"
+                id="btn-fetch-script-url"
+                class="btn btn-compact"
+                ${fetchingScriptUrlBusy ? "disabled" : ""}
+              >${fetchingScriptUrlBusy ? "拉取中..." : "拉取"}</button>
+            </div>
+          </div>
+
+          ${renderManifestImportBox()}
+
+          <div class="field-group">
+            <button type="button" id="btn-batch-pick-folder" class="btn btn-compact" style="inline-size:100%;">
+              ${icons.folderOpen} 选择含底稿+剧本的文件夹自动配对
+            </button>
+          </div>
+
           <label class="checkbox-row" style="font-size:var(--text-xs);">
             <input type="checkbox" id="chk-s2a-drop-en" ${store.s2aDropEnglishColumn ? "checked" : ""} />
-            <span>导出时删除中间英文列（如韩语双列成稿）</span>
+            <span>导出时删掉英文列（如韩语仅保留中/外两列）</span>
           </label>
-          <span class="field-hint">配对规则：拖入包含「中英底稿 .docx」与「剧本表格 .xlsx/.csv」的文件夹，系统自动按同名/同篇号配对成一条任务（也可单条手动补选）。</span>
         </div>
       `;
     }
+
     if (tabId === "trilingual-update") {
+      const scope = store.tuColumnScope;
+      const isFull = store.tuMode === "dialogue_and_scripture";
       return `
-        <div class="batch-config-row">
-          <div class="batch-inline-field">
-            <span class="batch-inline-label">更新列范围</span>
-            <div class="segmented-group" role="group" aria-label="更新列范围">
-              <button type="button" class="seg-option" data-tu-scope="zh_en_target" aria-pressed="${store.tuColumnScope === "zh_en_target"}">三语全更（中+英+外）</button>
-              <button type="button" class="seg-option" data-tu-scope="target_only" aria-pressed="${store.tuColumnScope === "target_only"}">只更外文（锁中英）</button>
-              <button type="button" class="seg-option" data-tu-scope="zh_en" aria-pressed="${store.tuColumnScope === "zh_en"}">中英双列全更</button>
-              <button type="button" class="seg-option" data-tu-scope="en_only" aria-pressed="${store.tuColumnScope === "en_only"}">中英只更英文</button>
+        <div class="rail-section">
+          <h2 class="section-heading">2. 更新范围与类型</h2>
+
+          <div class="field-group">
+            <label class="field-label">更新语种列范围</label>
+            <div class="segmented-group" role="group" aria-label="更新语种列范围" style="inline-size:100%;">
+              <button
+                type="button"
+                class="seg-option"
+                data-tu-scope="zh_en_target"
+                aria-pressed="${scope === "zh_en_target"}"
+                style="flex:1;"
+              >中英外</button>
+              <button
+                type="button"
+                class="seg-option"
+                data-tu-scope="target_only"
+                aria-pressed="${scope === "target_only"}"
+                style="flex:1;"
+              >只更外文(中英不更)</button>
+              <button
+                type="button"
+                class="seg-option"
+                data-tu-scope="${scope === "zh_en" ? "zh_en" : "en_only"}"
+                aria-pressed="${isTuTwoCol}"
+                style="flex:1;"
+              >中英</button>
+            </div>
+            ${
+              isTuTwoCol
+                ? `
+                  <div class="segmented-group" role="group" aria-label="中英稿中文列是否更新" style="inline-size:100%;margin-block-start:0.3rem;">
+                    <button
+                      type="button"
+                      class="seg-option"
+                      data-tu-scope="en_only"
+                      aria-pressed="${scope === "en_only"}"
+                      style="flex:1;"
+                    >只更新英文(中文不动)</button>
+                    <button
+                      type="button"
+                      class="seg-option"
+                      data-tu-scope="zh_en"
+                      aria-pressed="${scope === "zh_en"}"
+                      style="flex:1;"
+                    >中文+英文一起更</button>
+                  </div>
+                `
+                : ""
+            }
+          </div>
+
+          <div class="field-group">
+            <label class="field-label">更新内容类型</label>
+            <div class="segmented-group" role="group" aria-label="更新内容类型" style="inline-size:100%;">
+              <button
+                type="button"
+                class="seg-option"
+                data-tu-mode="scripture_only"
+                aria-pressed="${!isFull}"
+                style="flex:1;"
+              >只更新神话和摘自</button>
+              <button
+                type="button"
+                class="seg-option"
+                data-tu-mode="dialogue_and_scripture"
+                aria-pressed="${isFull}"
+                style="flex:1;"
+              >完整更新台词和神话和摘自</button>
             </div>
           </div>
-          <div class="batch-inline-field">
-            <span class="batch-inline-label">更新内容</span>
-            <div class="segmented-group" role="group" aria-label="更新内容模式">
-              <button type="button" class="seg-option" data-tu-mode="scripture_only" aria-pressed="${store.tuMode === "scripture_only"}">只更神话和摘自</button>
-              <button type="button" class="seg-option" data-tu-mode="dialogue_and_scripture" aria-pressed="${store.tuMode === "dialogue_and_scripture"}">完整更台词+神话+摘自</button>
-            </div>
-          </div>
+
           <label class="checkbox-row" style="font-size:var(--text-xs);font-weight:600;color:var(--text-primary);">
             <input type="checkbox" id="chk-tu-update-bible" ${store.tuUpdateBible ? "checked" : ""} />
-            <span>同时更新圣经章节（默认不勾，台前稿保持原圣经不变）</span>
+            <span>同时更新圣经章节（默认不勾，台前稿不更圣经）</span>
           </label>
-        </div>
-        <div class="batch-config-row">
-          <div class="batch-inline-field" style="flex:1;min-inline-size:280px;">
-            <span class="batch-inline-label">英文《话在肉身显现》HTML库</span>
-            <input
-              type="text"
-              id="inp-batch-en-html-dir"
-              class="text-input mono-input"
-              style="padding:0.32rem 0.55rem;font-size:var(--text-xs);"
-              placeholder="选择本地《话在肉身显现》最新稿 HTML 文件夹（更新英文/中英列必选，自动去 (s)/(pl)）..."
-              value="${esc(store.localEnHtmlDir)}"
-            />
-            <button type="button" id="btn-batch-pick-en-html" class="btn btn-compact">${icons.folderOpen} 选择HTML库</button>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label class="field-label" for="inp-batch-en-html-dir">英文《话在肉身显现》HTML库</label>
+              ${
+                store.enHtmlArticleCount > 0
+                  ? `<span class="field-hint" style="color:var(--status-ok-fg);">已索引 ${store.enHtmlArticleCount} 篇</span>`
+                  : ""
+              }
+            </div>
+            <div class="input-inline-row">
+              <input
+                type="text"
+                id="inp-batch-en-html-dir"
+                class="text-input mono-input select-compact"
+                placeholder="选择最新稿 HTML 文件夹（自动去 (s)/(pl)）..."
+                value="${esc(store.localEnHtmlDir)}"
+              />
+              <button type="button" id="btn-batch-pick-en-html" class="btn btn-compact">${icons.folderOpen} 选择HTML库</button>
+            </div>
           </div>
-          <span class="field-hint">每篇完成后自动输出 <strong>2 份文件</strong>：<code>_已整理.docx</code> 与带 Word 修订痕迹的 <code>_对比稿.docx</code>。</span>
+
+          <div class="field-group">
+            <label class="field-label">① ${isTuTwoCol ? "旧中英稿 Word（2 列）" : "旧三语稿 Word（3 列）"}</label>
+            <div class="btn-row-equal">
+              <button type="button" id="btn-tu-pick-old-docx" class="btn btn-compact">
+                ${icons.fileDoc} 选择旧稿 Word (.docx 可多选)
+              </button>
+              <button type="button" id="btn-batch-pick-folder" class="btn btn-compact">
+                ${icons.folderOpen} 选文件夹
+              </button>
+            </div>
+            <input id="inp-tu-old-docx-fallback" type="file" multiple accept=".docx" hidden />
+          </div>
+
+          ${
+            !isTuTwoCol
+              ? `
+                <div class="field-group">
+                  <div class="field-label-row">
+                    <label class="field-label">② 中英底稿 Word（核查截取/改主语）</label>
+                    <span class="field-hint">可选</span>
+                  </div>
+                  <button type="button" id="btn-tu-pick-base-docx" class="btn btn-compact" style="inline-size:100%;">
+                    ${icons.upload} 选择中英底稿 (.docx 可多选)
+                  </button>
+                  <input id="inp-tu-base-docx-fallback" type="file" multiple accept=".docx" hidden />
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            isFull
+              ? `
+                <div class="field-group">
+                  <label class="field-label" for="inp-batch-script-url">③ 新版剧本表格（更新台词依据）</label>
+                  <button type="button" id="btn-tu-pick-scripts" class="btn btn-compact" style="inline-size:100%;">
+                    ${icons.upload} 上传新剧本 .xlsx/.csv
+                  </button>
+                  <input id="inp-tu-script-fallback" type="file" multiple accept=".xlsx,.csv" hidden />
+                  <div class="input-inline-row">
+                    <input
+                      id="inp-batch-script-url"
+                      type="text"
+                      class="text-input select-compact"
+                      placeholder="或粘贴 Google 新剧本表格链接..."
+                      value="${esc(curScriptUrl)}"
+                    />
+                    <button
+                      type="button"
+                      id="btn-fetch-script-url"
+                      class="btn btn-compact"
+                      ${fetchingScriptUrlBusy ? "disabled" : ""}
+                    >${fetchingScriptUrlBusy ? "拉取中..." : "拉取"}</button>
+                  </div>
+                </div>
+              `
+              : ""
+          }
+
+          <div class="field-hint">每篇完成后自动输出 <strong>2 份文件</strong>：<code>_已整理.docx</code> 与带修订痕迹的 <code>_对比稿.docx</code>。</div>
         </div>
       `;
     }
+
     if (tabId === "report-to-article") {
       return `
-        <div class="batch-config-row">
-          <div class="batch-inline-field">
-            <span class="batch-inline-label">报道类型</span>
-            <div class="segmented-group" role="group" aria-label="报道类型">
-              <button type="button" class="seg-option" data-rep-kind="interview" aria-pressed="${store.reportKind === "interview"}">1. 专访</button>
-              <button type="button" class="seg-option" data-rep-kind="church_life" aria-pressed="${store.reportKind === "church_life"}">2. 教会生活</button>
-              <button type="button" class="seg-option" data-rep-kind="persecution" aria-pressed="${store.reportKind === "persecution"}">3. 迫害报道</button>
+        <div class="rail-section">
+          <h2 class="section-heading">3. 报道转文配置</h2>
+
+          <div class="field-group">
+            <label class="field-label">报道类型</label>
+            <div class="segmented-group" role="group" aria-label="报道类型" style="inline-size:100%;">
+              <button type="button" class="seg-option" data-rep-kind="interview" aria-pressed="${store.reportKind === "interview"}" style="flex:1;">专访</button>
+              <button type="button" class="seg-option" data-rep-kind="church_life" aria-pressed="${store.reportKind === "church_life"}" style="flex:1;">教会生活</button>
+              <button type="button" class="seg-option" data-rep-kind="persecution" aria-pressed="${store.reportKind === "persecution"}" style="flex:1;">迫害报道</button>
             </div>
           </div>
-          <div class="batch-inline-field">
-            <span class="batch-inline-label">主播性别</span>
-            <div class="segmented-group" role="group" aria-label="主播性别">
-              <button type="button" class="seg-option" data-rep-gender="auto" aria-pressed="${store.reportHostGender === "auto"}">自动识别</button>
-              <button type="button" class="seg-option" data-rep-gender="female" aria-pressed="${store.reportHostGender === "female"}">女主播</button>
-              <button type="button" class="seg-option" data-rep-gender="male" aria-pressed="${store.reportHostGender === "male"}">男主播</button>
+
+          <div class="field-group">
+            <label class="field-label">主持人性别</label>
+            <div class="segmented-group" role="group" aria-label="主持人性别" style="inline-size:100%;">
+              <button type="button" class="seg-option" data-rep-gender="auto" aria-pressed="${store.reportHostGender === "auto"}" style="flex:1;">自动识别</button>
+              <button type="button" class="seg-option" data-rep-gender="female" aria-pressed="${store.reportHostGender === "female"}" style="flex:1;">女主播</button>
+              <button type="button" class="seg-option" data-rep-gender="male" aria-pressed="${store.reportHostGender === "male"}" style="flex:1;">男主播</button>
             </div>
           </div>
-          <div class="batch-inline-field">
-            <span class="batch-inline-label">安全代讲声明</span>
-            <select id="sel-rep-proxy" class="select-input" style="inline-size:auto;padding:0.3rem 0.55rem;font-size:var(--text-xs);">
-              <option value="none" ${store.reportProxyMode === "none" ? "selected" : ""}>不替换代讲声明</option>
-              <option value="female" ${store.reportProxyMode === "female" ? "selected" : ""}>女声代讲声明</option>
-              <option value="male" ${store.reportProxyMode === "male" ? "selected" : ""}>男声代讲声明</option>
-              <option value="plural" ${store.reportProxyMode === "plural" ? "selected" : ""}>多人代讲声明</option>
-            </select>
+
+          <div class="field-group">
+            <label class="field-label">海外代讲声明</label>
+            <div class="segmented-group" role="group" aria-label="海外代讲声明" style="inline-size:100%;">
+              <button type="button" class="seg-option" data-rep-proxy="none" aria-pressed="${store.reportProxyMode === "none"}" style="flex:1;">保留原样</button>
+              <button type="button" class="seg-option" data-rep-proxy="female" aria-pressed="${store.reportProxyMode === "female"}" style="flex:1;">1姊妹</button>
+              <button type="button" class="seg-option" data-rep-proxy="male" aria-pressed="${store.reportProxyMode === "male"}" style="flex:1;">1弟兄</button>
+              <button type="button" class="seg-option" data-rep-proxy="plural" aria-pressed="${store.reportProxyMode === "plural"}" style="flex:1;">多人</button>
+            </div>
           </div>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label class="field-label">① 本期公共中英稿 Word</label>
+              <span class="field-hint">${sharedBaseDocx ? "已绑定" : "所有语系共用"}</span>
+            </div>
+            <button type="button" id="btn-rep-pick-docx" class="btn btn-compact" style="inline-size:100%;">
+              ${icons.fileDoc} 选择公共中英稿 Word (.docx)
+            </button>
+            <input id="inp-rep-docx-fallback" type="file" multiple accept=".docx" hidden />
+            ${
+              sharedBaseDocx
+                ? `
+                  <div class="field-hint" style="color:var(--status-ok-fg);display:flex;align-items:flex-start;justify-content:space-between;gap:0.4rem;">
+                    <span style="overflow-wrap:anywhere;line-height:1.35;" title="${esc(sharedBaseDocx.fileName)}">已绑定公共中英稿：${esc(sharedBaseDocx.fileName)}</span>
+                    <button type="button" id="btn-clear-shared-docx" class="batch-slot-btn">[清除]</button>
+                  </div>
+                `
+                : ""
+            }
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="inp-batch-script-url">② 报道剧本（.csv / .xlsx / Google Sheet，多语系并发）</label>
+            <div class="btn-row-equal">
+              <button type="button" id="btn-rep-pick-scripts" class="btn btn-compact">
+                ${icons.upload} 选择多语系剧本 .xlsx/.csv
+              </button>
+              <button type="button" id="btn-rep-pick-script-dir" class="btn btn-compact">
+                ${icons.folderOpen} 选剧本文件夹
+              </button>
+            </div>
+            <input id="inp-rep-script-fallback" type="file" multiple accept=".xlsx,.csv" hidden />
+            <div class="input-inline-row">
+              <input
+                id="inp-batch-script-url"
+                type="text"
+                class="text-input select-compact"
+                placeholder="或粘贴 Google 剧本表格链接..."
+                value="${esc(curScriptUrl)}"
+              />
+              <button
+                type="button"
+                id="btn-fetch-script-url"
+                class="btn btn-compact"
+                ${fetchingScriptUrlBusy ? "disabled" : ""}
+              >${fetchingScriptUrlBusy ? "拉取中..." : "拉取"}</button>
+            </div>
+            <div class="field-hint">
+              专访、教会生活、迫害报道均共用同一份中英底稿；一次导入多个语系剧本即可多线程同时转换。
+            </div>
+          </div>
+
+          <div class="field-group">
+            <button type="button" id="btn-batch-pick-folder" class="btn btn-compact" style="inline-size:100%;">
+              ${icons.folderOpen} 或选含底稿+剧本的文件夹自动配对
+            </button>
+          </div>
+
+          <details class="compact-details">
+            <summary>批量配置表导入（可选）</summary>
+            <div class="compact-details-body">
+              ${renderManifestImportBox()}
+            </div>
+          </details>
         </div>
       `;
     }
+
     // Tab 4: extract-scripture
+    const isYtb = store.esMode === "ytb_excerpts";
     return `
-      <div class="batch-config-row">
-        <div class="batch-inline-field">
-          <span class="batch-inline-label">源稿类型</span>
-          <div class="segmented-group" role="group" aria-label="摘神话源稿类型">
-            <button type="button" class="seg-option" data-es-mode="fellowship_doc" aria-pressed="${store.esMode === "fellowship_doc"}">交通 / 报道 Word (.docx)</button>
-            <button type="button" class="seg-option" data-es-mode="ytb_excerpts" aria-pressed="${store.esMode === "ytb_excerpts"}">YTB 神话选段表 (.xlsx/.csv)</button>
+      <div class="rail-section">
+        <h2 class="section-heading">4. 摘神话与圣经章节</h2>
+
+        <div class="field-group">
+          <label class="field-label">源稿类型</label>
+          <div class="segmented-group" role="group" aria-label="源稿类型" style="inline-size:100%;">
+            <button type="button" class="seg-option" data-es-mode="fellowship_doc" aria-pressed="${!isYtb}" style="flex:1;">交通或报道 Word</button>
+            <button type="button" class="seg-option" data-es-mode="ytb_excerpts" aria-pressed="${isYtb}" style="flex:1;">YTB 选段表格</button>
           </div>
         </div>
+
         ${
-          store.esMode === "fellowship_doc"
+          !isYtb
             ? `
-              <div class="batch-inline-field">
-                <span class="batch-inline-label">摘出内容放置位置</span>
-                <div class="segmented-group" role="group" aria-label="摘出内容放置位置">
-                  <button type="button" class="seg-option" data-es-place="column3" aria-pressed="${store.esPlacementMode === "column3"}">选项 1：把内容放到第三列（附截取/无需截取批注）</button>
-                  <button type="button" class="seg-option" data-es-place="comment_only" aria-pressed="${store.esPlacementMode === "comment_only"}">选项 2：把内容放到插入批注（第三列留空）</button>
+              <div class="field-group">
+                <label class="field-label">摘出内容放置位置</label>
+                <div class="segmented-group" role="group" aria-label="摘出内容放置位置" style="display:flex;flex-direction:column;align-items:stretch;inline-size:100%;gap:2px;">
+                  <button
+                    type="button"
+                    class="seg-option"
+                    data-es-place="column3"
+                    aria-pressed="${store.esPlacementMode === "column3"}"
+                    style="text-align:start;"
+                  >选项 1：放到第三列（附批注）</button>
+                  <button
+                    type="button"
+                    class="seg-option"
+                    data-es-place="comment_only"
+                    aria-pressed="${store.esPlacementMode === "comment_only"}"
+                    style="text-align:start;"
+                  >选项 2：放到插入批注（第三列留空）</button>
                 </div>
               </div>
+
+              <div class="field-group">
+                <label class="field-label">待提取 Word 底稿</label>
+                <div class="btn-row-equal">
+                  <button type="button" id="btn-es-pick-docx" class="btn btn-compact">
+                    ${icons.fileDoc} 选择底稿 Word (.docx 可多选)
+                  </button>
+                  <button type="button" id="btn-batch-pick-folder" class="btn btn-compact">
+                    ${icons.folderOpen} 选文件夹
+                  </button>
+                </div>
+                <input id="inp-es-docx-fallback" type="file" multiple accept=".docx" hidden />
+              </div>
             `
-            : `<span class="field-hint">YTB 模式自动提取单篇完整原句，按目标语种标点拼装说话人前缀与独立行摘自。</span>`
+            : `
+              <div class="field-group">
+                <label class="field-label" for="inp-batch-script-url">YTB 神话选段表</label>
+                <div class="btn-row-equal">
+                  <button type="button" id="btn-es-pick-ytb" class="btn btn-compact">
+                    ${icons.upload} 上传 YTB 选段表 .xlsx/.csv（可多选）
+                  </button>
+                  <button type="button" id="btn-batch-pick-folder" class="btn btn-compact">
+                    ${icons.folderOpen} 选文件夹
+                  </button>
+                </div>
+                <input id="inp-es-ytb-fallback" type="file" multiple accept=".xlsx,.csv" hidden />
+                <div class="input-inline-row">
+                  <input
+                    id="inp-batch-script-url"
+                    type="text"
+                    class="text-input select-compact"
+                    placeholder="或粘贴 Google YTB 选段表格链接..."
+                    value="${esc(curScriptUrl)}"
+                  />
+                  <button
+                    type="button"
+                    id="btn-fetch-script-url"
+                    class="btn btn-compact"
+                    ${fetchingScriptUrlBusy ? "disabled" : ""}
+                  >${fetchingScriptUrlBusy ? "拉取中..." : "拉取"}</button>
+                </div>
+                <div class="field-hint">YTB 模式自动提取单篇完整原句，按目标语种标点拼装说话人前缀与独立行摘自。</div>
+              </div>
+            `
         }
       </div>
     `;
+  };
+
+  const renderScriptSlotPill = (
+    job: BatchQueueJob,
+    localPrefixLabel: string,
+    missingLabel: string,
+  ): string => {
+    if (job.scriptFile) {
+      return `<span class="batch-slot-pill" title="${esc(job.scriptFile.fileName)}"><span>${esc(localPrefixLabel)}:</span><span class="batch-slot-name">${esc(job.scriptFile.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">更换</button></span>`;
+    }
+    if (job.onlineScriptUrl) {
+      const sheetPickerHtml =
+        job.availableSheetNames && job.availableSheetNames.length > 1
+          ? `<select class="select-input" data-job-sheet="${job.id}" aria-label="选择工作表" style="inline-size:auto;max-inline-size:150px;padding:0.06rem 0.32rem;font-size:0.73rem;">${job.availableSheetNames
+              .map(
+                (sn) =>
+                  `<option value="${esc(sn)}" ${sn === (job.selectedSheetName || job.availableSheetNames![0]) ? "selected" : ""}>${esc(sn)}</option>`,
+              )
+              .join("")}</select>`
+          : "";
+      return `<span class="batch-slot-pill" style="max-inline-size:48ch;" title="${esc(job.onlineScriptUrl)}"><span>在线剧本表格</span>${sheetPickerHtml}<button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">更换本地表</button></span>`;
+    }
+    return `<span class="batch-slot-pill is-missing"><span>${esc(missingLabel)}</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">点击补选 .xlsx/.csv</button></span>`;
   };
 
   const renderJobSlotPills = (job: BatchQueueJob): string => {
@@ -1619,27 +2659,25 @@ export function renderBatchWorkspace(
         pills.push(
           `<span class="batch-slot-pill" title="${esc(job.baseDocxFile.fileName)}"><span>底稿:</span><span class="batch-slot-name">${esc(job.baseDocxFile.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换</button></span>`,
         );
+      } else if (job.onlineBaseDocxUrl) {
+        pills.push(
+          `<span class="batch-slot-pill" title="${esc(job.onlineBaseDocxUrl)}"><span>在线底稿文档</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换本地.docx</button></span>`,
+        );
       } else {
         pills.push(
           `<span class="batch-slot-pill is-missing"><span>缺中英底稿</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">点击补选 .docx</button></span>`,
         );
       }
-      if (job.scriptFile) {
-        pills.push(
-          `<span class="batch-slot-pill" title="${esc(job.scriptFile.fileName)}"><span>剧本:</span><span class="batch-slot-name">${esc(job.scriptFile.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">更换</button></span>`,
-        );
-      } else if (job.onlineScriptUrl) {
-        pills.push(`<span class="batch-slot-pill"><span>在线剧本表格</span></span>`);
-      } else {
-        pills.push(
-          `<span class="batch-slot-pill is-missing"><span>缺剧本表格</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">点击补选 .xlsx/.csv</button></span>`,
-        );
-      }
+      pills.push(renderScriptSlotPill(job, "剧本", "缺剧本表格"));
     } else if (tabId === "trilingual-update") {
       const mainDoc = job.oldDocxFile ?? job.baseDocxFile;
       if (mainDoc) {
         pills.push(
           `<span class="batch-slot-pill" title="${esc(mainDoc.fileName)}"><span>旧稿:</span><span class="batch-slot-name">${esc(mainDoc.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="oldDocx" data-job-id="${job.id}">更换</button></span>`,
+        );
+      } else if (job.onlineBaseDocxUrl) {
+        pills.push(
+          `<span class="batch-slot-pill" title="${esc(job.onlineBaseDocxUrl)}"><span>在线底稿文档</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换本地.docx</button></span>`,
         );
       } else {
         pills.push(
@@ -1651,6 +2689,10 @@ export function renderBatchWorkspace(
           pills.push(
             `<span class="batch-slot-pill" title="${esc(job.baseDocxFile.fileName)}"><span>中英底稿:</span><span class="batch-slot-name">${esc(job.baseDocxFile.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换</button></span>`,
           );
+        } else if (job.oldDocxFile && job.onlineBaseDocxUrl) {
+          pills.push(
+            `<span class="batch-slot-pill" title="${esc(job.onlineBaseDocxUrl)}"><span>在线底稿文档</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换本地.docx</button></span>`,
+          );
         } else {
           pills.push(
             `<span class="batch-slot-pill"><span>中英底稿: 同旧稿</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">指定底稿</button></span>`,
@@ -1658,32 +2700,27 @@ export function renderBatchWorkspace(
         }
       }
       if (store.tuMode === "dialogue_and_scripture") {
-        if (job.scriptFile) {
-          pills.push(
-            `<span class="batch-slot-pill" title="${esc(job.scriptFile.fileName)}"><span>新剧本:</span><span class="batch-slot-name">${esc(job.scriptFile.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">更换</button></span>`,
-          );
-        } else {
-          pills.push(
-            `<span class="batch-slot-pill is-missing"><span>缺新版剧本</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">点击补选 .xlsx/.csv</button></span>`,
-          );
-        }
+        pills.push(renderScriptSlotPill(job, "新剧本", "缺新版剧本"));
       }
     } else {
       // Tab 4
       if (store.esMode === "ytb_excerpts") {
-        const sf = job.scriptFile;
-        pills.push(
-          sf
-            ? `<span class="batch-slot-pill" title="${esc(sf.fileName)}"><span>选段表:</span><span class="batch-slot-name">${esc(sf.fileName)}</span></span>`
-            : `<span class="batch-slot-pill is-missing"><span>缺选段表</span><button type="button" class="batch-slot-btn" data-pick-slot="script" data-job-id="${job.id}">补选</button></span>`,
-        );
+        pills.push(renderScriptSlotPill(job, "选段表", "缺选段表"));
       } else {
         const df = job.baseDocxFile ?? job.oldDocxFile;
-        pills.push(
-          df
-            ? `<span class="batch-slot-pill" title="${esc(df.fileName)}"><span>源稿:</span><span class="batch-slot-name">${esc(df.fileName)}</span></span>`
-            : `<span class="batch-slot-pill is-missing"><span>缺源稿</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">补选</button></span>`,
-        );
+        if (df) {
+          pills.push(
+            `<span class="batch-slot-pill" title="${esc(df.fileName)}"><span>源稿:</span><span class="batch-slot-name">${esc(df.fileName)}</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换</button></span>`,
+          );
+        } else if (job.onlineBaseDocxUrl) {
+          pills.push(
+            `<span class="batch-slot-pill" title="${esc(job.onlineBaseDocxUrl)}"><span>在线底稿文档</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">更换本地.docx</button></span>`,
+          );
+        } else {
+          pills.push(
+            `<span class="batch-slot-pill is-missing"><span>缺源稿</span><button type="button" class="batch-slot-btn" data-pick-slot="baseDocx" data-job-id="${job.id}">补选</button></span>`,
+          );
+        }
       }
     }
     return `<div class="batch-slot-list">${pills.join("")}</div>`;
@@ -1738,7 +2775,6 @@ export function renderBatchWorkspace(
         <div class="batch-sub-detail" style="color:var(--status-err-fg);" title="${esc(job.errorMsg || "")}">${esc(job.errorMsg || "请点「日志」查看详情")}</div>
       `;
     }
-    // pending
     if (missing) {
       return `
         <div class="batch-status-line" style="color:var(--status-warn-fg);">
@@ -1756,66 +2792,107 @@ export function renderBatchWorkspace(
   };
 
   container.innerHTML = `
-    <div class="batch-workspace">
-      <section class="batch-config-card" aria-label="运行参数配置">
-        <div class="batch-config-row">
-          <div class="batch-inline-field">
-            <label class="batch-inline-label" for="sel-batch-default-lang">默认目标语种</label>
-            <select id="sel-batch-default-lang" class="select-input" style="inline-size:auto;min-inline-size:132px;padding:0.32rem 0.6rem;font-size:var(--text-xs);" ${isTuTwoCol ? "disabled" : ""}>
+    <div class="workbench-grid">
+      <aside class="setup-rail" aria-label="运行参数与导入配置">
+        <div class="rail-section">
+          <div class="field-group">
+            <div class="field-label-row">
+              <label class="field-label" for="sel-batch-default-lang">${isTuTwoCol ? "资料库语种（中英模式）" : "默认目标语种"}</label>
+              <span class="field-hint">引号 ${esc(activeRule.doubleOpen)}…${esc(activeRule.doubleClose)}</span>
+            </div>
+            <select id="sel-batch-default-lang" class="select-input select-compact" ${isTuTwoCol ? "disabled" : ""}>
               ${allLangs
                 .map(
                   (ln) =>
-                    `<option value="${esc(ln)}" ${(isTuTwoCol ? "英文" : store.targetLanguage) === ln ? "selected" : ""}>${esc(ln)}</option>`,
+                    `<option value="${esc(ln)}" ${activeLang === ln ? "selected" : ""}>${esc(ln)}</option>`,
                 )
                 .join("")}
             </select>
+            <div class="field-hint">
+              导出字体：${esc(typo.fontFamily)}（标题 ${typo.titleHalfPt / 2}pt / 正文 ${typo.bodyHalfPt / 2}pt / 摘自 ${typo.citationHalfPt / 2}pt）
+            </div>
           </div>
 
-          <div class="batch-inline-field">
-            <label class="batch-inline-label" for="sel-batch-concurrency">多线程并发</label>
-            <select id="sel-batch-concurrency" class="select-input" style="inline-size:auto;padding:0.32rem 0.6rem;font-size:var(--text-xs);">
-              ${[1, 2, 3, 5]
-                .map(
-                  (n) =>
-                    `<option value="${n}" ${store.batchConcurrency === n ? "selected" : ""}>同时处理 ${n} 份</option>`,
-                )
-                .join("")}
-            </select>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.45rem;">
+            <span class="field-hint">${
+              catalogLoaded
+                ? "云端单篇/摘自/圣经库已就绪"
+                : hasCloudSource
+                  ? "已填链接，执行时自动拉取语种库"
+                  : "离线模式（可在右上角「设置」配链接）"
+            }</span>
+            <button
+              type="button"
+              id="btn-batch-sync-catalog"
+              class="btn btn-compact"
+              ${!hasCloudSource || syncingCatalogBusy ? "disabled" : ""}
+            >${icons.cloudSync} ${syncingCatalogBusy ? "同步中..." : "同步语料"}</button>
           </div>
 
-          <div class="batch-inline-field" style="flex:1;min-inline-size:260px;">
-            <span class="batch-inline-label">自动保存目录</span>
-            <input
-              type="text"
-              id="inp-batch-outdir"
-              class="text-input mono-input"
-              style="padding:0.32rem 0.55rem;font-size:var(--text-xs);"
-              placeholder="默认自动保存在源稿同级「已整理_输出」子文件夹"
-              value="${esc(curOutDir)}"
-            />
-            <button type="button" id="btn-batch-pick-outdir" class="btn btn-compact">${icons.folderOpen} 选择目录</button>
-            ${curOutDir ? `<button type="button" id="btn-batch-reset-outdir" class="btn btn-compact">恢复默认</button>` : ""}
+          <div class="col-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="sel-batch-concurrency" style="font-size:var(--text-xs);">多线程并发</label>
+              <select id="sel-batch-concurrency" class="select-input select-compact">
+                ${[1, 2, 3, 5]
+                  .map(
+                    (n) =>
+                      `<option value="${n}" ${store.batchConcurrency === n ? "selected" : ""}>同时处理 ${n} 份</option>`,
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="field-group">
+              <span class="field-hint" style="display:flex;align-items:center;gap:0.28rem;padding-block-end:0.2rem;">
+                ${icons.sparkle}
+                <span>${
+                  store.geminiSummary.count > 0 && store.geminiEnabled
+                    ? `AI 已启用 (${store.geminiSummary.count} Key)`
+                    : "未配 Gemini Key"
+                }</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label class="field-label" for="inp-batch-outdir" style="font-size:var(--text-xs);">自动保存目录</label>
+              ${
+                curOutDir
+                  ? `<button type="button" id="btn-batch-reset-outdir" class="batch-slot-btn">恢复默认</button>`
+                  : `<span class="field-hint">默认存源稿同级子文件夹</span>`
+              }
+            </div>
+            <div class="input-inline-row">
+              <input
+                type="text"
+                id="inp-batch-outdir"
+                class="text-input mono-input select-compact"
+                placeholder="源稿同级「已整理_输出」"
+                value="${esc(curOutDir)}"
+              />
+              <button type="button" id="btn-batch-pick-outdir" class="btn btn-compact">${icons.folderOpen} 选择目录</button>
+            </div>
           </div>
         </div>
-        ${renderTabSpecificConfigRows()}
-      </section>
 
-      <section id="batch-dropzone" class="batch-drop-bar" aria-label="批量文件与文件夹拖拽区">
-        <div class="batch-drop-info">
-          ${icons.upload}
-          <div>
-            <div class="batch-drop-title">将多个文件或整个文件夹拖入此处（自动按同名/同篇号配对任务，取消预览完成后直接自动保存）</div>
-            <div class="batch-drop-sub">支持 <code>.docx</code> Word 稿件与 <code>.xlsx / .csv</code> 剧本或选段表混拖；也可点击右侧按钮批量选择文件或整个文件夹。</div>
-          </div>
-        </div>
-        <div class="btn-row-compact">
-          <button type="button" id="btn-batch-pick-files" class="btn">${icons.fileDoc} 选择多个文件</button>
-          <button type="button" id="btn-batch-pick-folder" class="btn btn-primary">${icons.folderOpen} 选择整个文件夹</button>
-          <input id="inp-batch-fallback-files" type="file" multiple accept=".docx,.xlsx,.csv" hidden />
-        </div>
-      </section>
+        ${renderRailTabSection()}
 
-      <section class="batch-queue-shell" aria-label="批量处理任务列表">
+        <div class="rail-cta-footer">
+          <button
+            type="button"
+            id="btn-rail-start-all"
+            class="btn btn-primary btn-block"
+            ${runnableAllJobs.length === 0 ? "disabled" : ""}
+          >${icons.play} 全部开始执行 (${runnableAllJobs.length})</button>
+          ${
+            runningCount + queuedCount > 0
+              ? `<button type="button" id="btn-rail-stop-all" class="btn btn-danger btn-compact" style="inline-size:100%;">${icons.stop} 全部停止 (${runningCount + queuedCount})</button>`
+              : ""
+          }
+        </div>
+      </aside>
+
+      <section class="batch-queue-shell" id="batch-dropzone" aria-label="批量处理任务列表">
         <div class="batch-toolbar">
           <div class="batch-toolbar-left">
             <span class="batch-stat-chip">共 ${totalCount} 份</span>
@@ -1871,8 +2948,9 @@ export function renderBatchWorkspace(
                 jobs.length === 0
                   ? `
                     <tr>
-                      <td colspan="5" style="text-align:center;padding:3rem 1.5rem;color:var(--text-muted);">
-                        暂无待处理稿件。请直接将多个文件或整个文件夹拖入上方虚线框，或点击「选择整个文件夹 / 选择多个文件」。
+                      <td colspan="5" style="text-align:center;padding:3.2rem 1.5rem;color:var(--text-muted);line-height:1.7;">
+                        暂无待处理稿件。<br />
+                        可在左侧按步骤选择底稿与剧本、导入批量配置表，或直接将 <code>.docx / .xlsx / .csv</code> 文件或整个文件夹拖入此列表区域。
                       </td>
                     </tr>
                   `
@@ -1967,7 +3045,7 @@ export function renderBatchWorkspace(
     </div>
   `;
 
-  // Wire config controls
+  // Wire left-rail common controls
   container.querySelector<HTMLSelectElement>("#sel-batch-default-lang")?.addEventListener("change", (e) => {
     const nextLang = (e.target as HTMLSelectElement).value;
     store.targetLanguage = nextLang;
@@ -1981,6 +3059,27 @@ export function renderBatchWorkspace(
     notifyStateChanged();
   });
 
+  container.querySelector<HTMLButtonElement>("#btn-batch-sync-catalog")?.addEventListener("click", async () => {
+    if (syncingCatalogBusy) return;
+    syncingCatalogBusy = true;
+    notifyStateChanged();
+    try {
+      services.catalogLoader.clearCaches();
+      delete store.catalogsByLang[activeLang];
+      delete store.catalogsByLang[activeRule.langName];
+      await ensureLanguageCatalogForBatch(activeLang, (lv, msg) => {
+        if (lv === "error") diagLog.error("语料同步", msg);
+        else if (lv === "warn") diagLog.warn("语料同步", msg);
+        else diagLog.info("语料同步", msg);
+      });
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      syncingCatalogBusy = false;
+      notifyStateChanged();
+    }
+  });
+
   container.querySelector<HTMLSelectElement>("#sel-batch-concurrency")?.addEventListener("change", (e) => {
     store.batchConcurrency = Math.max(1, Number((e.target as HTMLSelectElement).value) || 2);
     savePrefsToStorage();
@@ -1990,6 +3089,7 @@ export function renderBatchWorkspace(
   container.querySelector<HTMLInputElement>("#inp-batch-outdir")?.addEventListener("change", (e) => {
     store.batchOutputDirs[tabId] = (e.target as HTMLInputElement).value.trim();
     savePrefsToStorage();
+    notifyStateChanged();
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-pick-outdir")?.addEventListener("click", async () => {
@@ -2013,7 +3113,230 @@ export function renderBatchWorkspace(
     notifyStateChanged();
   });
 
-  // Tab-specific controls
+  // Shared base docx pickers (Tab 1 & Tab 3)
+  const handleSharedOrMultiBaseDocxPicked = (cands: RawBatchCandidateFile[]) => {
+    const docxOnly = cands.filter((c) => c.ext === ".docx");
+    if (docxOnly.length === 0) return;
+    if (docxOnly.length === 1) {
+      bindSharedBaseDocxForCurrentTab(docxOnly[0]);
+    } else {
+      ingestCandidateFiles(docxOnly);
+    }
+  };
+
+  container.querySelector<HTMLButtonElement>("#btn-s2a-pick-docx")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择中英底稿 Word (.docx)（选 1 份作为公共底稿，或多选自动配对）",
+      extensions: ["docx"],
+      fallbackInputSelector: "#inp-s2a-docx-fallback",
+      onPicked: handleSharedOrMultiBaseDocxPicked,
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-s2a-docx-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    handleSharedOrMultiBaseDocxPicked(browserFilesToCandidates(files, /\.docx$/i));
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-rep-pick-docx")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择本期公共报道中英稿 Word (.docx)",
+      extensions: ["docx"],
+      fallbackInputSelector: "#inp-rep-docx-fallback",
+      onPicked: handleSharedOrMultiBaseDocxPicked,
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-rep-docx-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    handleSharedOrMultiBaseDocxPicked(browserFilesToCandidates(files, /\.docx$/i));
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-clear-shared-docx")?.addEventListener("click", () => {
+    const prevShared = store.sharedBaseDocxByTab[tabId];
+    delete store.sharedBaseDocxByTab[tabId];
+    if (prevShared) {
+      for (const j of jobs) {
+        if (j.status === "pending" && j.baseDocxFile?.id === prevShared.id) {
+          j.baseDocxFile = undefined;
+        }
+      }
+    }
+    notifyStateChanged();
+  });
+
+  // Separate script file & script folder pickers (Tab 1, Tab 2, Tab 3, Tab 4)
+  container.querySelector<HTMLButtonElement>("#btn-s2a-pick-scripts")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择剧本表格 (.xlsx / .csv，支持多语系多选)",
+      extensions: ["xlsx", "csv"],
+      fallbackInputSelector: "#inp-s2a-script-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-s2a-script-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.(?:xlsx|csv)$/i));
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-s2a-pick-script-dir")?.addEventListener("click", () => {
+    void pickLocalFolderCandidates("选择包含多份剧本表格 (.xlsx/.csv) 的文件夹", ["xlsx", "csv"]);
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-rep-pick-scripts")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择多语系报道剧本表格 (.xlsx / .csv，支持多选)",
+      extensions: ["xlsx", "csv"],
+      fallbackInputSelector: "#inp-rep-script-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-rep-script-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.(?:xlsx|csv)$/i));
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-rep-pick-script-dir")?.addEventListener("click", () => {
+    void pickLocalFolderCandidates("选择包含多语系报道剧本 (.xlsx/.csv) 的文件夹", ["xlsx", "csv"]);
+  });
+
+  // Tab 2 separate pickers
+  container.querySelector<HTMLButtonElement>("#btn-tu-pick-old-docx")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择待更新的旧稿 Word (.docx 可多选)",
+      extensions: ["docx"],
+      fallbackInputSelector: "#inp-tu-old-docx-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands, { forceDocxSlot: "oldDocx" }),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-tu-old-docx-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.docx$/i), { forceDocxSlot: "oldDocx" });
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-tu-pick-base-docx")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择配对的中英底稿 Word (.docx 可多选)",
+      extensions: ["docx"],
+      fallbackInputSelector: "#inp-tu-base-docx-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands, { forceDocxSlot: "baseDocx" }),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-tu-base-docx-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.docx$/i), { forceDocxSlot: "baseDocx" });
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-tu-pick-scripts")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择新版剧本表格 (.xlsx / .csv 可多选)",
+      extensions: ["xlsx", "csv"],
+      fallbackInputSelector: "#inp-tu-script-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-tu-script-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.(?:xlsx|csv)$/i));
+  });
+
+  // Tab 4 separate pickers
+  container.querySelector<HTMLButtonElement>("#btn-es-pick-docx")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择待摘神话/圣经的底稿 Word (.docx 可多选)",
+      extensions: ["docx"],
+      fallbackInputSelector: "#inp-es-docx-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-es-docx-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.docx$/i));
+  });
+
+  container.querySelector<HTMLButtonElement>("#btn-es-pick-ytb")?.addEventListener("click", () => {
+    void pickLocalCandidatesWithFallback({
+      title: "选择 YTB 选段表 (.xlsx / .csv 可多选)",
+      extensions: ["xlsx", "csv"],
+      fallbackInputSelector: "#inp-es-ytb-fallback",
+      onPicked: (cands) => ingestCandidateFiles(cands),
+    });
+  });
+
+  container.querySelector<HTMLInputElement>("#inp-es-ytb-fallback")?.addEventListener("change", (e) => {
+    const files = Array.from((e.target as HTMLInputElement).files || []);
+    ingestCandidateFiles(browserFilesToCandidates(files, /\.(?:xlsx|csv)$/i));
+  });
+
+  // Online Google Script URL input + fetch button
+  const inpScriptUrl = container.querySelector<HTMLInputElement>("#inp-batch-script-url");
+  inpScriptUrl?.addEventListener("input", () => {
+    store.batchScriptUrls[tabId] = inpScriptUrl.value;
+  });
+  inpScriptUrl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void handleFetchOnlineScriptUrl(inpScriptUrl.value);
+    }
+  });
+  container.querySelector<HTMLButtonElement>("#btn-fetch-script-url")?.addEventListener("click", () => {
+    if (inpScriptUrl) void handleFetchOnlineScriptUrl(inpScriptUrl.value);
+  });
+
+  // Manifest config sheet (.xlsx / .csv / Google Sheet URL) import controls
+  container.querySelector<HTMLButtonElement>("#btn-pick-manifest-file")?.addEventListener("click", async () => {
+    try {
+      const paths = await hostBridge.pickLocalFiles({
+        title: "选择批量配置表 (.xlsx / .csv：A列标题 · B列剧本链接 · C列底稿链接)",
+        extensions: ["xlsx", "csv"],
+      });
+      if (!paths || paths.length === 0) return;
+      const filePath = paths[0];
+      const fileName = filePath.split(/[\\/]/).pop() || "配置表.xlsx";
+      const parentDir = filePath.replace(/[\\/][^\\/]+$/, "");
+      const bytes = await hostBridge.readLocalFileBytes(filePath);
+      await handleManifestFileBytes(bytes, fileName, parentDir || "在线配置表");
+    } catch {
+      container.querySelector<HTMLInputElement>("#inp-manifest-file-fallback")?.click();
+    }
+  });
+
+  container
+    .querySelector<HTMLInputElement>("#inp-manifest-file-fallback")
+    ?.addEventListener("change", async (e) => {
+      const f = (e.target as HTMLInputElement).files?.[0];
+      if (!f) return;
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const droppedPath = hostBridge.getDroppedFilePath(f);
+        const parentDir = droppedPath ? droppedPath.replace(/[\\/][^\\/]+$/, "") : "在线配置表";
+        await handleManifestFileBytes(bytes, f.name, parentDir);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : String(err));
+      }
+    });
+
+  const inpManifestUrl = container.querySelector<HTMLInputElement>("#inp-manifest-url");
+  inpManifestUrl?.addEventListener("input", () => {
+    store.batchManifestUrls[tabId] = inpManifestUrl.value;
+  });
+  inpManifestUrl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void handleFetchOnlineManifestUrl(inpManifestUrl.value);
+    }
+  });
+  container.querySelector<HTMLButtonElement>("#btn-fetch-manifest-url")?.addEventListener("click", () => {
+    if (inpManifestUrl) void handleFetchOnlineManifestUrl(inpManifestUrl.value);
+  });
+
+  // Tab-specific option toggles
   container.querySelector<HTMLInputElement>("#chk-s2a-drop-en")?.addEventListener("change", (e) => {
     store.s2aDropEnglishColumn = (e.target as HTMLInputElement).checked;
     notifyStateChanged();
@@ -2093,9 +3416,11 @@ export function renderBatchWorkspace(
     });
   });
 
-  container.querySelector<HTMLSelectElement>("#sel-rep-proxy")?.addEventListener("change", (e) => {
-    store.reportProxyMode = (e.target as HTMLSelectElement).value as ProxyVoiceMode;
-    notifyStateChanged();
+  container.querySelectorAll<HTMLButtonElement>("[data-rep-proxy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.reportProxyMode = btn.dataset.repProxy as ProxyVoiceMode;
+      notifyStateChanged();
+    });
   });
 
   container.querySelectorAll<HTMLButtonElement>("[data-es-mode]").forEach((btn) => {
@@ -2113,13 +3438,33 @@ export function renderBatchWorkspace(
     });
   });
 
-  // Drag & drop + File/Folder picker buttons
+  // Quick mixed-folder pairing button (#btn-batch-pick-folder)
+  const allowedExtsForCurrentTab = (): Array<"docx" | "xlsx" | "csv"> => {
+    if (tabId === "extract-scripture") {
+      return store.esMode === "ytb_excerpts" ? ["xlsx", "csv"] : ["docx"];
+    }
+    if (tabId === "trilingual-update" && store.tuMode === "scripture_only") {
+      return ["docx"];
+    }
+    return ["docx", "xlsx", "csv"];
+  };
+
+  container.querySelector<HTMLButtonElement>("#btn-batch-pick-folder")?.addEventListener("click", () => {
+    void pickLocalFolderCandidates(
+      "选择包含待处理稿件/剧本的文件夹（自动扫描并同名配对）",
+      allowedExtsForCurrentTab(),
+    );
+  });
+
+  // Drag & drop directly onto right-hand queue shell (#batch-dropzone)
   const dropzone = container.querySelector<HTMLElement>("#batch-dropzone");
   dropzone?.addEventListener("dragover", (e) => {
     e.preventDefault();
     dropzone.classList.add("is-dragover");
   });
-  dropzone?.addEventListener("dragleave", () => {
+  dropzone?.addEventListener("dragleave", (e) => {
+    const rel = e.relatedTarget as Node | null;
+    if (rel && dropzone.contains(rel)) return;
     dropzone.classList.remove("is-dragover");
   });
   dropzone?.addEventListener("drop", async (e) => {
@@ -2134,95 +3479,23 @@ export function renderBatchWorkspace(
     }
   });
 
-  const allowedExtsForCurrentTab = (): string[] => {
-    if (tabId === "extract-scripture") {
-      return store.esMode === "ytb_excerpts" ? ["xlsx", "csv"] : ["docx"];
+  // Sticky rail footer CTAs & Batch toolbar actions
+  const stopAllActiveInTab = () => {
+    for (const j of jobs) {
+      if (j.status === "queued" || j.status === "running") {
+        stopJob(j);
+      }
     }
-    if (tabId === "trilingual-update" && store.tuMode === "scripture_only") {
-      return ["docx"];
-    }
-    return ["docx", "xlsx", "csv"];
   };
 
-  container.querySelector<HTMLButtonElement>("#btn-batch-pick-files")?.addEventListener("click", async () => {
-    const exts = allowedExtsForCurrentTab();
-    try {
-      const paths = await hostBridge.pickLocalFiles({
-        title: "选择待处理的文稿或剧本文件（可多选，同名自动配对）",
-        extensions: exts,
-      });
-      if (!paths || paths.length === 0) return;
-      const scanned = await hostBridge.scanLocalBatchPaths(
-        paths,
-        exts.map((e) => `.${e}`),
-        true,
-      );
-      ingestCandidateFiles(
-        scanned.files.map((sf) => ({
-          id: nextCandidateId(),
-          fileName: sf.fileName,
-          filePath: sf.filePath,
-          parentDir: sf.parentDir,
-          ext: sf.ext.toLowerCase() as ".docx" | ".xlsx" | ".csv",
-        })),
-      );
-    } catch {
-      container.querySelector<HTMLInputElement>("#inp-batch-fallback-files")?.click();
-    }
+  container.querySelector<HTMLButtonElement>("#btn-rail-start-all")?.addEventListener("click", () => {
+    void enqueueJobsToRun(jobs);
   });
 
-  container.querySelector<HTMLInputElement>("#inp-batch-fallback-files")?.addEventListener("change", (e) => {
-    const files = Array.from((e.target as HTMLInputElement).files || []);
-    if (files.length === 0) return;
-    const cands: RawBatchCandidateFile[] = files
-      .filter((f) => ALLOWED_EXT_RE.test(f.name) && !f.name.startsWith("~$"))
-      .map((f) => {
-        const mExt = /\.(docx|xlsx|csv)$/i.exec(f.name);
-        const ext = (mExt ? `.${mExt[1].toLowerCase()}` : ".docx") as ".docx" | ".xlsx" | ".csv";
-        const p = hostBridge.getDroppedFilePath(f);
-        return {
-          id: nextCandidateId(),
-          fileName: f.name,
-          filePath: p || undefined,
-          parentDir: p ? p.replace(/[\\/][^\\/]+$/, "") : "浏览器导入",
-          ext,
-          browserFile: f,
-        };
-      });
-    ingestCandidateFiles(cands);
+  container.querySelector<HTMLButtonElement>("#btn-rail-stop-all")?.addEventListener("click", () => {
+    stopAllActiveInTab();
   });
 
-  container.querySelector<HTMLButtonElement>("#btn-batch-pick-folder")?.addEventListener("click", async () => {
-    const exts = allowedExtsForCurrentTab();
-    try {
-      const folder = await hostBridge.pickLocalFolder({
-        title: "选择包含待处理稿件/剧本的文件夹（自动扫描并同名配对）",
-      });
-      if (!folder) return;
-      const scanned = await hostBridge.scanLocalBatchPaths(
-        [folder],
-        exts.map((e) => `.${e}`),
-        true,
-      );
-      if (scanned.files.length === 0) {
-        alert("所选文件夹内未找到可处理的文稿文件");
-        return;
-      }
-      ingestCandidateFiles(
-        scanned.files.map((sf) => ({
-          id: nextCandidateId(),
-          fileName: sf.fileName,
-          filePath: sf.filePath,
-          parentDir: sf.parentDir,
-          ext: sf.ext.toLowerCase() as ".docx" | ".xlsx" | ".csv",
-        })),
-      );
-    } catch (err) {
-      alert(err instanceof Error ? err.message : String(err));
-    }
-  });
-
-  // Batch toolbar actions
   container.querySelector<HTMLInputElement>("#chk-batch-select-all")?.addEventListener("change", (e) => {
     const checked = (e.target as HTMLInputElement).checked;
     for (const j of jobs) j.selected = checked;
@@ -2230,23 +3503,19 @@ export function renderBatchWorkspace(
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-start-selected")?.addEventListener("click", () => {
-    enqueueJobsToRun(jobs.filter((j) => j.selected));
+    void enqueueJobsToRun(jobs.filter((j) => j.selected));
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-start-all")?.addEventListener("click", () => {
-    enqueueJobsToRun(jobs);
+    void enqueueJobsToRun(jobs);
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-retry-failed")?.addEventListener("click", () => {
-    enqueueJobsToRun(jobs.filter((j) => j.status === "failed" || j.status === "stopped"));
+    void enqueueJobsToRun(jobs.filter((j) => j.status === "failed" || j.status === "stopped"));
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-stop-all")?.addEventListener("click", () => {
-    for (const j of jobs) {
-      if (j.status === "queued" || j.status === "running") {
-        stopJob(j);
-      }
-    }
+    stopAllActiveInTab();
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-remove-selected")?.addEventListener("click", () => {
@@ -2260,11 +3529,7 @@ export function renderBatchWorkspace(
   });
 
   container.querySelector<HTMLButtonElement>("#btn-batch-clear-all")?.addEventListener("click", () => {
-    for (const j of jobs) {
-      if (j.status === "queued" || j.status === "running") {
-        stopJob(j);
-      }
-    }
+    stopAllActiveInTab();
     store.batchJobsByTab[tabId] = [];
     notifyStateChanged();
   });
@@ -2290,6 +3555,16 @@ export function renderBatchWorkspace(
     });
   });
 
+  container.querySelectorAll<HTMLSelectElement>("[data-job-sheet]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const job = jobs.find((j) => j.id === sel.dataset.jobSheet);
+      if (job) {
+        job.selectedSheetName = sel.value;
+        appendJobLog(job, "info", `剧本工作表已切换为：${sel.value}`);
+      }
+    });
+  });
+
   container.querySelectorAll<HTMLButtonElement>("[data-pick-slot]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const job = jobs.find((j) => j.id === btn.dataset.jobId);
@@ -2303,7 +3578,7 @@ export function renderBatchWorkspace(
   container.querySelectorAll<HTMLButtonElement>("[data-job-start]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const job = jobs.find((j) => j.id === btn.dataset.jobStart);
-      if (job) enqueueJobsToRun([job]);
+      if (job) void enqueueJobsToRun([job]);
     });
   });
 

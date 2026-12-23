@@ -377,6 +377,7 @@ const DROP_REVISION_TAGS = new Set([
   "proofErr",
   "permStart",
   "permEnd",
+  "lastRenderedPageBreak",
 ]);
 
 const UNWRAP_REVISION_TAGS = new Set(["ins", "moveTo", "customXml", "smartTag"]);
@@ -1113,12 +1114,11 @@ function extractParagraphCharStyles(
   let text = "";
   const charFlags: Array<{ blue: boolean; red: boolean; bold: boolean }> = [];
 
-  const pPr = findFirstChild(p, "pPr");
-  const pRpr = pPr ? findFirstChild(pPr, "rPr") : undefined;
-  const pHex = getRunColorHex(pRpr);
-  const defaultBlue = isBlueHex(pHex);
-  const defaultRed = syncRed && isRedHex(pHex);
-  const defaultBold = isRunBold(pRpr);
+  // ECMA-376 §17.3.1.29: <w:pPr><w:rPr> formats ONLY the paragraph mark glyph (¶)
+  // and NEVER inherits into <w:r> runs.
+  const defaultBlue = false;
+  const defaultRed = false;
+  const defaultBold = false;
 
   for (const ch of p.children) {
     if (ch.kind !== "element") continue;
@@ -1193,47 +1193,95 @@ export function splitParagraphRunsAtOffsets(p: XmlElement, offsets: number[]): v
         nextChildren.push(ch);
         continue;
       }
-      const tNodes = childElements(ch, "t");
-      const otherNonPr = ch.children.filter(
-        (sub) =>
-          !(sub.kind === "element" && (localTag(sub.tag) === "rPr" || localTag(sub.tag) === "t")),
+
+      // Drop stale Word cached layout page-break markers so they never block run splitting
+      ch.children = ch.children.filter(
+        (sub) => !(sub.kind === "element" && localTag(sub.tag) === "lastRenderedPageBreak"),
       );
-      if (tNodes.length === 0 || otherNonPr.length > 0) {
-        const rLen = findAllDescendants(ch, "t").reduce(
-          (acc, t) => acc + getElementDirectText(t).length,
-          0,
-        );
-        pos += rLen;
-        nextChildren.push(ch);
-        continue;
-      }
-
-      const rText = tNodes.map((t) => getElementDirectText(t)).join("");
-      const rStart = pos;
-      const rEnd = pos + rText.length;
-      pos = rEnd;
-
-      const internalCuts = [...cutSet]
-        .filter((c) => c > rStart && c < rEnd)
-        .sort((a, b) => a - b);
-      if (internalCuts.length === 0) {
-        nextChildren.push(ch);
-        continue;
-      }
 
       const rPr = findFirstChild(ch, "rPr");
-      const pts = [rStart, ...internalCuts, rEnd];
-      for (let k = 0; k + 1 < pts.length; k += 1) {
-        const slice = rText.slice(pts[k] - rStart, pts[k + 1] - rStart);
-        if (!slice) continue;
-        const tEl = el("w:t", [], [txt(slice)]);
-        if (/^\s|\s$|\s{2,}/.test(slice)) {
-          setAttr(tEl, "xml:space", "preserve");
+      const nonPrChildren = ch.children.filter(
+        (sub) => !(sub.kind === "element" && localTag(sub.tag) === "rPr"),
+      );
+      const hasT = nonPrChildren.some(
+        (sub) => sub.kind === "element" && localTag(sub.tag) === "t",
+      );
+      const hasOther = nonPrChildren.some(
+        (sub) => !(sub.kind === "element" && localTag(sub.tag) === "t"),
+      );
+
+      // Normalize mixed runs (e.g. <w:br/> + <w:t>) into atomic sub-runs so <w:t> always splits cleanly
+      const atomicRuns: XmlElement[] = [];
+      if (hasT && hasOther) {
+        let tBatch: XmlElement[] = [];
+        const flushTBatch = () => {
+          if (tBatch.length > 0) {
+            const kids: XmlNode[] = [];
+            if (rPr) kids.push(cloneXmlElement(rPr));
+            kids.push(...tBatch);
+            atomicRuns.push(el("w:r", [...ch.attrs], kids));
+            tBatch = [];
+          }
+        };
+        for (const sub of nonPrChildren) {
+          if (sub.kind === "element" && localTag(sub.tag) === "t") {
+            tBatch.push(sub);
+          } else {
+            flushTBatch();
+            const kids: XmlNode[] = [];
+            if (rPr) kids.push(cloneXmlElement(rPr));
+            kids.push(sub);
+            atomicRuns.push(el("w:r", [...ch.attrs], kids));
+          }
         }
-        const newRunChildren: XmlNode[] = [];
-        if (rPr) newRunChildren.push(cloneXmlElement(rPr));
-        newRunChildren.push(tEl);
-        nextChildren.push(el("w:r", [...ch.attrs], newRunChildren));
+        flushTBatch();
+      } else {
+        atomicRuns.push(ch);
+      }
+
+      for (const ar of atomicRuns) {
+        const tNodes = childElements(ar, "t");
+        const otherNonPr = ar.children.filter(
+          (sub) =>
+            !(sub.kind === "element" && (localTag(sub.tag) === "rPr" || localTag(sub.tag) === "t")),
+        );
+        if (tNodes.length === 0 || otherNonPr.length > 0) {
+          const rLen = findAllDescendants(ar, "t").reduce(
+            (acc, t) => acc + getElementDirectText(t).length,
+            0,
+          );
+          pos += rLen;
+          nextChildren.push(ar);
+          continue;
+        }
+
+        const rText = tNodes.map((t) => getElementDirectText(t)).join("");
+        const rStart = pos;
+        const rEnd = pos + rText.length;
+        pos = rEnd;
+
+        const internalCuts = [...cutSet]
+          .filter((c) => c > rStart && c < rEnd)
+          .sort((a, b) => a - b);
+        if (internalCuts.length === 0) {
+          nextChildren.push(ar);
+          continue;
+        }
+
+        const arRpr = findFirstChild(ar, "rPr");
+        const pts = [rStart, ...internalCuts, rEnd];
+        for (let k = 0; k + 1 < pts.length; k += 1) {
+          const slice = rText.slice(pts[k] - rStart, pts[k + 1] - rStart);
+          if (!slice) continue;
+          const tEl = el("w:t", [], [txt(slice)]);
+          if (/^\s|\s$|\s{2,}/.test(slice)) {
+            setAttr(tEl, "xml:space", "preserve");
+          }
+          const newRunChildren: XmlNode[] = [];
+          if (arRpr) newRunChildren.push(cloneXmlElement(arRpr));
+          newRunChildren.push(tEl);
+          nextChildren.push(el("w:r", [...ar.attrs], newRunChildren));
+        }
       }
     }
     container.children = nextChildren;
@@ -1327,18 +1375,18 @@ export function applyStyleSpansToParagraph(
   spans: StyleSpan[],
   syncRed: boolean,
 ): void {
-  // Also clear paragraph-level blue/red/bold defaults in pPr/rPr so run styles are authoritative
+  // Strip b, bCs, and blue/red color from pPr/rPr so pilcrow formatting stays clean
   const pPr = findFirstChild(p, "pPr");
   const pRpr = pPr ? findFirstChild(pPr, "rPr") : undefined;
   if (pRpr) {
+    const pHex = getRunColorHex(pRpr);
     pRpr.children = pRpr.children.filter(
       (c) =>
         !(
           c.kind === "element" &&
           (localTag(c.tag) === "b" ||
             localTag(c.tag) === "bCs" ||
-            (localTag(c.tag) === "color" &&
-              (isBlueHex(getRunColorHex(pRpr)) || (syncRed && isRedHex(getRunColorHex(pRpr))))))
+            (localTag(c.tag) === "color" && (isBlueHex(pHex) || isRedHex(pHex))))
         ),
     );
   }
@@ -1544,7 +1592,56 @@ function enforceQuoteBoundaryConsistency(text: string, spans: StyleSpan[]): Styl
 }
 
 const LEADING_PREFIX_RE =
-  /^(\s*(?:(?:Question|Answer|Q|A|Pregunta|Respuesta|Pergunta|Resposta|Frage|Antwort|Domanda|Risposta|Вопрос|Ответ|질문|답변|คำถาม|คำตอบ|Câu hỏi|Trả lời|Pertanyaan|Jawaban)\s*\d*\s*[:：.]|(?:[IVXLCDM]+\.|[0-9]{1,3}[.、)）]|\([0-9]{1,3}\)|（[0-9]{1,3}）)\s*|\[[^[\]\n]{2,24}\]\s*|【[^】\n]{1,20}】\s*|[\p{L}\p{M}][\p{L}\p{M}\s.'’-]{0,30}(?:[:：]|-(?=\s))))/iu;
+  /^(\s*(?:(?:Question|Answer|Q|A|Pregunta|Respuesta|Pergunta|Resposta|Frage|Antwort|Domanda|Risposta|Вопрос|Ответ|질문|답변|คำถาม|คำตอบ|Câu hỏi|Trả lời|Pertanyaan|Jawaban)\s*\d*\s*[:：.]|(?:[IVXLCDM]+\.|[0-9]{1,3}[.、)）]|\([0-9]{1,3}\)|（[0-9]{1,3}）)\s*|\[[^[\]\n]{1,65}\]\s*|【[^】\n]{1,65}】\s*|[\p{L}\p{M}][\p{L}\p{M}\s.'’-]{0,45}(?:[:：]|-(?=\s))))/iu;
+
+interface ParenPairSpan {
+  outerStart: number;
+  innerStart: number;
+  innerEnd: number;
+  outerEnd: number;
+}
+
+function findTopLevelParens(text: string): ParenPairSpan[] {
+  const results: ParenPairSpan[] = [];
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const ch = text[i];
+    if (ch !== "(" && ch !== "（") {
+      i += 1;
+      continue;
+    }
+    const outerStart = i;
+    const innerStart = i + 1;
+    let depth = 1;
+    let foundEnd = -1;
+    for (let j = innerStart; j < n; j += 1) {
+      const cj = text[j];
+      if (cj === "\n") break;
+      if (cj === "(" || cj === "（") {
+        depth += 1;
+      } else if (cj === ")" || cj === "）") {
+        depth -= 1;
+        if (depth === 0) {
+          foundEnd = j;
+          break;
+        }
+      }
+    }
+    if (foundEnd >= innerStart) {
+      results.push({
+        outerStart,
+        innerStart,
+        innerEnd: foundEnd,
+        outerEnd: foundEnd + 1,
+      });
+      i = foundEnd + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return results;
+}
 
 const NUMBERED_STANZA_RE = /^\s*\d{1,3}(?:[.、)\s])\s*\S/;
 
@@ -1729,7 +1826,7 @@ function tryDeterministicParagraphSync(
   if (!enTrim || !tgTrim) return [];
   if (enSpans.length === 0) return [];
 
-  // Case A: Whole English paragraph uniformly styled (>= 96% non-whitespace chars share exact same style)
+  // Case A: Whole English paragraph uniformly styled (100% of non-whitespace chars share exact same style)
   let nonWs = 0;
   const first = enSpans[0];
   let sameAsFirst = 0;
@@ -1746,7 +1843,7 @@ function tryDeterministicParagraphSync(
       sameAsFirst += 1;
     }
   }
-  if (nonWs > 0 && sameAsFirst / nonWs >= 0.96) {
+  if (nonWs > 0 && sameAsFirst === nonWs) {
     const fullSpan: StyleSpan[] = [
       { start: 0, end: tgText.length, blue: first.blue, red: first.red, bold: first.bold },
     ];
@@ -1784,7 +1881,8 @@ function tryDeterministicParagraphSync(
       enPref &&
       tgPref &&
       Math.abs(enPref[1].trimEnd().length - enSpans[0].end) <= 2 &&
-      enSpans[0].end < enText.length * 0.55
+      enText.slice(enSpans[0].end).trim().length > 0 &&
+      tgText.slice(tgPref[1].length).trim().length > 0
     ) {
       return [
         {
@@ -1798,24 +1896,49 @@ function tryDeterministicParagraphSync(
     }
   }
 
-  // Case D: Quote-anchored exact 1-to-1 quote count alignment!
-  // Crucially prevents narrative bridge text between quotes from ever getting bolded/blued.
-  const enQuotes = findTopLevelQuotes(enText);
-  const tgQuotes = findTopLevelQuotes(tgText);
-  if (enQuotes.length >= 1 && enQuotes.length === tgQuotes.length) {
-    // Verify every English style span falls within quotes (or quote + trailing citation, or leading prefix)
-    let allExplainedByQuotes = true;
-    const resultSpans: StyleSpan[] = [];
+  // Case D: Unified Anchor-Based Deterministic Sync!
+  // Handles in a single pass:
+  //   a) Optional leading speaker prefix ([0000FF:B]Lili: -> 【Lilis】)
+  //   b) Pre-quote speaker introducer clause ([0000FF]Almighty God says: “...)
+  //   c) 1-to-1 top-level quotes + post-quote citations (including trailing citation period)
+  //   d) 1-to-1 top-level parentheticals (...) / （...） (including parentheticals wrapping quotes like (“...”))
+  const allEnParens = findTopLevelParens(enText);
+  const allTgParens = findTopLevelParens(tgText);
 
-    // Check optional leading prefix before first quote
+  // Exclude quotes nested inside top-level parentheticals (e.g. R60 (“A man leaves...”) or French citation « ... » inside (...))
+  const enQuotes = findTopLevelQuotes(enText).filter(
+    (q) => !allEnParens.some((p) => p.outerStart <= q.outerStart && q.outerEnd <= p.outerEnd),
+  );
+  const tgQuotes = findTopLevelQuotes(tgText).filter(
+    (q) => !allTgParens.some((p) => p.outerStart <= q.outerStart && q.outerEnd <= p.outerEnd),
+  );
+
+  if (enQuotes.length === tgQuotes.length) {
+    const resultSpans: StyleSpan[] = [];
+    const coveredEnRanges: Array<[number, number]> = [];
+
+    // a) Check optional leading speaker prefix before first structural anchor
     const enLeadPref = LEADING_PREFIX_RE.exec(enText);
     const tgLeadPref = LEADING_PREFIX_RE.exec(tgText);
-    let prefixHandledEnd = -1;
-    if (enLeadPref && tgLeadPref && enLeadPref[1].length <= enQuotes[0].outerStart) {
+    let prefixHandledEnd = 0;
+    let tgPrefixHandledEnd = 0;
+    const firstEnAnchorPos = Math.min(
+      enQuotes[0]?.outerStart ?? enText.length,
+      allEnParens[0]?.outerStart ?? enText.length,
+    );
+    if (
+      enLeadPref &&
+      tgLeadPref &&
+      enLeadPref[1].trimEnd().length <= firstEnAnchorPos
+    ) {
       const leadEnd = enLeadPref[1].trimEnd().length;
-      const hitPref = enSpans.find((s) => s.start === 0 && Math.abs(s.end - leadEnd) <= 2);
+      const hitPref = enSpans.find(
+        (s) => s.start <= 2 && Math.abs(s.end - leadEnd) <= 2,
+      );
       if (hitPref) {
-        prefixHandledEnd = hitPref.end;
+        prefixHandledEnd = Math.max(leadEnd, hitPref.end);
+        tgPrefixHandledEnd = tgLeadPref[1].length;
+        coveredEnRanges.push([0, prefixHandledEnd]);
         resultSpans.push({
           start: 0,
           end: tgLeadPref[1].trimEnd().length,
@@ -1826,53 +1949,128 @@ function tryDeterministicParagraphSync(
       }
     }
 
-    const enCits = findPostQuoteCitationSpans(enText);
-    const tgCits = findPostQuoteCitationSpans(tgText);
+    const enCitsDetected = findPostQuoteCitationSpans(enText);
+    const usedEnCitParens = new Set<ParenPairSpan>();
+    const usedTgCitParens = new Set<ParenPairSpan>();
+    let anchorsValid = true;
+    let prevEnBound = prefixHandledEnd;
+    let prevTgBound = tgPrefixHandledEnd;
 
-    for (const sp of enSpans) {
-      if (sp.end <= prefixHandledEnd) continue;
-      const coveredByQuotesOrCits = [...Array(sp.end - sp.start).keys()].every((offset) => {
-        const pos = sp.start + offset;
-        if (/\s/.test(enText[pos])) return true;
-        const inQ = enQuotes.some((q) => q.outerStart <= pos && pos < q.outerEnd);
-        const inCit = enCits.some(([cs, ce]) => cs <= pos && pos < ce);
-        return inQ || inCit;
-      });
-      if (!coveredByQuotesOrCits) {
-        allExplainedByQuotes = false;
-        break;
-      }
-    }
+    // b) & c) Process 1-to-1 top-level quotes, pre-quote introducer clauses, and post-quote citations
+    for (let qIdx = 0; qIdx < enQuotes.length; qIdx += 1) {
+      const eq = enQuotes[qIdx];
+      const tq = tgQuotes[qIdx];
 
-    if (allExplainedByQuotes) {
-      for (let qIdx = 0; qIdx < enQuotes.length; qIdx += 1) {
-        const eq = enQuotes[qIdx];
-        const tq = tgQuotes[qIdx];
+      // b) Check pre-quote speaker introducer clause right before eq.outerStart
+      if (eq.outerStart > prevEnBound) {
+        const beforeEn = enText.slice(prevEnBound, eq.outerStart);
+        if (beforeEn.trim().length > 0 && /(?:[:：,，]\s*|\s+)$/.test(beforeEn)) {
+          const searchEn = beforeEn.replace(/[:：.,，。]\s*$/, "");
+          let lastSentEndEn = -1;
+          const sentRe = /[.!?。！？；;։]\s*/g;
+          let sm: RegExpExecArray | null;
+          while ((sm = sentRe.exec(searchEn)) !== null) {
+            lastSentEndEn = sm.index + sm[0].length;
+          }
+          const enIntroStart =
+            lastSentEndEn >= 0 ? prevEnBound + lastSentEndEn : prevEnBound;
 
-        // Measure dominant style inside English quote inner text
-        let innerTotal = 0;
-        let blueCnt = 0;
-        let redCnt = 0;
-        let boldCnt = 0;
-        for (let pos = eq.innerStart; pos < eq.innerEnd; pos += 1) {
-          if (/\s/.test(enText[pos])) continue;
-          innerTotal += 1;
-          const hit = enSpans.find((s) => s.start <= pos && pos < s.end);
-          if (hit?.blue) blueCnt += 1;
-          if (hit?.red) redCnt += 1;
-          if (hit?.bold) boldCnt += 1;
+          let introNonWs = 0;
+          let iBlueCnt = 0;
+          let iRedCnt = 0;
+          let iBoldCnt = 0;
+          let anyIntroStyled = false;
+          for (let pos = enIntroStart; pos < eq.outerStart; pos += 1) {
+            if (/\s/.test(enText[pos])) continue;
+            introNonWs += 1;
+            const hit = enSpans.find((s) => s.start <= pos && pos < s.end);
+            if (hit && (hit.blue || hit.red || hit.bold)) {
+              anyIntroStyled = true;
+              if (hit.blue) iBlueCnt += 1;
+              if (hit.red) iRedCnt += 1;
+              if (hit.bold) iBoldCnt += 1;
+            }
+          }
+
+          if (anyIntroStyled && introNonWs > 0) {
+            const iBlue = iBlueCnt / introNonWs >= 0.85;
+            const iRed = iRedCnt / introNonWs >= 0.85;
+            const iBold = iBoldCnt / introNonWs >= 0.85;
+            const uniformIntro =
+              (iBlue || iRed || iBold) &&
+              [...Array(eq.outerStart - enIntroStart).keys()].every((off) => {
+                const p = enIntroStart + off;
+                if (/\s/.test(enText[p])) return true;
+                const h = enSpans.find((s) => s.start <= p && p < s.end);
+                return (
+                  Boolean(h?.blue) === iBlue &&
+                  Boolean(h?.red) === iRed &&
+                  Boolean(h?.bold) === iBold
+                );
+              });
+
+            if (uniformIntro && tq.outerStart > prevTgBound) {
+              const beforeTg = tgText.slice(prevTgBound, tq.outerStart);
+              const searchTg = beforeTg.replace(/[:：.,，。]\s*$/, "");
+              let lastSentEndTg = -1;
+              const tgSentRe = /[.!?。！？；;։]\s*/g;
+              let tm: RegExpExecArray | null;
+              while ((tm = tgSentRe.exec(searchTg)) !== null) {
+                lastSentEndTg = tm.index + tm[0].length;
+              }
+              const tgIntroStart =
+                lastSentEndTg >= 0 ? prevTgBound + lastSentEndTg : prevTgBound;
+              const enHadPrecedingUnstyled =
+                enText.slice(prevEnBound, enIntroStart).trim().length > 0;
+              const tgHadPrecedingText =
+                tgText.slice(prevTgBound, tgIntroStart).trim().length > 0;
+
+              if (
+                tgText.slice(tgIntroStart, tq.outerStart).trim().length > 0 &&
+                (!enHadPrecedingUnstyled || tgHadPrecedingText)
+              ) {
+                coveredEnRanges.push([enIntroStart, eq.outerStart]);
+                resultSpans.push({
+                  start: tgIntroStart,
+                  end: tq.outerStart,
+                  blue: iBlue,
+                  red: iRed,
+                  bold: iBold,
+                });
+              } else {
+                anchorsValid = false;
+                break;
+              }
+            }
+          }
         }
-        if (innerTotal === 0) continue;
+      }
+
+      // c) Measure dominant style inside English quote inner text
+      coveredEnRanges.push([eq.outerStart, eq.outerEnd]);
+      let innerTotal = 0;
+      let blueCnt = 0;
+      let redCnt = 0;
+      let boldCnt = 0;
+      for (let pos = eq.innerStart; pos < eq.innerEnd; pos += 1) {
+        if (/\s/.test(enText[pos])) continue;
+        innerTotal += 1;
+        const hit = enSpans.find((s) => s.start <= pos && pos < s.end);
+        if (hit?.blue) blueCnt += 1;
+        if (hit?.red) redCnt += 1;
+        if (hit?.bold) boldCnt += 1;
+      }
+      if (innerTotal > 0) {
         const qBlue = blueCnt / innerTotal >= 0.7;
         const qRed = redCnt / innerTotal >= 0.7;
         const qBold = boldCnt / innerTotal >= 0.7;
 
-        // Check outer quote marks color in English
+        // Check outer quote marks color in English (never fallback to inner quote color when outer quote is black!)
         const outerHit = enSpans.find(
           (s) => s.start <= eq.outerStart && eq.outerStart < s.end,
         );
-        const outerBlue = outerHit?.blue ?? qBlue;
-        const outerRed = outerHit?.red ?? qRed;
+        const outerBlue = Boolean(outerHit?.blue);
+        const outerRed = Boolean(outerHit?.red);
 
         if (outerBlue || outerRed) {
           resultSpans.push({
@@ -1901,25 +2099,179 @@ function tryDeterministicParagraphSync(
             bold: false,
           });
         }
+      }
 
-        // Check post-quote citation right after eq.outerEnd
-        const eCit = enCits.find(([cs]) => cs >= eq.outerEnd && cs <= eq.outerEnd + 4);
-        const tCit = tgCits.find(([cs]) => cs >= tq.outerEnd && cs <= tq.outerEnd + 4);
-        if (eCit && tCit) {
-          const citMid = Math.floor((eCit[0] + eCit[1]) / 2);
-          const citHit = enSpans.find((s) => s.start <= citMid && citMid < s.end);
-          if (citHit && (citHit.blue || citHit.red)) {
+      prevEnBound = eq.outerEnd;
+      prevTgBound = tq.outerEnd;
+
+      // Post-quote citation right after eq.outerEnd (matched against balanced top-level parens in all languages)
+      const eCitParen = allEnParens.find(
+        (ep) =>
+          ep.outerStart >= eq.outerEnd &&
+          /^\s*$/.test(enText.slice(eq.outerEnd, ep.outerStart)) &&
+          enCitsDetected.some(([cs, ce]) => cs === ep.outerStart && ce === ep.outerEnd),
+      );
+      const tCitParen = eCitParen
+        ? allTgParens.find(
+            (tp) =>
+              tp.outerStart >= tq.outerEnd &&
+              /^\s*$/.test(tgText.slice(tq.outerEnd, tp.outerStart)),
+          )
+        : undefined;
+
+      if (eCitParen && tCitParen) {
+        usedEnCitParens.add(eCitParen);
+        usedTgCitParens.add(tCitParen);
+        coveredEnRanges.push([eCitParen.outerStart, eCitParen.outerEnd]);
+        const citMid = Math.floor((eCitParen.outerStart + eCitParen.outerEnd) / 2);
+        const citHit = enSpans.find((s) => s.start <= citMid && citMid < s.end);
+        if (citHit && (citHit.blue || citHit.red)) {
+          resultSpans.push({
+            start: tCitParen.outerStart,
+            end: tCitParen.outerEnd,
+            blue: citHit.blue,
+            red: citHit.red,
+            bold: false,
+          });
+        }
+
+        // Also mirror styled sentence-ending period right after citation (e.g. `(The Word, ...).[0000FF]`)
+        let enAfterCit = eCitParen.outerEnd;
+        if (enAfterCit < enText.length && /[.。։]/.test(enText[enAfterCit])) {
+          const dotHit = enSpans.find(
+            (s) => s.start <= enAfterCit && enAfterCit < s.end,
+          );
+          if (dotHit && (dotHit.blue || dotHit.red)) {
+            coveredEnRanges.push([enAfterCit, enAfterCit + 1]);
+            if (
+              tCitParen.outerEnd < tgText.length &&
+              /[.。։]/.test(tgText[tCitParen.outerEnd])
+            ) {
+              resultSpans.push({
+                start: tCitParen.outerEnd,
+                end: tCitParen.outerEnd + 1,
+                blue: dotHit.blue,
+                red: dotHit.red,
+                bold: false,
+              });
+            }
+          }
+          enAfterCit += 1;
+        }
+        prevEnBound = enAfterCit;
+        prevTgBound =
+          tCitParen.outerEnd < tgText.length &&
+          /[.。։]/.test(tgText[tCitParen.outerEnd])
+            ? tCitParen.outerEnd + 1
+            : tCitParen.outerEnd;
+      }
+    }
+
+    // d) 1-to-1 top-level parentheticals (...) / （...） excluding post-quote citations & leading outline numbers
+    if (anchorsValid) {
+      const enParens = allEnParens.filter(
+        (p) => !usedEnCitParens.has(p) && p.outerEnd > prefixHandledEnd,
+      );
+      const tgParens = allTgParens.filter(
+        (p) => !usedTgCitParens.has(p) && p.outerEnd > tgPrefixHandledEnd,
+      );
+      const anyStyledEnParen = enParens.some((ep) =>
+        enSpans.some((sp) => sp.start < ep.outerEnd && sp.end > ep.outerStart),
+      );
+
+      if (anyStyledEnParen) {
+        if (enParens.length !== tgParens.length) {
+          anchorsValid = false;
+        } else {
+          for (let pIdx = 0; pIdx < enParens.length; pIdx += 1) {
+            const ep = enParens[pIdx];
+            const tp = tgParens[pIdx];
+            let innerNonWs = 0;
+            let pBlueCnt = 0;
+            let pRedCnt = 0;
+            let pBoldCnt = 0;
+            let anyParenInnerStyled = false;
+            for (let pos = ep.innerStart; pos < ep.innerEnd; pos += 1) {
+              if (/\s/.test(enText[pos])) continue;
+              innerNonWs += 1;
+              const hit = enSpans.find((s) => s.start <= pos && pos < s.end);
+              if (hit && (hit.blue || hit.red || hit.bold)) {
+                anyParenInnerStyled = true;
+                if (hit.blue) pBlueCnt += 1;
+                if (hit.red) pRedCnt += 1;
+                if (hit.bold) pBoldCnt += 1;
+              }
+            }
+            if (!anyParenInnerStyled) {
+              coveredEnRanges.push([ep.outerStart, ep.outerEnd]);
+              continue;
+            }
+            if (innerNonWs === 0) continue;
+            const pBlue = pBlueCnt / innerNonWs >= 0.7;
+            const pRed = pRedCnt / innerNonWs >= 0.7;
+            const pBold = pBoldCnt / innerNonWs >= 0.7;
+            if (!pBlue && !pRed && !pBold) {
+              anchorsValid = false;
+              break;
+            }
+
+            coveredEnRanges.push([ep.outerStart, ep.outerEnd]);
+            const openHit = enSpans.find(
+              (s) => s.start <= ep.outerStart && ep.outerStart < s.end,
+            );
+            const closePos = ep.innerEnd;
+            const closeHit = enSpans.find(
+              (s) => s.start <= closePos && closePos < s.end,
+            );
+            const openBlue = Boolean(openHit?.blue);
+            const openRed = Boolean(openHit?.red);
+            const openBold = Boolean(openHit?.bold);
+            const closeBlue = Boolean(closeHit?.blue);
+            const closeRed = Boolean(closeHit?.red);
+            const closeBold = Boolean(closeHit?.bold);
+
+            if (openBlue || openRed || openBold) {
+              resultSpans.push({
+                start: tp.outerStart,
+                end: tp.innerStart,
+                blue: openBlue,
+                red: openRed,
+                bold: openBold,
+              });
+            }
             resultSpans.push({
-              start: tCit[0],
-              end: tCit[1],
-              blue: citHit.blue,
-              red: citHit.red,
-              bold: false,
+              start: tp.innerStart,
+              end: tp.innerEnd,
+              blue: pBlue,
+              red: pRed,
+              bold: pBold,
             });
+            if (closeBlue || closeRed || closeBold) {
+              resultSpans.push({
+                start: tp.innerEnd,
+                end: tp.outerEnd,
+                blue: closeBlue,
+                red: closeRed,
+                bold: closeBold,
+              });
+            }
           }
         }
       }
-      return enforceQuoteBoundaryConsistency(tgText, resultSpans);
+    }
+
+    if (anchorsValid && coveredEnRanges.length > 0) {
+      const allExplained = enSpans.every((sp) => {
+        for (let pos = sp.start; pos < sp.end; pos += 1) {
+          if (/\s/.test(enText[pos])) continue;
+          const isCov = coveredEnRanges.some(([cs, ce]) => cs <= pos && pos < ce);
+          if (!isCov) return false;
+        }
+        return true;
+      });
+      if (allExplained) {
+        return enforceQuoteBoundaryConsistency(tgText, resultSpans);
+      }
     }
   }
 
@@ -2050,34 +2402,29 @@ export async function syncTableCol3BlueRedBold(opts: {
 
 // ---------------- 6. Multilingual Typography, Citation Sizing & 3-Column Equal-Height Width Balancing ----------------
 
-const POST_QUOTE_PAREN_RE = /[”»"“«」』]\s*([（(][^()（）\n]{2,180}[)）])/g;
 const STANDALONE_CITATION_KEYWORDS_RE =
-  /(?:《[^》]+》|摘自|The Word|La Parole|A Palavra|La Palabra|Das Wort|La Parola|Слово|말씀|พระวจนะ|Lời|Firman|\b(?:Gen|Exod|Lev|Num|Deut|Josh|Judg|Ruth|Sam|Kgs|Chr|Ezra|Neh|Esth|Job|Ps|Psa|Prov|Eccl|Song|Isa|Jer|Lam|Ezek|Dan|Hos|Joel|Amos|Obad|Jonah|Mic|Nah|Hab|Zeph|Hag|Zech|Mal|Matt|Mark|Luke|John|Acts|Rom|Cor|Gal|Eph|Phil|Col|Thess|Tim|Titus|Phlm|Heb|Jas|Pet|Jude|Rev)\.?\s*\d+\s*[:：]\s*\d+)/i;
+  /(?:《[^》]+》|摘自|The Word|La Parole|A Palavra|La Palabra|Das Wort|La Parola|Слово|말씀|พระวจนะ|Lời|Firman|Txoj Lus|Ang Salita|Słowo|Riječ|Het Woord|Cuvântul|\b(?:Gen|Exod|Lev|Num|Deut|Josh|Judg|Ruth|Sam|Kgs|Chr|Ezra|Neh|Esth|Job|Ps|Psa|Prov|Eccl|Song|Isa|Jer|Lam|Ezek|Dan|Hos|Joel|Amos|Obad|Jonah|Mic|Nah|Hab|Zeph|Hag|Zech|Mal|Matt|Mark|Luke|John|Acts|Rom|Cor|Gal|Eph|Phil|Col|Thess|Tim|Titus|Phlm|Heb|Jas|Pet|Jude|Rev)\.?\s*\d+\s*[:：]\s*\d+)/i;
 
 export function findPostQuoteCitationSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
   if (!text) return spans;
 
-  POST_QUOTE_PAREN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = POST_QUOTE_PAREN_RE.exec(text)) !== null) {
-    const grp = m[1];
-    const start = m.index + m[0].lastIndexOf(grp);
-    const end = start + grp.length;
-    if (STANDALONE_CITATION_KEYWORDS_RE.test(grp) || /\d+\s*[:：]\s*\d+/.test(grp)) {
-      spans.push([start, end]);
-    }
-  }
+  const parens = findTopLevelParens(text);
+  for (const p of parens) {
+    const len = p.outerEnd - p.outerStart;
+    if (len < 4 || len > 260) continue;
+    const grp = text.slice(p.outerStart, p.outerEnd);
+    const before = text.slice(0, p.outerStart);
+    const after = text.slice(p.outerEnd);
 
-  // Standalone trailing parenthetical citation at end of paragraph
-  const endParenM = /([（(][^()（）\n]{3,180}[)）])\s*$/.exec(text);
-  if (endParenM) {
-    const grp = endParenM[1];
-    const start = endParenM.index;
-    const end = start + grp.length;
-    const already = spans.some(([s, e]) => s === start && e === end);
-    if (!already && STANDALONE_CITATION_KEYWORDS_RE.test(grp)) {
-      spans.push([start, end]);
+    if (/[”»"“«」』]\s*$/.test(before)) {
+      if (STANDALONE_CITATION_KEYWORDS_RE.test(grp) || /\d+\s*[:：]\s*\d+/.test(grp)) {
+        spans.push([p.outerStart, p.outerEnd]);
+        continue;
+      }
+    }
+    if (/^\s*[.。։]?\s*$/.test(after) && len >= 5 && STANDALONE_CITATION_KEYWORDS_RE.test(grp)) {
+      spans.push([p.outerStart, p.outerEnd]);
     }
   }
   return spans;
@@ -2130,19 +2477,22 @@ function findCol3CitationSpansWithHints(
   const direct = findPostQuoteCitationSpans(text);
   if (direct.length > 0 || !hasSourceCitationHint) return direct;
 
-  // When Col 1 / Col 2 explicitly had a citation at this paragraph index, match any post-quote or paragraph-end parenthetical in Col 3
+  // When Col 1 / Col 2 explicitly had a citation at this paragraph index, match any post-quote or paragraph-end balanced parenthetical in Col 3
   const spans: Array<[number, number]> = [];
-  POST_QUOTE_PAREN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = POST_QUOTE_PAREN_RE.exec(text)) !== null) {
-    const grp = m[1];
-    const start = m.index + m[0].lastIndexOf(grp);
-    spans.push([start, start + grp.length]);
+  const parens = findTopLevelParens(text);
+  for (const p of parens) {
+    const len = p.outerEnd - p.outerStart;
+    if (len < 4 || len > 260) continue;
+    const before = text.slice(0, p.outerStart);
+    if (/[”»"“«」』]\s*$/.test(before)) {
+      spans.push([p.outerStart, p.outerEnd]);
+    }
   }
-  if (spans.length === 0) {
-    const endM = /([（(][^()（）\n]{4,190}[)）])\s*$/.exec(text);
-    if (endM) {
-      spans.push([endM.index, endM.index + endM[1].length]);
+  if (spans.length === 0 && parens.length > 0) {
+    const last = parens[parens.length - 1];
+    const len = last.outerEnd - last.outerStart;
+    if (len >= 6 && len <= 260 && /^\s*[.。։]?\s*$/.test(text.slice(last.outerEnd))) {
+      spans.push([last.outerStart, last.outerEnd]);
     }
   }
   return spans;
@@ -2204,6 +2554,76 @@ function applyRunFontAndSize(
   sortElementChildrenByOrder(rPr, RPR_TAG_ORDER);
 }
 
+interface Col2PeerParaStyle {
+  jc: string;
+  firstLine: string;
+  firstLineChars: string;
+  domSz: number;
+}
+
+function getParagraphDominantRunSz(p: XmlElement, defaultBodySz = 24): number {
+  const pText = getParagraphPlainText(p);
+  const inlineCits = findPostQuoteCitationSpans(pText);
+  const weights = new Map<number, number>();
+  let pos = 0;
+
+  const walk = (container: XmlElement) => {
+    for (const ch of container.children) {
+      if (ch.kind !== "element") continue;
+      if (localTag(ch.tag) === "hyperlink") {
+        walk(ch);
+        continue;
+      }
+      if (localTag(ch.tag) !== "r") continue;
+      const rText = findAllDescendants(ch, "t")
+        .map((t) => getElementDirectText(t))
+        .join("");
+      const rStart = pos;
+      pos += rText.length;
+      if (!rText) continue;
+
+      const rPr = findFirstChild(ch, "rPr");
+      const szEl = rPr ? findFirstChild(rPr, "sz") : undefined;
+      const parsed = szEl ? Number.parseInt(getAttr(szEl, "w:val") ?? "", 10) : 0;
+      const effSz = Number.isFinite(parsed) && parsed > 0 ? parsed : defaultBodySz;
+
+      let nonCitChars = 0;
+      for (let i = 0; i < rText.length; i += 1) {
+        if (/\s/.test(rText[i])) continue;
+        const abs = rStart + i;
+        if (inlineCits.some(([cs, ce]) => cs <= abs && abs < ce)) continue;
+        nonCitChars += 1;
+      }
+      if (nonCitChars > 0) {
+        weights.set(effSz, (weights.get(effSz) ?? 0) + nonCitChars);
+      }
+    }
+  };
+  walk(p);
+
+  let bestSz = 0;
+  let bestWeight = 0;
+  for (const [sz, w] of weights.entries()) {
+    if (w > bestWeight) {
+      bestWeight = w;
+      bestSz = sz;
+    }
+  }
+  return bestSz;
+}
+
+function snapshotCol2ParaStyle(p2: XmlElement): Col2PeerParaStyle {
+  const pPr = findFirstChild(p2, "pPr");
+  const jcEl = pPr ? findFirstChild(pPr, "jc") : undefined;
+  const indEl = pPr ? findFirstChild(pPr, "ind") : undefined;
+  return {
+    jc: (jcEl ? getAttr(jcEl, "w:val") : "")?.trim() ?? "",
+    firstLine: (indEl ? getAttr(indEl, "w:firstLine") : "")?.trim() ?? "",
+    firstLineChars: (indEl ? getAttr(indEl, "w:firstLineChars") : "")?.trim() ?? "",
+    domSz: getParagraphDominantRunSz(p2, 24),
+  };
+}
+
 export function enforceTableSpacingAndTypography(opts: {
   tbl: XmlElement | undefined;
   langCode: string;
@@ -2220,6 +2640,8 @@ export function enforceTableSpacingAndTypography(opts: {
     const tcs = childElements(tr, "tc");
     const rowHints = opts.citationHintsMap.get(rowIdx) ?? [];
     const col1Paras = tcs[0] ? childElements(tcs[0], "p") : [];
+    const col2Paras = tcs[1] ? childElements(tcs[1], "p") : [];
+    const col2Snapshots = col2Paras.map((p2) => snapshotCol2ParaStyle(p2));
 
     tcs.forEach((tc, colIdx) => {
       // Cell vertical align top & clean margins
@@ -2250,13 +2672,19 @@ export function enforceTableSpacingAndTypography(opts: {
 
       const paras = childElements(tc, "p");
       paras.forEach((p, pIdx) => {
+        const selfDomSz = colIdx < 2 ? getParagraphDominantRunSz(p, 24) : 0;
+        const peer2 =
+          col2Snapshots.length > 0
+            ? col2Snapshots[Math.min(pIdx, col2Snapshots.length - 1)]
+            : undefined;
+
         let pPr = findFirstChild(p, "pPr");
         if (!pPr) {
           pPr = el("w:pPr");
           p.children.unshift(pPr);
         }
 
-        // Exact line spacing (default 400 dxa = 20pt), before=0, after=0, ind=0
+        // Exact line spacing (default 400 dxa = 20pt), before=0, after=0
         const spEl = upsertOrderedChild(pPr, "w:spacing", PPR_TAG_ORDER);
         spEl.attrs = [
           ["w:before", "0"],
@@ -2264,18 +2692,72 @@ export function enforceTableSpacingAndTypography(opts: {
           ["w:line", lineStr],
           ["w:lineRule", "exact"],
         ];
-        pPr.children = pPr.children.filter(
-          (c) => !(c.kind === "element" && localTag(c.tag) === "ind"),
-        );
 
-        if (colIdx === 2 && isRtl) {
-          upsertOrderedChild(pPr, "w:bidi", PPR_TAG_ORDER);
+        if (colIdx < 2) {
+          // Col 1 & Col 2: preserve existing w:firstLine / w:firstLineChars, strip stray left/right/start/end/hanging
+          const existingInd = findFirstChild(pPr, "ind");
+          if (existingInd) {
+            const keptAttrs = existingInd.attrs.filter(([k, v]) => {
+              const lk = localTag(k);
+              return (lk === "firstLine" || lk === "firstLineChars") && v.trim() !== "" && v.trim() !== "0";
+            });
+            if (keptAttrs.length > 0) {
+              existingInd.attrs = keptAttrs;
+            } else {
+              pPr.children = pPr.children.filter((c) => c !== existingInd);
+            }
+          }
+        } else {
+          // Col 3: mirror peer Col 2 alignment (w:jc) and first-line indent (w:ind)
+          let targetJc = peer2?.jc ?? "";
+          if (isRtl) {
+            if (targetJc === "left" || targetJc === "start") targetJc = "right";
+            else if (targetJc === "right" || targetJc === "end") targetJc = "left";
+            else if (!targetJc) targetJc = "right";
+          }
+          if (targetJc) {
+            const jcEl = upsertOrderedChild(pPr, "w:jc", PPR_TAG_ORDER);
+            jcEl.attrs = [["w:val", targetJc]];
+          } else {
+            pPr.children = pPr.children.filter(
+              (c) => !(c.kind === "element" && localTag(c.tag) === "jc"),
+            );
+          }
+
+          pPr.children = pPr.children.filter(
+            (c) => !(c.kind === "element" && localTag(c.tag) === "ind"),
+          );
+          if (targetJc !== "center" && peer2) {
+            const indAttrs: Array<[string, string]> = [];
+            if (peer2.firstLine && peer2.firstLine !== "0") {
+              indAttrs.push(["w:firstLine", peer2.firstLine]);
+            }
+            if (peer2.firstLineChars && peer2.firstLineChars !== "0") {
+              indAttrs.push(["w:firstLineChars", peer2.firstLineChars]);
+            }
+            if (indAttrs.length > 0) {
+              const indEl = upsertOrderedChild(pPr, "w:ind", PPR_TAG_ORDER);
+              indEl.attrs = indAttrs;
+            }
+          }
+
+          if (isRtl) {
+            upsertOrderedChild(pPr, "w:bidi", PPR_TAG_ORDER);
+          }
         }
         sortElementChildrenByOrder(pPr, PPR_TAG_ORDER);
 
         const col1Peer = col1Paras[pIdx] ? getParagraphPlainText(col1Paras[pIdx]).trim() : "";
         const isHeading = isHeadingParagraphForSizing(rowIdx, p, col1Peer);
-        const baseSz = isHeading ? titleSz : bodySz;
+        const refDomSz = colIdx === 2 ? (peer2?.domSz ?? 0) : selfDomSz;
+        let baseSz = bodySz;
+        let baseUnbold = false;
+        if (refDomSz >= 27 || isHeading) {
+          baseSz = titleSz;
+        } else if (refDomSz > 0 && refDomSz <= 22) {
+          baseSz = citSz;
+          baseUnbold = true;
+        }
 
         const pText = getParagraphPlainText(p);
         const citSpans =
@@ -2315,7 +2797,7 @@ export function enforceTableSpacingAndTypography(opts: {
               fontName,
               eastAsianFont,
               inCit ? citSz : baseSz,
-              inCit,
+              inCit || baseUnbold,
             );
           }
         };
@@ -3026,6 +3508,7 @@ export function previewExpectedOutputNames(opts: {
     parentDir: string;
     baseTitle: string;
     partNum: number | null;
+    col3Sample?: string;
   }>;
   outputMode: PartOutputMode;
   preserveInputOrder?: boolean;
@@ -3039,7 +3522,7 @@ export function previewExpectedOutputNames(opts: {
   const dt = (opts.dateYmd || "").replace(/\D/g, "") || new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const outMap = new Map<string, string>();
 
-  const resolveDocPrefix = (doc: { fileName: string; parentDir: string }) => {
+  const resolveDocPrefix = (doc: { fileName: string; parentDir: string; col3Sample?: string }) => {
     const ov = (opts.triPrefixOverride || "").trim().replace(/_+$/, "");
     if (ov) return ov;
     let code = (opts.langCode || "AUTO").trim().toUpperCase();
@@ -3048,7 +3531,9 @@ export function previewExpectedOutputNames(opts: {
         detectPartLangCodeFromHint(
           `${getParentFolderName(doc.parentDir)} ${doc.fileName}`,
           langs,
-        ) || "AUTO";
+        ) ||
+        detectLangCodeFromCol3Script(doc.col3Sample || "") ||
+        "AUTO";
     }
     return getPartMergeTriPrefix(code, langs);
   };
@@ -3408,7 +3893,7 @@ export async function runPartMergePipeline(
         groupTitle: item.baseTitle,
         rowCount,
       });
-      log(`✅ 已输出单篇：${outName}`);
+      log(`✅ 已生成单篇整理稿：${outName}`);
 
       if (options.exportMonolingual && outputMode === "single_only") {
         const monoName = ensureUniqueRelName(
@@ -3432,7 +3917,7 @@ export async function runPartMergePipeline(
           groupTitle: item.baseTitle,
           rowCount,
         });
-        log(`📄 已同步输出外文单语稿：${monoName}`);
+        log(`📄 已生成外文单语稿：${monoName}`);
       }
     }
   }
@@ -3531,7 +4016,7 @@ export async function runPartMergePipeline(
         rowCount: totalMergedRows,
       });
       log(
-        `🎉 [${gIdx + 1}/${articleGroups.length}] 已输出汇总合并总文档（由 ${grpDocs.length} 个分篇合并，共 ${totalMergedRows} 行 | 列宽 (${mergedWidths.join(", ")})）：${mergedName}`,
+        `🎉 [${gIdx + 1}/${articleGroups.length}] 已生成汇总合并总文档（由 ${grpDocs.length} 个分篇合并，共 ${totalMergedRows} 行 | 列宽 (${mergedWidths.join(", ")})）：${mergedName}`,
       );
 
       if (options.exportMonolingual) {
@@ -3557,7 +4042,7 @@ export async function runPartMergePipeline(
           rowCount: totalMergedRows,
         });
         log(
-          `📄 [${gIdx + 1}/${articleGroups.length}] 已同步输出外文单语稿：${monoName}`,
+          `📄 [${gIdx + 1}/${articleGroups.length}] 已生成外文单语稿：${monoName}`,
         );
       }
     }

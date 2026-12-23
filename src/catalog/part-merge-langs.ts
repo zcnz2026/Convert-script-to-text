@@ -264,7 +264,11 @@ export function detectPartLangCodeFromHint(
   hintText: string,
   entries: PartMergeLangEntry[] = DEFAULT_PART_MERGE_LANGUAGES,
 ): string {
-  const s = (hintText || "").trim();
+  // Strip story titles after placeholder `中英X_32_...` so country names inside titles
+  // (e.g. `中英X_32_印度尼西亚・雅加达...docx` or `中英X_33_意大利...docx`) never false-match.
+  const s = (hintText || "")
+    .replace(/中英[XxＸｘ][_\-\s]+(?:\d+[_\-\s]+)?(?:.*?\.docx(?=\s|$)|.*$)/gi, " ")
+    .trim();
   if (!s) return "";
 
   let bestCode = "";
@@ -363,7 +367,30 @@ export function detectLangCodeFromCol3Script(sampleText: string): string {
       bestLang = k;
     }
   }
-  return bestCnt >= 3 ? bestLang : "";
+  if (bestCnt >= 3) return bestLang;
+
+  // Cyrillic disambiguation (check Ukrainian & Serbian unique letters before Russian)
+  if ((sampleText.match(/[іїєґІЇЄҐ]/g)?.length ?? 0) >= 2) return "UK";
+  if ((sampleText.match(/[ђјљњћџЂЈЉЊЋЏ]/g)?.length ?? 0) >= 2) return "SR";
+  if ((sampleText.match(/[А-Яа-яЁё]/g)?.length ?? 0) >= 8) return "RU";
+
+  // Latin-script disambiguation: Vietnamese diacritics & Hmong lexical markers
+  if (
+    (sampleText.match(
+      /[ăâđêôơưĂÂĐÊÔƠƯảẩẳẻểỉỏổởủửỷấầẫậắằẵặếềễệốồỗộớờỡợứừữự]/g,
+    )?.length ?? 0) >= 4
+  ) {
+    return "VI";
+  }
+  if (
+    (sampleText.match(
+      /\b(?:vajtswv|ntseeg|muaj|hwj|chim|nkaus|txoj|ntsiab|tshaj|nyob|thiab|lawv|kuv)\b/gi,
+    )?.length ?? 0) >= 4
+  ) {
+    return "HMN";
+  }
+
+  return "";
 }
 
 export function buildKeywordsList(name: string, rawKeywords: string): string[] {

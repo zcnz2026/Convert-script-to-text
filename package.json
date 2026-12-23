@@ -1,11 +1,11 @@
 {
   "name": "convert-script-to-text",
-  "version": "0.0.14",
+  "version": "0.0.15",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
   "author": "zcnz2026",
-  "description": "剧本转文章 — 多语种剧转文、三语/中英更新、报道转文、摘神话摘圣经、分part稿合并/拆分桌面工作台",
+  "description": "剧本转文章 — 多语种剧转文、三语/中英更新、报道转文、摘神话摘圣经、调第三列格式桌面工作台",
   "scripts": {
     "dev": "node server/main.mjs --dev",
     "start": "npm run build && node server/main.mjs",

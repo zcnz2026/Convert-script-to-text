@@ -88,8 +88,10 @@ export interface BatchQueueJob {
   baseDocxFile?: RawBatchCandidateFile;
   oldDocxFile?: RawBatchCandidateFile;
   scriptFile?: RawBatchCandidateFile;
+  onlineBaseDocxUrl?: string;
   onlineScriptUrl?: string;
   selectedSheetName?: string;
+  availableSheetNames?: string[];
   status: BatchJobStatus;
   queuePosition?: number;
   stageCurrent: number;
@@ -181,6 +183,9 @@ export interface AppState {
   batchConcurrency: number;
   batchOutputDirs: Partial<Record<BatchWorkflowTabId, string>>;
   batchJobsByTab: Record<BatchWorkflowTabId, BatchQueueJob[]>;
+  sharedBaseDocxByTab: Partial<Record<BatchWorkflowTabId, RawBatchCandidateFile>>;
+  batchScriptUrls: Record<BatchWorkflowTabId, string>;
+  batchManifestUrls: Partial<Record<BatchWorkflowTabId, string>>;
   activeLogDialogJobId: string;
 
   // Tab 5: 分part稿整理/合并 & 批量拆part
@@ -259,6 +264,7 @@ function loadSavedPrefs(): Partial<{
   pmExportMonolingual: boolean;
   pmDeleteComments: boolean;
   pmEnableAi: boolean;
+  pmEnableAiV2: boolean;
   pmSyncRed: boolean;
   pmLanguages: PartMergeLangEntry[];
   pmRecentLangs: string[];
@@ -358,13 +364,24 @@ export const store: AppState = {
     "report-to-article": [],
     "extract-scripture": [],
   },
+  sharedBaseDocxByTab: {},
+  batchScriptUrls: {
+    "script-to-article": "",
+    "trilingual-update": "",
+    "report-to-article": "",
+    "extract-scripture": "",
+  },
+  batchManifestUrls: {},
   activeLogDialogJobId: "",
 
-  pmSubTab: saved.pmSubTab === "split" ? "split" : "merge",
+  pmSubTab: "merge",
   pmFiles: [],
   pmManualOrder: false,
   pmForceMergeByFolder: false,
-  pmOutputDir: saved.pmOutputDir || "",
+  pmOutputDir:
+    saved.pmOutputDir && !/^[A-Za-z]:[\\/]?$/.test(saved.pmOutputDir.trim())
+      ? saved.pmOutputDir.trim()
+      : "",
   pmLangCode: saved.pmLangCode || "AUTO",
   pmLockLang: saved.pmLockLang ?? false,
   pmTriPrefix: saved.pmTriPrefix || "",
@@ -373,7 +390,7 @@ export const store: AppState = {
   pmOutputMode: saved.pmOutputMode || "merged_only",
   pmExportMonolingual: saved.pmExportMonolingual ?? true,
   pmDeleteComments: saved.pmDeleteComments ?? false,
-  pmEnableAi: saved.pmEnableAi ?? true,
+  pmEnableAi: saved.pmEnableAiV2 ?? false,
   pmSyncRed: saved.pmSyncRed ?? true,
   pmLanguages: mergeWithDefaultPartMergeLanguages(saved.pmLanguages),
   pmRecentLangs: Array.isArray(saved.pmRecentLangs) ? saved.pmRecentLangs : [],
@@ -438,6 +455,7 @@ export function savePrefsToStorage(): void {
         pmExportMonolingual: store.pmExportMonolingual,
         pmDeleteComments: store.pmDeleteComments,
         pmEnableAi: store.pmEnableAi,
+        pmEnableAiV2: store.pmEnableAi,
         pmSyncRed: store.pmSyncRed,
         pmLanguages: store.pmLanguages,
         pmRecentLangs: store.pmRecentLangs,

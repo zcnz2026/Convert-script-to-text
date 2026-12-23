@@ -1753,12 +1753,51 @@ h2.pm-section-legend {
 }
 
 .pm-table-scroll {
+  flex: 1 1 180px;
+  min-block-size: 140px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   overflow: auto;
-  min-block-size: 150px;
-  max-block-size: 270px;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   background-color: var(--bg-surface);
+}
+
+.pm-main-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-inline-size: 0;
+  min-block-size: 0;
+  block-size: 100%;
+  overflow: hidden;
+}
+
+.pm-stage-queue-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 220px;
+  min-block-size: 180px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.manifest-import-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  padding: 0.6rem 0.68rem;
+  border: 1px dashed var(--accent);
+  border-radius: var(--radius-sm);
+  background-color: color-mix(in srgb, var(--accent-tint) 55%, var(--bg-surface));
+}
+
+.batch-queue-shell.is-dragover,
+.pm-stage-queue-card.is-dragover {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .pm-queue-table {
@@ -1802,11 +1841,13 @@ h2.pm-section-legend {
 }
 
 .pm-col-name {
-  min-inline-size: 230px;
+  min-inline-size: 145px;
+  overflow-wrap: anywhere;
 }
 
 .pm-col-preview {
-  min-inline-size: 280px;
+  min-inline-size: 175px;
+  overflow-wrap: anywhere;
 }
 
 .pm-preview-cell {

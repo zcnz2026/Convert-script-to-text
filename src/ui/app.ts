@@ -16,6 +16,7 @@ import {
   gridToScriptDocument,
   readCsvGrid,
   readXlsxAllSheets,
+  readXlsxRichSheets,
 } from "../docx/script-table-reader";
 import { GoogleDocsClient } from "../google/docs-client";
 import { GoogleSheetsClient } from "../google/sheets-client";
@@ -116,6 +117,30 @@ async function fetchGoogleSheetTabs(rawUrl: string): Promise<{ title: string; sh
   const xlsxBytes = await hostBridge.fetchPublicSheetXlsxBytes(parsed.id);
   const sheets = await readXlsxAllSheets(xlsxBytes);
   return { title: parsed.id, sheets };
+}
+
+async function fetchGoogleSheetRichGrid(
+  rawUrl: string,
+): Promise<{ title: string; rows: Array<Array<{ text: string; url?: string }>> }> {
+  const parsed = parseGoogleResourceUrl(rawUrl, "sheet");
+  if (!parsed || parsed.kind !== "sheet") {
+    throw new Error("无效的 Google 配置表链接或 ID");
+  }
+  if (store.auth.authorized) {
+    const rich = await sheetsClient.fetchRichGrid(parsed.id, parsed.gid);
+    return {
+      title: rich.title,
+      rows: rich.grid.map((r) => r.map((c) => ({ text: c.text ?? "", ...(c.url ? { url: c.url } : {}) }))),
+    };
+  }
+  const xlsxBytes = await hostBridge.fetchPublicSheetXlsxBytes(parsed.id);
+  const richTabs = await readXlsxRichSheets(xlsxBytes);
+  const first = richTabs[0];
+  if (!first) throw new Error("配置表内未找到可读取的工作表");
+  return {
+    title: first.name || parsed.id,
+    rows: first.rows,
+  };
 }
 
 function setScriptSource(
@@ -1168,6 +1193,7 @@ export async function mountWorkbenchApp(root: HTMLElement): Promise<void> {
         buildMergedLinksForLang,
         getMergedColsForLang,
         fetchGoogleSheetTabs,
+        fetchGoogleSheetRichGrid,
       });
       return;
     }

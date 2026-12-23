@@ -8,6 +8,16 @@ export interface ParsedSheetTab {
   rows: string[][];
 }
 
+export interface RichParsedSheetCell {
+  text: string;
+  url?: string;
+}
+
+export interface RichParsedSheetTab {
+  name: string;
+  rows: RichParsedSheetCell[][];
+}
+
 function parseSharedStrings(xmlText: string | undefined): string[] {
   if (!xmlText) return [];
   const out: string[] = [];
@@ -105,6 +115,110 @@ export async function readXlsxAllSheets(bytes: Uint8Array): Promise<ParsedSheetT
     if (!sheetBytes) continue;
     const rows = parseWorksheetRows(dec.decode(sheetBytes), sharedStrings);
     tabs.push({ name, rows });
+  }
+
+  return tabs;
+}
+
+export async function readXlsxRichSheets(bytes: Uint8Array): Promise<RichParsedSheetTab[]> {
+  const entries = await unzipEntries(bytes);
+  const dec = new TextDecoder("utf-8");
+
+  const wbBytes = entries.get("xl/workbook.xml");
+  if (!wbBytes) throw new Error("无效的 .xlsx 文件：缺少 xl/workbook.xml");
+  const wbXml = dec.decode(wbBytes);
+
+  const relsBytes = entries.get("xl/_rels/workbook.xml.rels");
+  const relsXml = relsBytes ? dec.decode(relsBytes) : "";
+  const relTargetMap = new Map<string, string>();
+  for (const m of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
+    const tag = m[0];
+    const idM = /\bId="([^"]+)"/.exec(tag);
+    const tgtM = /\bTarget="([^"]+)"/.exec(tag);
+    if (idM && tgtM) {
+      const cleanTgt = tgtM[1].replace(/^\/+/, "");
+      relTargetMap.set(idM[1], cleanTgt.startsWith("xl/") ? cleanTgt : `xl/${cleanTgt}`);
+    }
+  }
+
+  const ssBytes = entries.get("xl/sharedStrings.xml");
+  const sharedStrings = parseSharedStrings(ssBytes ? dec.decode(ssBytes) : undefined);
+
+  const tabs: RichParsedSheetTab[] = [];
+  for (const m of wbXml.matchAll(/<sheet\b[^>]*>/g)) {
+    const tag = m[0];
+    const nameM = /\bname="([^"]+)"/.exec(tag);
+    const ridM = /\br:id="([^"]+)"/.exec(tag);
+    const name = nameM ? decodeXmlEntities(nameM[1]) : `Sheet${tabs.length + 1}`;
+    const targetPath = ridM ? relTargetMap.get(ridM[1]) : undefined;
+    if (!targetPath) continue;
+    const sheetBytes = entries.get(targetPath);
+    if (!sheetBytes) continue;
+    const sheetXml = dec.decode(sheetBytes);
+
+    // Resolve worksheet-level external hyperlinks (`xl/worksheets/_rels/sheetN.xml.rels`)
+    const slashIdx = targetPath.lastIndexOf("/");
+    const dirPart = slashIdx >= 0 ? targetPath.slice(0, slashIdx) : "xl/worksheets";
+    const basePart = slashIdx >= 0 ? targetPath.slice(slashIdx + 1) : targetPath;
+    const sheetRelsBytes = entries.get(`${dirPart}/_rels/${basePart}.rels`);
+    const sheetRidUrlMap = new Map<string, string>();
+    if (sheetRelsBytes) {
+      const sheetRelsXml = dec.decode(sheetRelsBytes);
+      for (const rm of sheetRelsXml.matchAll(/<Relationship\b[^>]*>/g)) {
+        const rTag = rm[0];
+        const idM = /\bId="([^"]+)"/.exec(rTag);
+        const tgtM = /\bTarget="([^"]+)"/.exec(rTag);
+        if (idM && tgtM && /^https?:\/\//i.test(decodeXmlEntities(tgtM[1]))) {
+          sheetRidUrlMap.set(idM[1], decodeXmlEntities(tgtM[1]));
+        }
+      }
+    }
+
+    const cellRefUrlMap = new Map<string, string>();
+    for (const hm of sheetXml.matchAll(/<hyperlink\b[^>]*>/g)) {
+      const hTag = hm[0];
+      const refM = /\bref="([A-Z]+\d+)"/i.exec(hTag);
+      const hrIdM = /\br:id="([^"]+)"/.exec(hTag);
+      const locM = /\blocation="([^"]+)"/.exec(hTag);
+      if (refM) {
+        const u = (hrIdM ? sheetRidUrlMap.get(hrIdM[1]) : undefined) || (locM && /^https?:\/\//i.test(locM[1]) ? decodeXmlEntities(locM[1]) : undefined);
+        if (u) cellRefUrlMap.set(refM[1].toUpperCase(), u);
+      }
+    }
+
+    const plainRows = parseWorksheetRows(sheetXml, sharedStrings);
+    // Also extract HYPERLINK("https://...", "label") formula URLs per cell ref (matching self-closing <c .../> too so we never span across blank cells!)
+    for (const cXml of sheetXml.match(/<c\b[\s\S]*?(?:\/>|<\/c>)/g) ?? []) {
+      const refM = /\br="([A-Z]+\d+)"/i.exec(cXml);
+      const fM = /<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/.exec(cXml);
+      if (refM && fM) {
+        const formula = decodeXmlEntities(fM[1]);
+        const hlM = /HYPERLINK\s*\(\s*"(https?:\/\/[^"]+)"/i.exec(formula);
+        if (hlM && !cellRefUrlMap.has(refM[1].toUpperCase())) {
+          cellRefUrlMap.set(refM[1].toUpperCase(), hlM[1]);
+        }
+      }
+    }
+
+    const indexToLetters = (colIdx0: number): string => {
+      let n = colIdx0 + 1;
+      let s = "";
+      while (n > 0) {
+        const rem = (n - 1) % 26;
+        s = String.fromCharCode(65 + rem) + s;
+        n = Math.floor((n - 1) / 26);
+      }
+      return s;
+    };
+
+    const richRows: RichParsedSheetCell[][] = plainRows.map((row, rIdx) =>
+      row.map((txt, cIdx) => {
+        const ref = `${indexToLetters(cIdx)}${rIdx + 1}`;
+        const url = cellRefUrlMap.get(ref);
+        return url ? { text: txt, url } : { text: txt };
+      }),
+    );
+    tabs.push({ name, rows: richRows });
   }
 
   return tabs;

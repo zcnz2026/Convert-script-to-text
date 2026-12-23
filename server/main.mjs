@@ -880,6 +880,26 @@ async function dispatchApi(cmd, body) {
     }
     return Buffer.from(ab).toString("base64");
   }
+  if (cmd === "fetch_public_doc_docx_base64") {
+    const did = String(body.documentId || "").trim();
+    if (!/^[A-Za-z0-9_-]{15,80}$/.test(did)) {
+      throw new Error("无效的 Google 文档 ID");
+    }
+    const exportUrl = `https://docs.google.com/document/d/${encodeURIComponent(did)}/export?format=docx`;
+    const resp = await fetch(exportUrl, { redirect: "follow" });
+    if (!resp.ok) {
+      throw new Error(`无法匿名导出该 Google 底稿文档 (HTTP ${resp.status})，请在右上角「设置」登录 Google OAuth 授权账号`);
+    }
+    const ct = resp.headers.get("content-type") || "";
+    if (ct.includes("text/html")) {
+      throw new Error("该 Google 底稿文档未开启公开链接查看权限，请在右上角「设置」登录已授权的 Google 账号");
+    }
+    const ab = await resp.arrayBuffer();
+    if (ab.byteLength > 48 * 1024 * 1024) {
+      throw new Error("Google 文档导出体积超过 48MB 上限");
+    }
+    return Buffer.from(ab).toString("base64");
+  }
   if (cmd === "read_doc_cache") {
     const fid = sanitizeCacheFileId(body.fileId);
     if (!fid) return null;
@@ -1009,18 +1029,54 @@ async function dispatchApi(cmd, body) {
   }
   if (cmd === "write_local_output_file") {
     const rawOutDir = String(body.outputDir || "").trim();
+    const rawFallbackDir = String(body.fallbackDir || "").trim();
     const rawRel = String(body.relativePath || "").trim();
     const b64 = String(body.base64 || "");
     if (!rawOutDir || !rawRel) {
       throw new Error("输出保存目录或目标文件名不能为空");
     }
-    const outDir = path.resolve(rawOutDir);
-    const targetPath = path.resolve(outDir, rawRel);
-    const relCheck = path.relative(outDir, targetPath);
-    if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-      throw new Error(`非法的输出相对路径：${rawRel}`);
-    }
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+    const resolveWritableOutDir = (candidateRaw, fallbackRaw) => {
+      const primary = path.resolve(candidateRaw);
+      const primaryRoot = path.parse(primary).root;
+      const tryEnsureDir = (baseDir) => {
+        const root = path.parse(baseDir).root;
+        if (root && !fs.existsSync(root)) {
+          throw new Error(`输出盘符不存在：${root}`);
+        }
+        const destFile = path.resolve(baseDir, rawRel);
+        const relCheck = path.relative(baseDir, destFile);
+        if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+          throw new Error(`非法的输出相对路径：${rawRel}`);
+        }
+        fs.mkdirSync(path.dirname(destFile), { recursive: true });
+        return { baseDir, destFile };
+      };
+
+      try {
+        if (primaryRoot && !fs.existsSync(primaryRoot)) {
+          throw new Error(`盘符 ${primaryRoot} 不存在`);
+        }
+        const checked = tryEnsureDir(primary);
+        return { ...checked, usedFallbackDir: "" };
+      } catch (primaryErr) {
+        if (fallbackRaw && fallbackRaw !== "浏览器导入" && fallbackRaw !== "拖拽载入") {
+          const fb = path.resolve(fallbackRaw);
+          if (fb.toLowerCase() !== primary.toLowerCase()) {
+            try {
+              const fbChecked = tryEnsureDir(fb);
+              return { ...fbChecked, usedFallbackDir: fb };
+            } catch {
+              // fall through to descriptive error below
+            }
+          }
+        }
+        const detail = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        throw new Error(`无法写入输出保存目录“${primary}”（${detail}），请点击“浏览...”重新选择有效文件夹。`);
+      }
+    };
+
+    const { destFile: targetPath, usedFallbackDir } = resolveWritableOutDir(rawOutDir, rawFallbackDir);
     const buf = Buffer.from(b64, "base64");
     const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
     fs.writeFileSync(tmpPath, buf);
@@ -1039,7 +1095,7 @@ async function dispatchApi(cmd, body) {
         }
       }
     }
-    return { savedPath: targetPath };
+    return { savedPath: targetPath, ...(usedFallbackDir ? { usedFallbackDir } : {}) };
   }
   if (cmd === "open_local_path") {
     const rawTarget = String(body.targetPath || "").trim();
@@ -1060,6 +1116,10 @@ async function dispatchApi(cmd, body) {
         targetToOpen = path.dirname(resolved);
       }
     } else if (body.createIfMissing) {
+      const root = path.parse(resolved).root;
+      if (root && !fs.existsSync(root)) {
+        throw new Error(`目录所在盘符不存在：${root}，请重新选择有效的输出保存目录`);
+      }
       fs.mkdirSync(resolved, { recursive: true });
       targetToOpen = resolved;
     } else {

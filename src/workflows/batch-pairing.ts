@@ -85,8 +85,39 @@ export function detectLanguageFromFileName(fileName: string): string | undefined
   const base = (fileName || "").replace(/\.[^.]+$/, "");
   if (!base) return undefined;
 
-  if (/美西语|拉美西语|西班牙语|西语/.test(base)) return "西语";
+  if (/美西语|拉美西语|欧西语|西班牙语|西语/.test(base)) return "西语";
   if (/巴葡|欧葡|葡萄牙语|葡语/.test(base)) return "葡语";
+
+  const SHORT_CN_ALIASES: Array<[RegExp, string]> = [
+    [/越南语|越语/, "越南语"],
+    [/荷兰语|荷语/, "荷兰语"],
+    [/缅甸语|缅语/, "缅甸语"],
+    [/希腊语|腊语/, "希腊语"],
+    [/乌克兰语|乌语/, "乌克兰语"],
+    [/菲律宾语|塔加洛语|他加禄语|菲语/, "菲律宾语"],
+    [/意大利语|意语/, "意大利语"],
+    [/罗马尼亚语|罗语/, "罗马尼亚语"],
+    [/波兰语|波语/, "波兰语"],
+    [/尼泊尔语|尼语/, "尼泊尔语"],
+    [/阿拉伯语|阿语/, "阿拉伯语"],
+    [/高棉语|柬埔寨语|柬语/, "高棉语"],
+    [/老挝语|挝语|老语/, "老挝语"],
+    [/马扎尔语|匈牙利语|匈语/, "马扎尔语"],
+    [/克罗地亚语|克罗地亚/, "克罗地亚语"],
+    [/亚美尼亚语|亚美尼亚/, "亚美尼亚"],
+    [/格鲁吉亚语|格鲁吉亚/, "格鲁吉亚"],
+    [/斯洛伐克语|斯洛伐克/, "斯洛伐克语"],
+    [/塞尔维亚语|塞尔维亚/, "塞尔维亚语"],
+    [/保加利亚语|保加利亚/, "保加利亚语"],
+    [/印尼语|印度尼西亚语/, "印尼语"],
+    [/苗语/, "苗语"],
+    [/蒙文|蒙古语|蒙语/, "蒙文"],
+  ];
+  for (const [re, targetName] of SHORT_CN_ALIASES) {
+    if (re.test(base)) {
+      return resolvePunctuationRule(targetName).langName;
+    }
+  }
 
   for (const rule of BUILTIN_PUNCTUATION_RULES) {
     if (rule.langCode === "en") continue;
@@ -234,11 +265,13 @@ export function buildPairedBatchJobs(
     tuColumnScope?: TrilingualUpdateColumnScope;
     tuMode?: TrilingualUpdateMode;
     esMode?: ExtractScriptureMode;
+    sharedBaseDocx?: RawBatchCandidateFile;
   },
 ): PairedBatchJobDraft[] {
   const analyzed = rawFiles.map(analyzeCandidateFile);
   const docxList = analyzed.filter((f) => f.ext === ".docx");
   const sheetList = analyzed.filter((f) => f.ext === ".xlsx" || f.ext === ".csv");
+  const sharedAnalyzed = opts.sharedBaseDocx ? analyzeCandidateFile(opts.sharedBaseDocx) : undefined;
 
   // Tab 4: Extract Scripture (single file per job)
   if (opts.workflowId === "extract-scripture") {
@@ -259,15 +292,18 @@ export function buildPairedBatchJobs(
   }
 
   // Tab 1 (Script-to-Article) & Tab 3 (Report-to-Article): pair Script (.xlsx/.csv) + Zh-En Base (.docx)
-  // Note: 1 Zh-En Base .docx may pair with multiple language scripts (e.g. Spanish #45 CSV + Thai #45 CSV)!
+  // Note: 1 Zh-En Base .docx may pair with multiple language scripts (e.g. Spanish #45 CSV + Thai #45 CSV, or 1 shared report base + 10 language scripts)!
   if (opts.workflowId === "script-to-article" || opts.workflowId === "report-to-article") {
     const jobs: PairedBatchJobDraft[] = [];
     const usedDocxIds = new Set<string>();
+    const singleFallbackDocx =
+      sharedAnalyzed ?? (docxList.length === 1 ? docxList[0] : undefined);
 
     for (const s of sheetList) {
       const matchedDocx =
         docxList.find((d) => d.docxRole === "zh_en_base" && titlesMatch(s, d)) ??
-        docxList.find((d) => titlesMatch(s, d));
+        docxList.find((d) => titlesMatch(s, d)) ??
+        singleFallbackDocx;
       if (matchedDocx) {
         usedDocxIds.add(matchedDocx.id);
       }
