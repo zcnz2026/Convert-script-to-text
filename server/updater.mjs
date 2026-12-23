@@ -242,37 +242,43 @@ async function downloadFileWithProgress(url, destPath, expectedSize = 0) {
 }
 
 function spawnWindowsUpdateApplier({ mode, downloadedPath, targetExePath }) {
-  // PowerShell handles UTF-16 environment variables natively, avoiding cmd.exe codepage issues on Chinese paths
-  const psCommand = [
+  if (mode !== "portable") {
+    // Official electron-builder NSIS silent auto-update & auto-relaunch flags:
+    //   --updated   : waits for exiting app mutex & reuses existing registry InstallLocation
+    //   /S          : 100% silent background installation
+    //   --force-run : automatically relaunches the updated app once extraction finishes
+    // Spawning the GUI-subsystem NSIS Setup.exe directly avoids Windows PowerShell
+    // `-WindowStyle Hidden` + `DETACHED_PROCESS` startup aborts and Defender script blocks.
+    spawn(downloadedPath, ["--updated", "/S", "--force-run"], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
+    return;
+  }
+
+  // Portable single-file EXE mode: use -EncodedCommand without `-WindowStyle Hidden`
+  // (`windowsHide: true` hides the console via CREATE_NO_WINDOW without triggering PowerShell's GetConsoleWindow() abort)
+  const psScript = [
     "$ErrorActionPreference = 'SilentlyContinue'",
     "Start-Sleep -Milliseconds 1800",
-    "if ($env:UPD_MODE -eq 'portable') {",
-    "  for ($i = 0; $i -lt 15; $i++) {",
-    "    Move-Item -LiteralPath $env:UPD_DOWNLOADED -Destination $env:UPD_TARGET -Force -ErrorAction SilentlyContinue",
-    "    if ($?) { break }",
-    "    Start-Sleep -Milliseconds 700",
-    "  }",
-    "  Start-Process -FilePath $env:UPD_TARGET",
-    "} else {",
-    "  $p = Start-Process -FilePath $env:UPD_DOWNLOADED -ArgumentList '/S' -Wait -PassThru",
-    "  if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:UPD_TARGET)) {",
-    "    Start-Process -FilePath $env:UPD_TARGET",
-    "  } else {",
-    "    Start-Process -FilePath $env:UPD_DOWNLOADED",
-    "  }",
+    "for ($i = 0; $i -lt 20; $i++) {",
+    "  Move-Item -LiteralPath $env:UPD_DOWNLOADED -Destination $env:UPD_TARGET -Force -ErrorAction SilentlyContinue",
+    "  if ($?) { break }",
+    "  Start-Sleep -Milliseconds 600",
     "}",
-  ].join("; ");
+    "Start-Process -FilePath $env:UPD_TARGET",
+  ].join("\r\n");
+  const encoded = Buffer.from(psScript, "utf16le").toString("base64");
 
   spawn(
     "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psCommand],
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
     {
-      detached: true,
+      detached: false,
       windowsHide: true,
       stdio: "ignore",
       env: {
         ...process.env,
-        UPD_MODE: mode,
         UPD_DOWNLOADED: downloadedPath,
         UPD_TARGET: targetExePath,
       },

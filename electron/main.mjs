@@ -63,7 +63,19 @@ if (!gotTheLock) {
         openBrowser: false,
         isDev: false,
         onRequestQuit: () => {
+          if (httpServer) {
+            try {
+              httpServer.closeAllConnections?.();
+              httpServer.close();
+            } catch {
+              // ignore
+            }
+            httpServer = null;
+          }
           app.quit();
+          setTimeout(() => {
+            app.exit(0);
+          }, 900).unref();
         },
         nativeDialogs: {
           pickDocxFiles: async ({ title, defaultDir } = {}) => {
@@ -142,6 +154,7 @@ if (!gotTheLock) {
   app.on("before-quit", () => {
     if (httpServer) {
       try {
+        httpServer.closeAllConnections?.();
         httpServer.close();
       } catch {
         // ignore
