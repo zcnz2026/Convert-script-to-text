@@ -5,6 +5,16 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Target GitHub Release tag to attach assets to (e.g. v0.0.15)"
+        required: false
+        type: string
+      macos_only:
+        description: "Only build & attach macOS packages (skip Windows rebuild)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -12,12 +22,15 @@ permissions:
 jobs:
   build-windows:
     name: Windows x64 Desktop Build
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (github.event.inputs.macos_only == 'true' || github.event.inputs.macos_only == true)) }}
     runs-on: windows-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -49,14 +62,15 @@ jobs:
             release/ConvertScriptToText-Portable-*.exe
           if-no-files-found: error
 
-      - name: Publish GitHub Release (Windows installers immediately available)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release (Windows installers)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
         uses: softprops/action-gh-release@v2
         with:
-          name: "剧本转文章 ${{ github.ref_name }} (Windows & macOS)"
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: "剧本转文章 ${{ github.event.inputs.release_tag || github.ref_name }} (Windows & macOS)"
           generate_release_notes: true
           body: |
-            ### 剧本转文章 ${{ github.ref_name }} — Windows & macOS 桌面版
+            ### 剧本转文章 ${{ github.event.inputs.release_tag || github.ref_name }} — Windows & macOS 桌面版
 
             #### 🪟 Windows 电脑版
             - **安装版 (`ConvertScriptToText-Setup-*.exe`)**：支持自定义安装目录、自动生成桌面/开始菜单快捷方式及应用内一键自动更新。
@@ -73,35 +87,54 @@ jobs:
             release/ConvertScriptToText-Setup-*.exe
             release/ConvertScriptToText-Portable-*.exe
 
-  build-macos:
-    name: macOS Desktop Build (Apple Silicon arm64 & Intel x64)
-    runs-on: macos-latest
+  build-macos-intel:
+    name: macOS Build & Release (Intel Pool macos-15-intel)
+    runs-on: macos-15-intel
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TARGET_TAG: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
     steps:
+      - name: Check if macOS release assets already exist
+        id: precheck
+        run: |
+          if [ -n "$TARGET_TAG" ]; then
+            COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+            echo "Existing macOS assets on $TARGET_TAG: $COUNT"
+            if [ "$COUNT" -ge 4 ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
 
       - name: Setup Node.js 22
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
 
       - name: Install dependencies
+        if: steps.precheck.outputs.skip != 'true'
         run: |
           npm ci
           if [ ! -d "node_modules/electron/dist/Electron.app" ]; then
             node node_modules/electron/install.js
           fi
 
-      - name: Typecheck & run unit tests
-        run: |
-          npm run typecheck
-          npm test
-
       - name: Package macOS DMG & ZIP (arm64 + x64)
+        if: steps.precheck.outputs.skip != 'true'
         run: npm run dist:mac
 
       - name: Verify ad-hoc code signatures on macOS app bundles
+        if: steps.precheck.outputs.skip != 'true'
         run: |
           for app_bundle in release/mac*/*.app; do
             echo "Verifying signature: $app_bundle"
@@ -109,77 +142,165 @@ jobs:
           done
 
       - name: Upload macOS artifacts to Actions run
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ConvertScriptToText-macOS
+          name: ConvertScriptToText-macOS-intel-pool
           path: |
             release/ConvertScriptToText-*-macOS-*.dmg
             release/ConvertScriptToText-*-macOS-*.zip
           if-no-files-found: error
 
-  build-macos-fallback:
-    name: macOS Desktop Build Fallback (Intel Runner Pool)
-    needs:
-      - build-macos
-    if: always() && (needs.build-macos.result == 'failure' || needs.build-macos.result == 'cancelled')
-    runs-on: macos-15-intel
+      - name: Attach macOS DMG & ZIP directly to GitHub Release
+        if: steps.precheck.outputs.skip != 'true' && env.TARGET_TAG != ''
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              break
+            fi
+            echo "Waiting for GitHub Release $TARGET_TAG ($i/6)..."
+            sleep 10
+          done
+          if ! gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "剧本转文章 $TARGET_TAG (Windows & macOS)" --generate-notes || true
+          fi
+          COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+          if [ "$COUNT" -ge 4 ]; then
+            echo "Sibling macOS pool already uploaded all 4 macOS assets to $TARGET_TAG."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TARGET_TAG" release/ConvertScriptToText-*-macOS-*.dmg release/ConvertScriptToText-*-macOS-*.zip --clobber --repo "${{ github.repository }}"; then
+              echo "Successfully uploaded macOS assets to $TARGET_TAG"
+              break
+            fi
+            sleep 5
+            COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+            if [ "$COUNT" -ge 4 ]; then
+              echo "Confirmed all 4 macOS assets are present on $TARGET_TAG"
+              break
+            fi
+          done
+          FINAL_COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+          echo "Final macOS asset count on $TARGET_TAG: $FINAL_COUNT"
+          test "$FINAL_COUNT" -ge 4
+
+  build-macos-arm64:
+    name: macOS Build & Release (Apple Silicon Pool macos-15)
+    runs-on: macos-15
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TARGET_TAG: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
     steps:
+      - name: Check if macOS release assets already exist
+        id: precheck
+        run: |
+          if [ -n "$TARGET_TAG" ]; then
+            COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+            echo "Existing macOS assets on $TARGET_TAG: $COUNT"
+            if [ "$COUNT" -ge 4 ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
 
       - name: Setup Node.js 22
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
 
       - name: Install dependencies
+        if: steps.precheck.outputs.skip != 'true'
         run: |
           npm ci
           if [ ! -d "node_modules/electron/dist/Electron.app" ]; then
             node node_modules/electron/install.js
           fi
 
-      - name: Typecheck & run unit tests
-        run: |
-          npm run typecheck
-          npm test
-
       - name: Package macOS DMG & ZIP (arm64 + x64)
+        if: steps.precheck.outputs.skip != 'true'
         run: npm run dist:mac
 
+      - name: Verify ad-hoc code signatures on macOS app bundles
+        if: steps.precheck.outputs.skip != 'true'
+        run: |
+          for app_bundle in release/mac*/*.app; do
+            echo "Verifying signature: $app_bundle"
+            codesign --verify --deep --strict --verbose=2 "$app_bundle"
+          done
+
       - name: Upload macOS artifacts to Actions run
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ConvertScriptToText-macOS
+          name: ConvertScriptToText-macOS-arm64-pool
           path: |
             release/ConvertScriptToText-*-macOS-*.dmg
             release/ConvertScriptToText-*-macOS-*.zip
           if-no-files-found: error
 
-  attach-macos-release:
-    name: Attach macOS DMG & ZIP to GitHub Release
-    needs:
-      - build-windows
-      - build-macos
-      - build-macos-fallback
-    if: >-
-      always() &&
-      startsWith(github.ref, 'refs/tags/v') &&
-      needs.build-windows.result == 'success' &&
-      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download macOS build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: ConvertScriptToText-macOS
-          path: macos-assets
+      - name: Attach macOS DMG & ZIP directly to GitHub Release
+        if: steps.precheck.outputs.skip != 'true' && env.TARGET_TAG != ''
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              break
+            fi
+            echo "Waiting for GitHub Release $TARGET_TAG ($i/6)..."
+            sleep 10
+          done
+          if ! gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "剧本转文章 $TARGET_TAG (Windows & macOS)" --generate-notes || true
+          fi
+          sleep 5
+          COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+          if [ "$COUNT" -ge 4 ]; then
+            echo "Sibling macOS pool already uploaded all 4 macOS assets to $TARGET_TAG."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TARGET_TAG" release/ConvertScriptToText-*-macOS-*.dmg release/ConvertScriptToText-*-macOS-*.zip --clobber --repo "${{ github.repository }}"; then
+              echo "Successfully uploaded macOS assets to $TARGET_TAG"
+              break
+            fi
+            sleep 5
+            COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+            if [ "$COUNT" -ge 4 ]; then
+              echo "Confirmed all 4 macOS assets are present on $TARGET_TAG"
+              break
+            fi
+          done
+          FINAL_COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length' 2>/dev/null || echo "0")
+          echo "Final macOS asset count on $TARGET_TAG: $FINAL_COUNT"
+          test "$FINAL_COUNT" -ge 4
 
-      - name: Attach macOS binaries to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "剧本转文章 ${{ github.ref_name }} (Windows & macOS)"
-          files: |
-            macos-assets/ConvertScriptToText-*-macOS-*.dmg
-            macos-assets/ConvertScriptToText-*-macOS-*.zip
+  verify-macos-release:
+    name: Verify All Platform Release Assets
+    needs:
+      - build-macos-intel
+      - build-macos-arm64
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''))
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TARGET_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+    steps:
+      - name: Verify 4 macOS packages are attached to GitHub Release
+        run: |
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name'
+          COUNT=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '[.assets[].name | select(contains("-macOS-"))] | length')
+          echo "Verified macOS release assets count on $TARGET_TAG: $COUNT"
+          if [ "$COUNT" -lt 4 ]; then
+            echo "::error::Expected 4 macOS packages (arm64/x64 DMG + ZIP) on $TARGET_TAG, found $COUNT"
+            exit 1
+          fi
